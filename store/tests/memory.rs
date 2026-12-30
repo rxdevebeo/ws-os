@@ -100,7 +100,7 @@ fn page(i: u32, round: u32) -> Block {
     b
 }
 
-fn sum(id: u8) -> Option<Box<dyn Guard + Send>> {
+fn sum(id: u8, _: &[u8]) -> Option<Box<dyn Guard + Send>> {
     (id == 0).then(|| Box::new(Sum) as _)
 }
 

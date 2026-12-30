@@ -22,6 +22,8 @@ pub(crate) const JOURNAL: u32 = u32::MAX - 2;
 pub(crate) const MAP: u32 = u32::MAX - 3;
 const MAX_ID: u32 = u32::MAX - 16;
 
+/// Печать диска не открыть: шифр незнаком или ключ не подошёл.
+pub const NO_KEY: Error = Error::Invalid("unknown cipher or another key");
 /// Копий карты у группы. Три, а не две: после двух контрольных точек подряд
 /// прежняя карта нужна и текущему состоянию, и тому, к которому откатываются.
 pub(crate) const COPIES: u64 = 3;
@@ -446,10 +448,10 @@ impl Store {
     /// Монтирует хранилище: `None` — диск пуст. Новейшее состояние испорчено —
     /// берётся прежнее ([`Store::rolled_back`]); ошибка чтения или нехватка
     /// памяти — ошибка монтирования, а не повод откатиться. `guard` — печать
-    /// по её виду из суперблока.
+    /// по её виду и закрытому ключу из суперблока; `None` — [`NO_KEY`].
     pub fn mount<D: Disk + ?Sized>(
         disk: &mut D,
-        guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
+        guard: impl Fn(u8, &[u8]) -> Option<Box<dyn Guard + Send>>,
     ) -> Result<Option<Store>, Error> {
         Self::mount_role(disk, None, guard)
     }
@@ -460,7 +462,7 @@ impl Store {
     pub fn mount_as<D: Disk + ?Sized>(
         disk: &mut D,
         role: u8,
-        guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
+        guard: impl Fn(u8, &[u8]) -> Option<Box<dyn Guard + Send>>,
     ) -> Result<Option<Store>, Error> {
         Self::mount_role(disk, Some(role), guard)
     }
@@ -468,7 +470,7 @@ impl Store {
     fn mount_role<D: Disk + ?Sized>(
         disk: &mut D,
         role: Option<u8>,
-        guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
+        guard: impl Fn(u8, &[u8]) -> Option<Box<dyn Guard + Send>>,
     ) -> Result<Option<Store>, Error> {
         if disk.blocks() < MIN_BLOCKS {
             return Err(Error::Invalid("disk too small"));
@@ -487,12 +489,17 @@ impl Store {
         }
         let mut last = Error::Corrupt("no valid superblock");
         for (i, (slot, s)) in supers.iter().enumerate() {
-            let cipher = guard(s.guard).ok_or(Error::Invalid("unknown cipher"))?;
+            let cipher = guard(s.guard, &s.keys).ok_or(NO_KEY)?;
+            if s.stamped(&*cipher).stamp != s.stamp {
+                last = Error::Corrupt("superblock stamp");
+                continue;
+            }
             match Self::load(disk, *slot, s, cipher) {
                 Ok(mut v) => {
                     v.rolled_back = i > 0;
                     if let Some((slot, s)) = supers.get(i + 1)
-                        && let Some(cipher) = guard(s.guard)
+                        && let Some(cipher) = guard(s.guard, &s.keys)
+                        && s.stamped(&*cipher).stamp == s.stamp
                     {
                         v.hold_previous(disk, *slot, s, cipher)?;
                     }
@@ -1400,7 +1407,7 @@ impl Store {
         s.unfinished = true;
         s.snapshots.clear();
         s.parent = 0;
-        Ok(s.encode())
+        Ok(s.stamped(&*self.nodes.guard).encode())
     }
 
     /// Места суперблоков.
@@ -1412,12 +1419,14 @@ impl Store {
     /// Суперблок последней фиксации и его места: им заканчивают копию.
     pub fn superblock(&self) -> (Box<Block>, [u64; 2]) {
         let s = self.describe(self.generation, self.head);
-        (s.encode(), SUPERS[self.slot])
+        (s.stamped(&*self.nodes.guard).encode(), SUPERS[self.slot])
     }
 
     pub(crate) fn describe(&self, generation: u64, head: Ptr) -> Super {
         Super {
             guard: self.nodes.guard.id(),
+            keys: self.nodes.guard.keys().to_vec(),
+            stamp: [0; 16],
             role: self.role,
             unfinished: false,
             generation,

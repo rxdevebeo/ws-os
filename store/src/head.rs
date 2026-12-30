@@ -47,6 +47,8 @@ impl Head {
         };
         Super {
             guard: 0,
+            keys: Vec::new(),
+            stamp: [0; 16],
             role: self.role,
             unfinished: false,
             generation: self.generation,

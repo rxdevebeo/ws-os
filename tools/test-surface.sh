@@ -26,7 +26,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
 cargo test -q --offline \
-    -p wsos-http1 -p wsos-control -p wsos-manifest -p wsos-approval -p wsos-store -p wsos-files \
+    -p wsos-http1 -p wsos-control -p wsos-manifest -p wsos-approval -p wsos-store -p wsos-cipher -p wsos-files \
     -p wsos-vmarea -p wsos-tmpfs -p wsos-sigframe -p wsos-sshmon \
     --target-dir "$WSOS_TARGET_DIR/host"
 echo "ok   surface: хостовые разборы недоверенных байт"

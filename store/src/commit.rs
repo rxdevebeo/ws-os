@@ -43,7 +43,7 @@ impl<B> Plan<B> {
         s.parent = self.next.parent;
         s.alone = alone;
         self.next.mirror = Some(Mirror { alone, ..m });
-        self.superblock = s.encode();
+        self.superblock = s.stamped(&*store.nodes.guard).encode();
     }
 }
 
@@ -331,7 +331,7 @@ impl Store {
         {
             state.forget(x.generation);
         }
-        let superblock = state.encode();
+        let superblock = state.stamped(&*self.nodes.guard).encode();
         let next = Pending {
             generation: birth,
             slot,

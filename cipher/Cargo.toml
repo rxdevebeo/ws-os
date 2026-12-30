@@ -1,0 +1,14 @@
+[package]
+name = "wsos-cipher"
+description = "Шифр дисков WS-OS: AES-256-GCM на инструкциях процессора или без них, ключ диска, печать блоков для wsos-store. Собирается и для ядра, и на хосте"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wsos-store = { path = "../store" }
+# Те же версии, что у wsos-tpm и wsos-vault.
+sha2 = { version = "=0.11.3", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+aes = { version = "=0.9.4", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }

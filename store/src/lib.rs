@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 pub use commit::{Pending, Plan};
 pub use journal::Snapshot;
 pub use rows::{Kind, Row};
-pub use store::{FOREIGN_ROLE, FilePages, Frozen, MAX_SNAPSHOTS, Mirror, Need, Place, Probe, SPARE, Store};
+pub use store::{FOREIGN_ROLE, FilePages, Frozen, MAX_SNAPSHOTS, Mirror, NO_KEY, Need, Place, Probe, SPARE, Store};
 pub use walk::{Progress, View, Walk};
 
 /// Размер блока и страницы файла.
@@ -155,7 +155,18 @@ pub trait Guard {
     fn seal(&mut self, at: &At, data: &mut Block) -> Seal;
     /// Обратно; `false` — печать не сошлась.
     fn open(&self, at: &At, seal: &Seal, data: &mut Block) -> bool;
+    /// Закрытый ключ диска для суперблока, до [`KEYS`] байт.
+    fn keys(&self) -> &[u8] {
+        &[]
+    }
+    /// Метка суперблока: кто не знает ключа диска, своего не подложит.
+    fn stamp(&self, _superblock: &Block) -> [u8; 16] {
+        [0; 16]
+    }
 }
+
+/// Место в суперблоке под закрытый ключ диска.
+pub const KEYS: usize = 1024;
 
 /// Без шифра: 64-битная сумма содержимого и места.
 pub struct Sum;

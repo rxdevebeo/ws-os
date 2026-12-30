@@ -15,7 +15,7 @@ pub const FILES: u8 = wsos_files::ROLE;
 const _: () = assert!(FILES != DATA && FILES != DB);
 
 /// Печать блоков по её виду из суперблока.
-pub fn guard(id: u8) -> Option<Box<dyn Guard + Send>> {
+pub fn guard(id: u8, _keys: &[u8]) -> Option<Box<dyn Guard + Send>> {
     (id == 0).then(|| Box::new(Sum) as Box<dyn Guard + Send>)
 }
 

@@ -13,7 +13,7 @@ fn random_calls_match_a_model() {
     for id in GUARDS {
         for seed in 0..12 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(seed), Content::new());
             // Узкие и широкие файлы: от одного узла до трёх уровней.
             let wide = [4, 300, 40_000][seed as usize % 3];
@@ -56,7 +56,7 @@ fn a_crash_after_any_write_keeps_a_committed_state() {
     for id in GUARDS {
         for seed in 0..4 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(100 + seed), Content::new());
             let mut disk = d.clone();
             let mut before = want.clone();
@@ -103,7 +103,7 @@ fn the_previous_state_survives_until_the_next_commit() {
     for id in GUARDS {
         for seed in 0..6 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(200 + seed), Content::new());
             for round in 0..60 {
                 let before = want.clone();
@@ -206,7 +206,7 @@ fn a_displaced_file_keeps_its_content() {
 fn damage_of_any_block_is_noticed() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let (mut r, mut want) = (Rng(5), Content::new());
         for round in 0..30 {
             for _ in 0..5 {
@@ -257,10 +257,10 @@ fn damaged_superblocks_are_neither_blank_nor_foreign() {
     assert!(!Store::blank(&mut d).unwrap());
     // Незнакомый шифр — не порча.
     let mut d = Mem::new(MIN_BLOCKS);
-    Store::format(&mut d, guard(200).unwrap()).unwrap();
-    let sums = |id: u8| guard(id).filter(|_| id == 0);
+    Store::format(&mut d, guard(wsos_cipher::ID, &[]).unwrap()).unwrap();
+    let sums = |id: u8, keys: &[u8]| guard(id, keys).filter(|_| id == 0);
     let e = Store::mount(&mut d, sums).err();
-    assert_eq!(e, Some(Error::Invalid("unknown cipher")));
+    assert_eq!(e, Some(wsos_store::NO_KEY));
 }
 
 /// Одно нечитаемое место суперблока монтированию не мешает: что в нём было,
@@ -363,7 +363,7 @@ fn a_refused_group_leaves_the_file_alone() {
 fn a_failed_write_is_retried() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let (mut r, mut want) = (Rng(9), Content::new());
         for round in 0..120 {
             for _ in 0..3 {
@@ -387,7 +387,7 @@ fn a_failed_write_is_retried() {
 fn a_full_disk_recovers() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         for round in 0..3 {
             let f = s.create(ROOT, "big", Kind::File, 0).unwrap();
             s.set_len(&mut d, f, 1 << 30).unwrap();
@@ -467,7 +467,7 @@ impl Disk for Slow<'_> {
 fn a_long_journal_mounts_in_few_reads() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
         s.set_len(&mut d, f, 1 << 30).unwrap();
         let near = d.data.keys().max().unwrap() + 200;
@@ -500,7 +500,7 @@ fn a_long_journal_mounts_in_few_reads() {
 fn many_files_are_read_in_one_batch() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let mut ids = Vec::new();
         for i in 0..200u32 {
             let f = s.create(ROOT, &format!("f{i}"), Kind::File, 0).unwrap();
@@ -567,7 +567,7 @@ fn many_files_are_read_in_one_batch() {
 fn a_promised_batch_never_fails() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let mut r = Rng(7);
         let (mut files, mut refused, mut full) = (0u64, 0, 0);
         while full < 20 {
@@ -619,7 +619,7 @@ fn small_files_fill_the_store_without_a_refusal() {
     for id in GUARDS {
         for (seed, long) in [(1, false), (2, true)] {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let mut r = Rng(seed);
             let (mut files, mut idle) = (Vec::new(), 0);
             while idle < 3 {
@@ -663,7 +663,7 @@ fn small_files_fill_the_store_without_a_refusal() {
 fn a_pinned_state_reads_the_same_until_released() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
         s.set_len(&mut d, f, 500 * BLOCK as u64).unwrap();
         for p in 0..500 {
@@ -711,7 +711,7 @@ fn a_released_pin_keeps_the_previous_state() {
     for id in GUARDS {
         for between in [0, 1, 3] {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
             // Последняя фиксация переписывает весь файл — треть диска: это больше
             // запаса, который запись не трогает.
@@ -758,7 +758,7 @@ fn a_released_pin_keeps_the_previous_state() {
 fn a_repeated_commit_takes_no_new_space() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
         s.set_len(&mut d, f, 1000 * BLOCK as u64).unwrap();
         s.commit(&mut d, true).unwrap();
@@ -809,7 +809,7 @@ fn a_grown_disk_gives_its_space() {
 fn nodes_can_be_read_ahead() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let mut dirs = Vec::new();
         for i in 0..300 {
             let f = s.create(ROOT, &format!("file-{i}"), Kind::File, 0).unwrap();
@@ -890,7 +890,7 @@ fn links_and_refusals() {
 #[test]
 fn room_of_removed_names_is_used_again() {
     let mut d = Mem::new(4 * MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(GUARDS[0]).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(GUARDS[0], &[]).unwrap()).unwrap();
     let name = |i: u32, len: usize| format!("{i:0len$}");
     for i in 0..2000 {
         s.create(ROOT, &name(i, 200), Kind::File, 0o600).unwrap();
@@ -928,7 +928,7 @@ fn room_of_removed_names_is_used_again() {
 fn a_one_page_commit_is_small() {
     for id in GUARDS {
         let mut d = Mem::new(GROUP * 4);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         for i in 0..40_000 {
             s.create(ROOT, &format!("some-file-name-{i}"), Kind::File, 0)
                 .unwrap();
@@ -960,7 +960,7 @@ fn upper_nodes_stay_cached() {
     const CACHE: u64 = 200;
     for id in GUARDS {
         let mut d = Mem::new(4 * MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let fan = s.fan();
         let f = s.create(ROOT, "base", Kind::File, 0).unwrap();
         s.set_len(&mut d, f, LEAVES * fan * BLOCK as u64).unwrap();

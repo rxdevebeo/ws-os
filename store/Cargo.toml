@@ -6,3 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+# Тесты идут и с суммами, и с настоящим шифром.
+wsos-cipher = { path = "../cipher" }

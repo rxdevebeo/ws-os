@@ -89,7 +89,7 @@ fn snapshots_match_the_state_they_were_taken_from() {
     for id in GUARDS {
         for seed in 0..9 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(seed), Content::new());
             let mut snaps: BTreeMap<String, Content> = BTreeMap::new();
             let wide = [4, 300, 40_000][seed as usize % 3];
@@ -134,7 +134,7 @@ fn returning_to_a_snapshot() {
         let (mut branched, mut kept) = (0, 0);
         for seed in 0..24 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(3000 + seed), Content::new());
             let mut snaps: BTreeMap<String, Content> = BTreeMap::new();
             let wide = [4, 300, 40_000][seed as usize % 3];
@@ -204,7 +204,7 @@ fn returning_to_a_snapshot() {
 #[test]
 fn a_branch_changes_the_mark_until_it_is_gone() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     let mark = |s: &Store| s.superblock().0[..8].to_vec();
     for (name, len) in [("a", 1), ("b", 2)] {
         s.create(ROOT, &"f".repeat(len), Kind::File, 0).unwrap();
@@ -241,7 +241,7 @@ fn a_snapshot_goes_while_the_store_changes() {
     for id in GUARDS {
         for seed in 0..40 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(500 + seed), Content::new());
             let mut snaps = BTreeMap::new();
             for i in 0..3 {
@@ -312,7 +312,7 @@ fn a_crash_keeps_or_drops_a_snapshot_whole() {
     for id in GUARDS {
         for seed in 0..4 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(800 + seed), Content::new());
             let mut snaps: BTreeMap<String, Content> = BTreeMap::new();
             // Что могло быть смонтировано: поколение и состояние.
@@ -391,7 +391,7 @@ fn the_state_before_a_removal_survives() {
     for id in GUARDS {
         for seed in 0..3 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(1500 + seed), Content::new());
             for _ in 0..80 {
                 step(&mut s, &mut d, &mut want, &mut r, 300);
@@ -489,7 +489,7 @@ fn a_removal_is_abandoned_while_a_commit_waits() {
 #[test]
 fn snapshot_refusals() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
     assert_eq!(s.snapshot("a", 0), Err(Error::Busy));
     s.set_len(&mut d, f, 5000).unwrap();
@@ -527,7 +527,7 @@ fn changes_between_snapshots_rebuild_the_newer_one() {
     for id in GUARDS {
         for seed in 0..20 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(900 + seed), Content::new());
             let wide = [300, 40_000][seed as usize % 2];
             for name in ["old", "new"] {
@@ -617,7 +617,7 @@ fn a_scrub_finds_damage_and_lost_space() {
         let mut found = 0;
         for seed in 0..16 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(1000 + seed), Content::new());
             for i in 0..3 {
                 for _ in 0..50 {
@@ -703,7 +703,7 @@ fn a_scrub_finds_damage_and_lost_space() {
 #[test]
 fn a_damaged_neighbour_stops_the_removal() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
     s.set_len(&mut d, f, 400 * BLOCK as u64).unwrap();
     for (i, name) in ["one", "two"].into_iter().enumerate() {
@@ -901,7 +901,7 @@ fn a_mirror_member_drops_out_and_catches_up() {
     for id in GUARDS {
         for seed in 0..16 {
             let mut a = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut a, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut a, guard(id, &[]).unwrap()).unwrap();
             s.set_mirror(ID).unwrap();
             s.commit(&mut a, false).unwrap();
             let mut pair = Pair {
@@ -1009,7 +1009,7 @@ fn step_pair(s: &mut Store, pair: &mut Pair, want: &mut Content, r: &mut Rng) {
 #[test]
 fn a_fork_is_not_resolved_silently() {
     let mut a = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut a, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut a, guard(0, &[]).unwrap()).unwrap();
     s.set_mirror(ID).unwrap();
     s.commit(&mut a, false).unwrap();
     s.set_alone(false).unwrap();
@@ -1041,7 +1041,7 @@ fn a_fork_is_not_resolved_silently() {
 fn strangers_are_not_a_mirror() {
     let half = |id: Option<[u8; 16]>, files: &[&str]| {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
         if let Some(id) = id {
             s.set_mirror(id).unwrap();
             s.commit(&mut d, false).unwrap();
@@ -1075,7 +1075,7 @@ fn strangers_are_not_a_mirror() {
 #[test]
 fn a_member_rolled_back_to_its_lonely_state_is_behind() {
     let mut a = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut a, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut a, guard(0, &[]).unwrap()).unwrap();
     s.set_mirror(ID).unwrap();
     s.commit(&mut a, false).unwrap();
     s.set_alone(true).unwrap();

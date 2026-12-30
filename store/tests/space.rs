@@ -23,7 +23,7 @@ fn trim_never_touches_a_state_in_use() {
         let (mut told, mut failed) = (0, 0);
         for seed in 0..3 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(300 + seed), Content::new());
             let mut lost: Vec<u64> = Vec::new();
             s.trim_begin().unwrap();
@@ -88,7 +88,7 @@ fn trim_never_touches_a_state_in_use() {
 #[test]
 fn trim_is_incremental() {
     let mut d = Mem::new(GROUP + 4000);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     assert!(s.trim_next(8, 64).unwrap().is_empty(), "не начато");
     let all = |s: &mut Store| {
         s.trim_begin().unwrap();
@@ -132,7 +132,7 @@ fn trim_is_incremental() {
 #[test]
 fn trim_after_a_mount_keeps_the_previous_state() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
     s.set_len(&mut d, f, 50 * BLOCK as u64).unwrap();
     for round in 0..3u64 {
@@ -165,7 +165,7 @@ fn trim_after_a_mount_keeps_the_previous_state() {
 fn names_change_places() {
     for id in GUARDS {
         let mut d = Mem::new(MIN_BLOCKS);
-        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
         let mut put = |s: &mut Store, name: &str, mark: u64| {
             let f = s.create(ROOT, name, Kind::File, 0).unwrap();
             s.set_len(&mut d, f, BLOCK as u64).unwrap();
@@ -213,7 +213,7 @@ fn role_and_spare_blocks() {
     let mark = [0x77; BLOCK];
     d.write(SPARE.start, &mark).unwrap();
     d.write(SPARE.end - 1, &mark).unwrap();
-    let mut s = Store::format_as(&mut d, guard(0).unwrap(), 2).unwrap();
+    let mut s = Store::format_as(&mut d, guard(0, &[]).unwrap(), 2).unwrap();
     let (mut r, mut want) = (Rng(9), Content::new());
     for _ in 0..200 {
         step(&mut s, &mut d, &mut want, &mut r, 300);

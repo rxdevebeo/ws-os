@@ -2,7 +2,7 @@
 //! предыдущий, состояние внутренних файлов и изменения. Фиксация — один или
 //! несколько таких блоков, цепочка начинается с контрольной точки.
 
-use crate::{BLOCK, Block, Error, Ptr, hash, push, u32_at, u64_at};
+use crate::{BLOCK, Block, Error, Guard, Ptr, hash, push, u32_at, u64_at};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -186,11 +186,17 @@ pub(crate) fn named(name: &str) -> bool {
         && !name.starts_with(['-', '.'])
 }
 
-/// Байты 128..1152 — места под 4 обёртки ключа диска, 1152..1168 — под метку
-/// суперблока: появятся вместе с шифрованием, сейчас нули.
+/// Закрытый ключ диска и метка суперблока; без шифра — нули.
+const KEY_PLACE: core::ops::Range<usize> = 128..128 + crate::KEYS;
+const STAMP: core::ops::Range<usize> = KEY_PLACE.end..KEY_PLACE.end + 16;
+const _: () = assert!(STAMP.end == SNAPSHOTS);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Super {
     pub guard: u8,
+    /// Место закрытого ключа целиком; пусто — его нет.
+    pub keys: Vec<u8>,
+    pub stamp: [u8; 16],
     /// Назначение диска, как его задали при разметке.
     pub role: u8,
     /// Не состояние, а метка недописанной половины зеркала: блоки не новее
@@ -248,6 +254,14 @@ impl Super {
         }
     }
 
+    /// Метка под ключом диска: от всего блока, где на её месте нули.
+    pub fn stamped(&self, guard: &dyn Guard) -> Super {
+        let mut s = self.clone();
+        s.stamp = [0; 16];
+        s.stamp = guard.stamp(&s.encode());
+        s
+    }
+
     pub fn encode(&self) -> Box<Block> {
         let mut b = Box::new([0u8; BLOCK]);
         let chain = self.is_chain();
@@ -261,6 +275,8 @@ impl Super {
         self.head.put(&mut b[32..], true);
         b[80..96].copy_from_slice(&self.mirror);
         b[96..104].copy_from_slice(&self.alone.to_le_bytes());
+        b[KEY_PLACE][..self.keys.len()].copy_from_slice(&self.keys);
+        b[STAMP].copy_from_slice(&self.stamp);
         let places = b[SNAPSHOTS..].as_chunks_mut::<SNAPSHOT>().0;
         self.snapshots.iter().zip(places).for_each(|(s, b)| {
             s.put(b);
@@ -311,8 +327,14 @@ impl Super {
         }
         let mut mirror = [0; 16];
         mirror.copy_from_slice(&b[80..96]);
+        let mut stamp = [0; 16];
+        stamp.copy_from_slice(&b[STAMP]);
+        let keys = &b[KEY_PLACE];
+        let keyed = keys.iter().any(|&x| x != 0);
         Found::Super(Super {
             guard: b[8],
+            keys: if keyed { keys.to_vec() } else { Vec::new() },
+            stamp,
             role: b[11],
             unfinished: b[9] != 0,
             mirror,

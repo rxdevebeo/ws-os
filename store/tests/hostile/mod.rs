@@ -93,7 +93,7 @@ pub fn run(data: &[u8]) {
             b[at] = w[3];
         }
     }
-    let any = |_| Some(Box::new(Any) as Box<dyn Guard + Send>);
+    let any = |_: u8, _: &[u8]| Some(Box::new(Any) as Box<dyn Guard + Send>);
     let Ok(Some(mut s)) = Store::mount(&mut d, any) else {
         return;
     };

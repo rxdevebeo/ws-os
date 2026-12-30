@@ -4,72 +4,47 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use wsos_store::{At, BLOCK, Block, Disk, Error, Guard, Kind, ROOT, Seal, Store, Sum, View, hash};
+use wsos_store::{BLOCK, Block, Disk, Error, Guard, Kind, ROOT, Store, Sum, View, hash};
 
-/// Пробный шифр: поток от одноразового числа и метка. Не защищает ничего, но
-/// замечает всё, что заметил бы настоящий: чужое место, чужой ключ, повтор
-/// числа ([`Toy::seal`] — счётчик), чтение без расшифровки.
-pub struct Toy {
-    pub epoch: u64,
-    pub counter: u64,
-}
-
-impl Toy {
-    fn stream(epoch: u64, counter: u64, data: &mut Block) {
-        for (i, w) in data.chunks_mut(8).enumerate() {
-            let k = hash(epoch ^ counter.rotate_left(32), &(i as u64).to_le_bytes());
-            w.iter_mut().zip(k.to_le_bytes()).for_each(|(b, k)| *b ^= k);
+/// Настоящий шифр с ключом машины из единиц и повторимыми «случайными» числами.
+/// Ключ диска — новый при разметке, при монтировании — из суперблока.
+fn cipher(keys: &[u8]) -> Option<Box<dyn Guard + Send>> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use wsos_cipher::{Cipher, Cpu, Random, Secret, unwrap, wrap};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    fn fill(out: &mut [u8]) -> Result<(), ()> {
+        for part in out.chunks_mut(8) {
+            let n = hash(5, &NEXT.fetch_add(1, Relaxed).to_le_bytes()).to_le_bytes();
+            part.copy_from_slice(&n[..part.len()]);
         }
+        Ok(())
     }
-
-    fn tag(at: &At, epoch: u64, counter: u64, data: &Block) -> [u8; 16] {
-        let seed = hash(7, format!("{at:?} {epoch} {counter}").as_bytes());
-        let mut t = [0; 16];
-        t[..8].copy_from_slice(&hash(seed, data).to_le_bytes());
-        t[8..].copy_from_slice(&hash(!seed, data).to_le_bytes());
-        t
-    }
+    // SAFETY: в процессе xmm при вызове функции ничьи.
+    let cpu = unsafe { Cpu::detect(|| {}) };
+    let machine = [1; 32];
+    let (disk, keys) = if keys.is_empty() {
+        let mut disk = Secret::default();
+        fill(&mut disk[..]).ok()?;
+        let mut nonce = [0; 12];
+        fill(&mut nonce).ok()?;
+        let keys = wrap(cpu, &machine, 0, &disk, nonce);
+        (disk, keys)
+    } else {
+        (unwrap(cpu, &machine, 0, keys)?, keys.to_vec())
+    };
+    let random = Random { fill, copy_of: || 0 };
+    Some(Box::new(Cipher::new(cpu, random, disk, &keys)?))
 }
 
-impl Guard for Toy {
-    fn id(&self) -> u8 {
-        200
-    }
-    fn wide(&self) -> bool {
-        true
-    }
-    fn seal(&mut self, at: &At, data: &mut Block) -> Seal {
-        self.counter += 1;
-        Toy::stream(self.epoch, self.counter, data);
-        let mut s = [0; 32];
-        s[..16].copy_from_slice(&Toy::tag(at, self.epoch, self.counter, data));
-        s[16..24].copy_from_slice(&self.epoch.to_le_bytes());
-        s[24..].copy_from_slice(&self.counter.to_le_bytes());
-        s
-    }
-    fn open(&self, at: &At, seal: &Seal, data: &mut Block) -> bool {
-        let n = |i: usize| u64::from_le_bytes(seal[i..i + 8].try_into().unwrap());
-        if Toy::tag(at, n(16), n(24), data) != seal[..16] {
-            return false;
-        }
-        Toy::stream(n(16), n(24), data);
-        true
-    }
-}
-
-pub fn guard(id: u8) -> Option<Box<dyn Guard + Send>> {
-    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub fn guard(id: u8, keys: &[u8]) -> Option<Box<dyn Guard + Send>> {
     match id {
         0 => Some(Box::new(Sum)),
-        200 => Some(Box::new(Toy {
-            epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            counter: 0,
-        })),
+        wsos_cipher::ID => cipher(keys),
         _ => None,
     }
 }
 
-pub const GUARDS: [u8; 2] = [0, 200];
+pub const GUARDS: [u8; 2] = [0, wsos_cipher::ID];
 
 /// Блок и содержимое; `None` — сброс.
 pub type Write = Option<(u64, Box<Block>)>;
