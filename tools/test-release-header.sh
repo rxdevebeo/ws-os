@@ -5,7 +5,9 @@
 #   - машина остановлена до повтора, а блок 0 при загрузке не читается: по
 #     копии проба не начинается, и блок 0 с отменой не переписывается;
 #   - зеркало выпусков на двух NVMe, один диск отказал: ответ на команду
-#     говорит, что решение только на другом.
+#     говорит, что решение только на другом;
+#   - заголовки пары одинаковы, а база цела только на первом диске: выпуск без
+#     базы отклонён, с базой — записан на оба.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -37,7 +39,11 @@ for name in factory v2; do
     printf 'volume = true\n\n[program.%s]\ncommand = ["/bin/hello"]\nprofile = "unrestricted"\nrestart = false\n' $name >"$work/$name.toml"
 done
 wsos_bundle "$work/v2.img" --rootfs "$work/root" --manifest "$work/v2.toml" >/dev/null
-ssh-keygen -q -Y sign -f "$keys/release" -n wsos-release "$work/v2.img" </dev/null
+mkdir -p "$work/base/bin" "$work/app/etc"
+cp "$hello" "$work/base/bin/hello"
+echo v3 >"$work/app/etc/marker"
+wsos_bundle "$work/v3.img" --rootfs "$work/app" --manifest "$work/v2.toml" --base "$work/base" >/dev/null
+for name in v2 v3; do ssh-keygen -q -Y sign -f "$keys/release" -n wsos-release "$work/$name.img" </dev/null; done
 for disk in releases a b; do truncate -s 64M "$work/$disk.img"; done
 truncate -s 160M "$work/data.img"
 last=$(((64 << 20) - 4096))
@@ -137,5 +143,40 @@ out=$(console release) || fail "release: $out"
 grep -q "one of the two release disks has failed" <<<"$out" || fail "release молчит об отказавшем диске: $out"
 stop
 echo "ok   зеркало выпусков: отказ одного диска назван в ответе"
+
+# 4. На втором диске пары испорчена база, отметка о ней осталась.
+truncate -s 0 "$work/a.img" "$work/b.img"
+truncate -s 64M "$work/a.img" "$work/b.img"
+disk "$work/b.img"
+boot
+wait_log "NVMe releases mirror in sync" 60 || fail "новая пара не собралась: $(grep -a 'release' "$log")"
+set_v3() { cat "$work/v3.img.sig" "$work/v3.img" "$@" | console release set; }
+out=$(set_v3 "$work/v3.img.base") || fail "выпуск с базой: $out"
+out=$(console release cancel) || fail "release cancel: $out"
+out=$(set_v3) || fail "целая база на обоих дисках не принята: $out"
+out=$(console release cancel) || fail "release cancel: $out"
+stop
+cmp "$work/a.img" "$work/b.img" || fail "диски пары разошлись"
+python3 -I - "$work/b.img" "$(stat -c %s "$work/v3.img.base")" <<'EOF'
+import os, sys
+with open(sys.argv[1], "r+b") as f:
+    slot = (os.fstat(f.fileno()).st_size // 4096 - 1) // 2
+    at = (1 + slot - -(-int(sys.argv[2]) // 4096)) * 4096  # база — в конце слота A
+    f.seek(at)
+    byte = f.read(1)[0]
+    assert byte, "здесь не база"
+    f.seek(at)
+    f.write(bytes([byte ^ 255]))
+EOF
+disk "$work/b.img"
+boot
+wait_log "NVMe releases mirror in sync" 60 || fail "пара с испорченной базой не собралась: $(grep -a 'release' "$log")"
+out=$(set_v3) && fail "выпуск принят, хотя на втором диске база испорчена: $out"
+grep -q "is not on the server" <<<"$out" || fail "испорченная база на втором диске: $out"
+wait_log "is not whole on the disk (bad checksum): it must be sent again" 10 || fail "порча базы не названа: $(grep -a 'release' "$log")"
+out=$(set_v3 "$work/v3.img.base") || fail "выпуск с базой после порчи: $out"
+stop
+cmp "$work/a.img" "$work/b.img" || fail "база записана не на оба диска"
+echo "ok   зеркало выпусков: база, испорченная на одном диске, не считается сохранённой"
 no_panic "$log" || fail "ошибка в логе ядра"
 rm -rf "$work"
