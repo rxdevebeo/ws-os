@@ -2658,6 +2658,11 @@ async fn run_thread(mut t: Thread) {
             }
             yield_now().await;
         }
+        // Программа `keep` теста выходит, но не кончается.
+        #[cfg(feature = "migrate-fault-test")]
+        while proc.name == "keep" && crate::migrate::faulty("fault-exit").await {
+            crate::timer::sleep_ms(200).await;
+        }
         // Дескрипторы закрываются с последним потоком, как в Linux: ссылка на
         // процесс у задачи ядра не держит порт занятым для замены.
         let files = proc.files.lock().take();
