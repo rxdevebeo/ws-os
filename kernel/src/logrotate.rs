@@ -41,6 +41,7 @@ fn find(area: &str, pattern: &str) -> Vec<Found> {
         }
         let files = t.list(&dir).into_iter().filter_map(|(n, node)| {
             let old = logfiles::role(name, &n)?;
+            let mode = node.mode();
             let Kind::Mem(file) = node.kind else {
                 return None;
             };
@@ -49,7 +50,7 @@ fn find(area: &str, pattern: &str) -> Vec<Found> {
             if file.damaged() {
                 return None;
             }
-            Some(Found { path: alloc::format!("{dir}/{n}"), old, file, mode: node.mode })
+            Some(Found { path: alloc::format!("{dir}/{n}"), old, file, mode })
         });
         files.collect()
     })

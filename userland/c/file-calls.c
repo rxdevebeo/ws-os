@@ -54,6 +54,60 @@ static void make(const char *name, size_t len) {
     CHECK(close(fd) == 0);
 }
 
+// Names of one file share its number and mode, and the count follows them.
+static void hard_links(void) {
+    struct stat a, b;
+    make("one", 10);
+    int fd = open("one", O_RDWR);
+    CHECK(fd >= 0 && link("one", "zero") == 0);
+    CHECK(chmod("one", 0751) == 0);
+    CHECK(stat("one", &a) == 0 && stat("zero", &b) == 0);
+    CHECK(a.st_ino == b.st_ino && a.st_nlink == 2 && b.st_nlink == 2 && b.st_mode == a.st_mode);
+    struct statx x;
+    CHECK(statx(AT_FDCWD, "zero", 0, STATX_BASIC_STATS, &x) == 0);
+    CHECK(x.stx_ino == a.st_ino && x.stx_nlink == 2 && x.stx_mode == a.st_mode);
+    CHECK(unlink("one") == 0 && fstat(fd, &a) == 0 && a.st_nlink == 1);
+    // The name it was opened by is gone.
+    CHECK(fchmod(fd, 0640) == 0 && stat("zero", &b) == 0 && (b.st_mode & 07777) == 0640);
+    CHECK(rename("zero", "two") == 0 && stat("two", &b) == 0 && b.st_nlink == 1 && b.st_ino == a.st_ino);
+    CHECK(unlink("two") == 0 && fstat(fd, &a) == 0 && a.st_nlink == 0 && a.st_ino == b.st_ino);
+    CHECK(close(fd) == 0);
+}
+
+static int listed(int dir, const char *name) {
+    char buf[1024];
+    int found = 0;
+    long n;
+    CHECK(lseek(dir, 0, SEEK_SET) == 0);
+    while ((n = syscall(SYS_getdents64, dir, buf, sizeof buf)) > 0)
+        for (long at = 0; at < n; at += *(unsigned short *)(buf + at + 16))
+            found |= strcmp(buf + at + 19, name) == 0;
+    return n < 0 ? -errno : found;
+}
+
+// An open directory is the same one after a rename, whatever has its old name.
+static void moved_directory(void) {
+    struct stat held, now;
+    CHECK(mkdir("work", 0700) == 0);
+    make("work/old", 10);
+    int dir = open("work", O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0 && rename("work", "done") == 0 && mkdir("work", 0755) == 0);
+    make("work/new", 20);
+    CHECK(listed(dir, "old") == 1 && listed(dir, "new") == 0);
+    CHECK(faccessat(dir, "new", F_OK, 0) == -1 && errno == ENOENT);
+    CHECK(fstatat(dir, "old", &now, 0) == 0 && now.st_size == 10);
+    CHECK(fstat(dir, &held) == 0 && stat("done", &now) == 0);
+    CHECK(held.st_ino == now.st_ino && held.st_mode == now.st_mode);
+    CHECK(unlinkat(dir, "old", 0) == 0 && access("done/old", F_OK) == -1);
+    int fd = openat(dir, "made", O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0 && close(fd) == 0 && access("done/made", F_OK) == 0);
+    CHECK(unlink("done/made") == 0 && rmdir("done") == 0);
+    CHECK(listed(dir, "new") == -ENOENT);
+    CHECK(fchmod(dir, 0750) == 0 && fstat(dir, &held) == 0 && (held.st_mode & 07777) == 0750);
+    CHECK(openat(dir, "new", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(close(dir) == 0 && unlink("work/new") == 0 && rmdir("work") == 0);
+}
+
 // ---- Same answers on both paths -------------------------------------------
 // The answer goes to a page the kernel has to provide first: CPU 0 does that,
 // so the call runs there. The next one, to the same page, stays on the core.
@@ -698,6 +752,10 @@ int main(int argc, char **argv) {
         answers(dir);
         answers(dir);
         descriptor_links();
+        for (int i = 0; i < 2; ++i) {
+            hard_links();
+            moved_directory();
+        }
         watches();
         // Twice, for the same reason.
         read_and_written();

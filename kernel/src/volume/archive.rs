@@ -524,7 +524,7 @@ pub async fn list(path: &str, snapshot: Option<&str>) -> Result<String, String> 
             TreeKind::Mem(file) => format!("{}", file.len()),
             TreeKind::File(data) => format!("{}", data.len()),
         };
-        line(&mut text, &name, node.mode, &what);
+        line(&mut text, &name, node.mode(), &what);
     }
     Ok(text)
 }
@@ -937,7 +937,7 @@ fn swap(new: &Nodes, area: Option<&str>) -> Result<Nodes, i64> {
         let old: Nodes = t
             .inside(MOUNT)
             .filter(|(p, _)| ours(p))
-            .map(|(p, n)| (p, n.mode, n.kind.clone()))
+            .map(|(p, n)| (p, n.mode(), n.kind.clone()))
             .collect();
         // Как при загрузке тома: его имена — сверх запаса, оставленного программам.
         t.grow_node_limit(new.len().saturating_sub(old.len()));

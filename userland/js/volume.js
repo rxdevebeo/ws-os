@@ -345,6 +345,8 @@ Bun.serve({
             append: () => fs.appendFileSync(a, b),
             create: () => fs.closeSync(fs.openSync(a, "wx")),
             stat: () => fs.statSync(a).size,
+            names: () => [a, b].map((p) => fs.statSync(p)).map((s) => `${(s.mode & 0o777).toString(8)}/${s.nlink}`).join(" ")
+              + (fs.statSync(a).ino === fs.statSync(b).ino ? " same" : " different"),
             mtime: () => fs.statSync(a).mtimeMs,
             utimes: () => fs.utimesSync(a, Number(b), Number(b)),
             read: () => fs.readFileSync(a, "utf8").trim(),

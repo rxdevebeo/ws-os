@@ -6,18 +6,29 @@
 //! (включая `.`, `..` и ссылки), чтобы операции задевали одни и те же узлы.
 //! После каждой операции проверяются инварианты; нарушение — паника.
 
-use crate::{FileData, Kind, Node, Tree, normalize, parent_of};
+use crate::{FileData, Kind, Names, Node, Tree, normalize, parent_of};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Файл в памяти для проверки: только длина.
-pub struct TestFile;
+pub struct TestFile(Names);
+
+impl TestFile {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self(Names::new())
+    }
+}
 
 impl FileData for TestFile {
     fn len(&self) -> u64 {
         0
+    }
+
+    fn names(&self) -> Option<&Names> {
+        Some(&self.0)
     }
 }
 

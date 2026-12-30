@@ -1337,9 +1337,9 @@ fn replacing_a_directory_keeps_what_is_inside() {
     t.insert("/d/f".into(), Kind::File(b"x"), 0o100644).unwrap();
     let mut dir = t.lookup("/", "/d", true).unwrap().1;
     let file = t.lookup("/", "/d/f", true).unwrap().1;
-    dir.mode = 0o40700;
+    dir.set_mode(0o40700);
     t.replace("/d", dir.clone());
-    assert_eq!(t.lookup("/", "/d", true).unwrap().1.mode, 0o40700);
+    assert_eq!(t.lookup("/", "/d", true).unwrap().1.mode(), 0o40700);
     t.replace("/d", file);
     assert!(matches!(t.lookup("/", "/d", true).unwrap().1.kind, Kind::Dir));
     t.replace("/d/f", dir);
@@ -1376,4 +1376,91 @@ fn long_links_run_out_of_steps() {
     let find = |i: u32| t.lookup("/", &format!("{deep}/{i}"), true).map(|(p, _)| p);
     assert_eq!(find(7).unwrap(), "/end");
     assert_eq!(find(0), Err(-ELOOP));
+}
+
+/// Имена одного файла: один номер, одни права и общее число имён, где бы файл
+/// ни назвали. Открытый файл видит и последнее удаление.
+#[test]
+fn names_of_one_file_share_its_number_and_mode() {
+    use std::sync::Arc;
+    use wsos_tmpfs::check::TestFile;
+    use wsos_tmpfs::{FileData, Kind, Tree};
+    let (mut t, _) = Tree::<TestFile>::from_layers(&[], 64, |_| true);
+    let file = Arc::new(TestFile::new());
+    let open = || file.names().unwrap();
+    assert_eq!((open().mode(), open().links()), (None, 0));
+    let a = t.insert("/a".into(), Kind::Mem(file.clone()), 0o100644).unwrap();
+    // Права нового имени — у файла уже есть свои.
+    let z = t.insert("/z".into(), Kind::Mem(file.clone()), 0o100600).unwrap();
+    assert_eq!((a.ino, a.mode(), a.links()), (z.ino, 0o100644, 2));
+    let mut node = t.lookup("/", "/a", true).unwrap().1;
+    node.set_mode(0o100755);
+    t.replace("/a", node);
+    for name in ["/a", "/z"] {
+        let n = t.lookup("/", name, true).unwrap().1;
+        assert_eq!((n.ino, n.mode(), n.links()), (a.ino, 0o100755, 2), "{name}");
+    }
+    // Перенос числа имён не меняет, замена и удаление — меняют.
+    t.rename("/a", "/b", false).unwrap();
+    assert_eq!(open().links(), 2);
+    let other = Arc::new(TestFile::new());
+    t.insert("/c".into(), Kind::Mem(other.clone()), 0o100600).unwrap();
+    t.rename("/c", "/b", false).unwrap();
+    assert_eq!((open().links(), other.names().unwrap().links()), (1, 1));
+    t.remove("/z", false).unwrap();
+    assert_eq!((open().links(), open().mode()), (0, Some(0o100755)));
+    // Файл выпуска, который начали писать, и каталог целиком.
+    t.insert("/d".into(), Kind::Dir, 0o40755).unwrap();
+    let mut copy = t.insert("/d/f".into(), Kind::File(b"x"), 0o100640).unwrap();
+    copy.kind = Kind::Mem(file.clone());
+    t.replace("/d/f", copy);
+    assert_eq!((open().links(), open().mode()), (1, Some(0o100640)));
+    t.remove_dir("/d");
+    assert_eq!(open().links(), 0);
+    t.assert_sums();
+}
+
+/// Каталог находится по номеру, куда бы его ни перенесли; под прежним путём
+/// может быть уже другой.
+#[test]
+fn a_directory_is_found_by_its_number() {
+    use std::sync::Arc;
+    use wsos_tmpfs::check::TestFile;
+    use wsos_tmpfs::{Kind, Tree, View};
+    let (mut t, _) = Tree::<TestFile>::from_layers(&[], 256, |_| true);
+    let dir = |t: &mut Tree<TestFile>, path: &str| t.insert(path.into(), Kind::Dir, 0o40755).unwrap().ino;
+    dir(&mut t, "/data");
+    t.set_shared("/data");
+    for path in ["/data/.apps", "/data/.apps/b", "/data/.apps/c"] {
+        dir(&mut t, path);
+    }
+    let binds = Arc::new(View {
+        mounts: vec![("/data".into(), "/data/.apps/b".into())],
+        ..View::default()
+    });
+    for view in [None, Some(binds)] {
+        t.view_bound(0, view.clone());
+        let look = |t: &Tree<TestFile>, ino, was: &str| t.seen_by(0, view.as_deref()).dir_path(ino, was);
+        let (up, work) = (dir(&mut t, "/data/up"), dir(&mut t, "/data/up/work"));
+        assert_eq!(look(&t, work, "/data/up/work").as_deref(), Some("/data/up/work"));
+        t.rename("/data/up/work", "/data/up/done", false).unwrap();
+        let new = dir(&mut t, "/data/up/work");
+        t.rename("/data/up", "/data/top", false).unwrap();
+        for (ino, was, now) in [
+            (work, "/data/up/work", "/data/top/done"),
+            (new, "/data/up/work", "/data/top/work"),
+            (up, "/data/up", "/data/top"),
+        ] {
+            assert_eq!(look(&t, ino, was).as_deref(), Some(now));
+        }
+        t.remove("/data/top/done", true).unwrap();
+        assert_eq!(look(&t, work, "/data/up/work"), None);
+        t.remove_dir("/data/top");
+        t.assert_sums();
+    }
+    // Чужая область не находится и по номеру.
+    t.view(0);
+    let theirs = dir(&mut t, "/data/.apps/c/secret");
+    let mine = View { mounts: vec![("/data".into(), "/data/.apps/b".into())], foreign: vec!["/data/.apps".into()], ..View::default() };
+    assert_eq!(t.seen_by(0, Some(&mine)).dir_path(theirs, "/data/secret"), None);
 }

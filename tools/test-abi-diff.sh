@@ -10,7 +10,7 @@ source tools/qemu-server.sh
 SEED=${SEED:-1} COUNT=${COUNT:-40} SECTION=${SECTION:-all}
 mkdir -p out
 work=$(mktemp -d out/test-abi-diff.XXXXXX)
-trap 'rm -rf -- "$work"' EXIT
+trap 'chmod -R u+rwx "$work"; rm -rf -- "$work"' EXIT
 root=$work/root
 mkdir -p "$root/bin" "$root/lib/x86_64-linux-gnu" "$root/lib64"
 gcc -Wall -Wextra -Werror -Wno-unused-result -Wno-format-truncation -O2 -fPIE -pie \

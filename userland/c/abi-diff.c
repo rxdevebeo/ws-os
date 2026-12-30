@@ -667,11 +667,12 @@ static void file_sequence(void) {
     mkdir(root, 0700);
     strcpy(base, root);
     mkdir(path("d"), 0700);
-    int f[3] = {open(path("a"), O_RDWR | O_CREAT, 0600), open(path("d/a"), O_RDWR | O_CREAT, 0600), -1};
+    int f[3] = {open(path("a"), O_RDWR | O_CREAT, 0600), open(path("d/a"), O_RDWR | O_CREAT, 0600),
+                open(path("d"), O_RDONLY | O_DIRECTORY)};
     for (step = 0; step < STEPS; step++) {
         int k = below(3), i = below(6), j = below(6);
         long at = below(3) ? below(9000) : 0, n = 1 + below(below(2) ? 100 : 6000);
-        switch (below(17)) {
+        switch (below(20)) {
         case 0: case 1: case 2: {
             static const int flags[] = {O_RDWR | O_CREAT, O_RDWR, O_RDONLY, O_WRONLY | O_CREAT | O_APPEND, O_RDWR | O_CREAT | O_EXCL,
                                         O_RDWR | O_CREAT | O_TRUNC, O_RDONLY | O_DIRECTORY, O_WRONLY | O_TRUNC};
@@ -718,8 +719,53 @@ static void file_sequence(void) {
             struct stat s = {0};
             long r = below(2) ? stat(path(names[i]), &s) : fstat(f[k], &s);
             const char *text = err(r);
-            line("stat %s/f%d = %s %s size %ld", names[i], k, text, S_ISDIR(s.st_mode) ? "dir" : S_ISREG(s.st_mode) ? "file" : "none",
-                 S_ISREG(s.st_mode) ? (long)s.st_size : 0);
+            // У каталога число ссылок и размер — дело файловой системы.
+            int file = S_ISREG(s.st_mode), same = 0;
+            for (int q = 0; q < 3; q++) {
+                struct stat open = {0};
+                same |= (r == 0 && f[q] >= 0 && fstat(f[q], &open) == 0 && open.st_ino == s.st_ino) << q;
+            }
+            line("stat %s/f%d = %s %s size %ld mode %o links %d same %d", names[i], k, text, S_ISDIR(s.st_mode) ? "dir" : file ? "file" : "none",
+                 file ? (long)s.st_size : 0, s.st_mode & 07777, file ? (int)s.st_nlink : 0, same);
+            break;
+        }
+        case 16: {
+            // Владельцу — всё: у программы WS-OS права root, на Linux их может не быть.
+            int mode = 0700 | below(64);
+            if (below(2)) line("chmod %s %o = %s", names[i], mode, err(chmod(path(names[i]), mode)));
+            else line("fchmod f%d %o = %s", k, mode, err(fchmod(f[k], mode)));
+            break;
+        }
+        case 17: {
+            if (below(2)) k = 2; // чаще — каталог
+            int inside = openat(f[k], "a", O_RDONLY);
+            const char *text = inside < 0 ? err(-1) : "ok";
+            struct stat s = {0};
+            if (inside >= 0) fstat(inside, &s), close(inside);
+            line("openat f%d a = %s size %ld", k, text, S_ISREG(s.st_mode) ? (long)s.st_size : 0);
+            break;
+        }
+        case 18: {
+            // Каталог дескриптора, где бы он теперь ни лежал.
+            char all[600] = "";
+            if (below(2)) k = 2;
+            const char *found[16];
+            int count = 0, copy = dup(f[k]);
+            DIR *d = copy < 0 ? NULL : fdopendir(copy);
+            const char *text = d ? "ok" : err(-1);
+            if (d) rewinddir(d);
+            for (struct dirent *e; d && count < 16 && (e = readdir(d));) found[count++] = e->d_name;
+            for (int a = 0; a < count; a++)
+                for (int b = a + 1; b < count; b++)
+                    if (strcmp(found[a], found[b]) > 0) {
+                        const char *t = found[a];
+                        found[a] = found[b], found[b] = t;
+                    }
+            for (int q = 0; q < count; q++) snprintf(all + strlen(all), sizeof all - strlen(all), " %s", found[q]);
+            line("list f%d = %s%s", k, text, all);
+            // Позиция в конце каталога у каждой файловой системы своя.
+            if (d) rewinddir(d), closedir(d);
+            else if (copy >= 0) close(copy);
             break;
         }
         case 15: {
@@ -728,7 +774,7 @@ static void file_sequence(void) {
             line("fadvise f%d %ld %d = %s", k, size, advice, err(syscall(SYS_fadvise64, f[k], at, size, advice)));
             break;
         }
-        case 14: line("link %s %s = %s", names[i], names[j], err(link(path(names[i]), path(names[j])))); break;
+        case 14: case 19: line("link %s %s = %s", names[i], names[j], err(link(path(names[i]), path(names[j])))); break;
         default: {
             struct dirent **list;
             char all[600] = "";

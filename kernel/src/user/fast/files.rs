@@ -74,20 +74,22 @@ struct Meta {
     ino: u64,
     size: u64,
     times: Times,
+    links: u32,
 }
 
 impl Meta {
     fn of(n: &Node) -> Self {
         Self {
-            mode: n.mode,
+            mode: n.mode(),
             ino: n.ino,
             size: n.size(),
             times: files::node_times(n),
+            links: n.links(),
         }
     }
 
     fn stat(&self) -> [u8; 144] {
-        files::stat_bytes(self.mode, self.ino, self.size, self.times)
+        files::stat_bytes(self.mode, self.ino, self.size, self.times, self.links)
     }
 }
 
@@ -125,18 +127,24 @@ fn find<R>(
     if path.is_empty() {
         return None;
     }
+    let mut from = None;
     let full = if path.starts_with('/') {
         fs::normalize("/", path)
     } else if dirfd == CWD {
         fs::normalize(&proc.files.lock().cwd, path)
     } else {
-        fs::normalize(&proc.files.lock().dir_path(dirfd as u64)?, path)
+        let dir = from.insert(proc.files.lock().dir_path(dirfd as u64)?);
+        fs::normalize(&dir.0, path)
     };
     if files::may_be_synthetic(&full) {
         return None;
     }
     let policy = &proc.policy;
     fs::peek(policy.generation, policy.binds.as_ref(), |tree| {
+        // Каталог дескриптора переименовали или удалили.
+        if from.is_some_and(|(was, ino)| tree.dir_path(ino, &was).is_none_or(|now| now != was)) {
+            return None;
+        }
         if stored::leads(policy, tree, &full, follow) {
             return None;
         }
@@ -215,13 +223,14 @@ fn open_stat(proc: &Process, fd: u64) -> Option<[u8; 144]> {
     // Права и метки могли смениться после открытия.
     let now = || {
         fs::peek(policy.generation, policy.binds.as_ref(), |tree| {
-            let (_, n) = tree.find("/", &f.path, false).ok()?;
-            f.is_node(n).then(|| (n.mode, files::node_times(n)))
+            let path = files::dir_now(tree, &f)?;
+            let (_, n) = tree.find("/", &path, false).ok()?;
+            f.is_node(n).then(|| (n.mode(), files::node_times(n)))
         })
     };
     let (size, times, mode) = match &f.kind {
-        // Файл мог остаться без имени: метки — его.
-        FileKind::Mem(m) => (m.len(), m.times(), now()?.map(|n| n.0)),
+        // Общие у всех имён, и без имени — тоже его.
+        FileKind::Mem(m) => (m.len(), m.times(), m.names.mode()),
         FileKind::Dir(_) | FileKind::Data(Data::Static(_)) => {
             let now = now()?;
             let size = match &f.kind {
@@ -232,7 +241,7 @@ fn open_stat(proc: &Process, fd: u64) -> Option<[u8; 144]> {
         }
         _ => return None,
     };
-    Some(files::stat_bytes(mode.unwrap_or(f.mode), f.ino, size, times))
+    Some(files::stat_bytes(mode.unwrap_or(f.mode()), f.ino, size, times, f.links()))
 }
 
 /// access, faccessat.
@@ -246,7 +255,7 @@ pub(super) fn access(
     let mut buf = [0; MAX_PATH];
     let path = read_path(mem, path, &mut buf)?;
     let found = find(proc, dirfd, path, true, |canon, n| {
-        let runs = n.mode & 0o111 != 0 || n.mode & S_IFMT == S_IFDIR;
+        let runs = n.mode() & 0o111 != 0 || n.mode() & S_IFMT == S_IFDIR;
         if mode & 1 != 0 && !runs || mode & 2 != 0 && files::read_only(proc, &canon) {
             -EACCES
         } else {
@@ -299,7 +308,7 @@ pub(super) fn open(proc: &Process, mem: &Mem, dirfd: i64, path: u64, flags: u64)
             Kind::Mem(m) if m.damaged() => return Err(-EIO),
             Kind::Mem(m) => FileKind::Mem(m.clone()),
         };
-        Ok((kind, canon, n.mode, n.ino))
+        Ok((kind, canon, n.mode(), n.ino))
     })?;
     Some(match found.and_then(|r| r) {
         Ok((kind, canon, mode, ino)) => {

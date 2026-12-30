@@ -7,6 +7,7 @@
 #     посреди потока вставок; после загрузки — PRAGMA integrity_check и все
 #     подтверждённые до сброса строки на месте;
 #   - замена файла через rename после fsync: после сброса — новый файл целиком;
+#   - права файла с двумя именами и сами ссылки — после сброса те же;
 #   - перенос каталога из 2000 файлов (TREE; без KVM — 100): после сброса — всё под новым именем;
 #   - скорость: мс на транзакцию с fsync;
 #   - fsync файла в /tmp диск не занимает, а файла и каталога в /data — фиксирует.
@@ -51,6 +52,17 @@ moved=$(get "/tree?n=$tree" 240) || fail "/tree: $moved"
 out=$(get "/moved?n=$tree") || fail "/moved: $out"
 [[ $out == ok ]] || fail "перенос каталога: $out"
 echo "ok   каталог из $tree файлов перенесён за $moved мс"
+# Права, изменённые через одно имя файла, — у всех его имён и после загрузки,
+# какое бы имя ни шло первым.
+for pair in "m-a m-z" "n-z n-a"; do
+    read -r first second <<<"$pair"
+    get "/file?name=$first&data=x" >/dev/null || fail "файл $first"
+    out="$(get "/link?from=/data/$first&to=/data/$second")$(get "/fs?op=chmod&a=/data/$first")"
+    [[ $out == okok ]] || fail "ссылка и chmod $first: $out"
+    out=$(get "/fs?op=names&a=/data/$first&b=/data/$second")
+    [[ $out == "777/2 777/2 same" ]] || fail "имена одного файла различаются: $out"
+done
+get "/file?name=linked&data=x" >/dev/null || fail "фиксация ссылок"
 ms=$(get "/bench?n=50")
 echo "ok   том размечен, WAL, 50 транзакций подтверждены; транзакция с fsync — $ms мс"
 
@@ -109,6 +121,11 @@ out=$(get "/read?name=config.json") || fail "config.json: $out"
 [[ $out == v2 ]] || fail "config.json после сброса: $out"
 out=$(get "/moved?n=$tree" 120) || fail "/moved после сброса: $out"
 [[ $out == ok ]] || fail "перенос каталога после сброса: $out"
+for pair in "m-a m-z" "n-z n-a"; do
+    read -r first second <<<"$pair"
+    out=$(get "/fs?op=names&a=/data/$first&b=/data/$second")
+    [[ $out == "777/2 777/2 same" ]] || fail "права или ссылки $first потеряны после сброса: $out"
+done
 out=$(get /volume)
 grep -q "^config.json.tmp$" <<<"$out" && fail "остался временный файл: $out"
 echo "ok   после сброса: integrity_check ok, все подтверждённые строки на месте (1..50, 1000..$acked; всего $total), config.json — v2"

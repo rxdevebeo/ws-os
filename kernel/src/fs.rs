@@ -39,6 +39,10 @@ impl wsos_tmpfs::FileData for MemFile {
     fn len(&self) -> u64 {
         MemFile::len(self)
     }
+
+    fn names(&self) -> Option<&wsos_tmpfs::Names> {
+        Some(&self.names)
+    }
 }
 
 /// Содержимое файла в памяти — страницы по 4 КиБ в кадрах физической памяти,
@@ -62,6 +66,8 @@ pub struct MemFile {
     /// Метки времени, наносекунды Unix: меняются записью и усечением.
     mtime: AtomicI64,
     ctime: AtomicI64,
+    /// Номер узла, права и число имён: общие у жёстких ссылок.
+    pub names: wsos_tmpfs::Names,
     /// Номер файла в томе; 0 — его там нет.
     id: AtomicU32,
     /// Файл уже в списке изменённых ([`take_changed`]).
@@ -660,6 +666,7 @@ impl MemFile {
             maps: AtomicU64::new(0),
             writers: AtomicU64::new(0),
             writers_ever: AtomicU64::new(0),
+            names: wsos_tmpfs::Names::new(),
             mtime: AtomicI64::new(0),
             ctime: AtomicI64::new(0),
             id: AtomicU32::new(0),

@@ -40,6 +40,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use core::ops::Bound;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -80,6 +81,45 @@ const MAX_WALK: usize = 4 * PATH_MAX;
 #[allow(clippy::len_without_is_empty)]
 pub trait FileData {
     fn len(&self) -> u64;
+
+    /// Общее у имён файла; `None` — не ведётся, у каждого узла своё.
+    fn names(&self) -> Option<&Names> {
+        None
+    }
+}
+
+/// Общее у всех имён файла в памяти: номер, права и сколько имён. Меняет
+/// дерево, а читают и открытые дескрипторы.
+#[derive(Debug)]
+pub struct Names {
+    ino: AtomicU64,
+    mode: AtomicU32,
+    links: AtomicU32,
+}
+
+impl Names {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Names {
+            ino: AtomicU64::new(0),
+            mode: AtomicU32::new(0),
+            links: AtomicU32::new(0),
+        }
+    }
+
+    /// Права и тип; `None` — имени у файла не было никогда.
+    pub fn mode(&self) -> Option<u32> {
+        (self.ino.load(Relaxed) != 0).then(|| self.mode.load(Relaxed))
+    }
+
+    pub fn set_mode(&self, mode: u32) {
+        self.mode.store(mode, Relaxed);
+    }
+
+    /// Имён в дереве (`st_nlink`).
+    pub fn links(&self) -> u32 {
+        self.links.load(Relaxed)
+    }
 }
 
 /// Метки времени узла, наносекунды Unix (у файлов архива — его, 0 — нет). У файла в
@@ -122,8 +162,8 @@ impl<F> Clone for Kind<'_, F> {
 
 pub struct Node<'d, F> {
     pub kind: Kind<'d, F>,
-    /// Права и тип (st_mode).
-    pub mode: u32,
+    /// Права и тип; у файла в памяти — в [`Names`], здесь — при создании.
+    mode: u32,
     pub ino: u64,
     pub times: Times,
 }
@@ -140,6 +180,49 @@ impl<F> Clone for Node<'_, F> {
 }
 
 impl<F: FileData> Node<'_, F> {
+    fn names(&self) -> Option<&Names> {
+        match &self.kind {
+            Kind::Mem(m) => m.names(),
+            _ => None,
+        }
+    }
+
+    /// Права и тип (`st_mode`).
+    pub fn mode(&self) -> u32 {
+        self.names().and_then(Names::mode).unwrap_or(self.mode)
+    }
+
+    /// У файла в памяти — сразу для всех его имён.
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
+        if let Some(n) = self.names() {
+            n.set_mode(mode);
+        }
+    }
+
+    /// Имён у файла (`st_nlink`); каталоги и файлы выпуска ссылок не считают.
+    pub fn links(&self) -> u32 {
+        self.names().map_or(1, Names::links)
+    }
+
+    /// У содержимого стало именем больше: номер и права — общие с прежними.
+    fn named(&mut self) {
+        let Some(n) = self.names() else { return };
+        if n.links.fetch_add(1, Relaxed) == 0 {
+            n.mode.store(self.mode, Relaxed);
+            let _ = n.ino.compare_exchange(0, self.ino, Relaxed, Relaxed);
+        }
+        let ino = n.ino.load(Relaxed);
+        self.ino = ino;
+    }
+
+    /// Имени не стало.
+    fn unnamed(&self) {
+        if let Some(n) = self.names() {
+            n.links.fetch_sub(1, Relaxed);
+        }
+    }
+
     pub fn size(&self) -> u64 {
         match &self.kind {
             Kind::File(d) => d.len() as u64,
@@ -215,12 +298,11 @@ impl Ord for dyn AsKey + '_ {
 }
 
 /// Что известно о каталоге без обхода.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Dir {
-    /// Каталог, в котором он лежит.
+    /// Каталог, в котором он лежит, и имя в нём: путь находится и по номеру.
     up: u64,
-    /// Длина его имени.
-    name: u32,
+    name: Box<str>,
     /// Узлов внутри, на всю глубину.
     count: u32,
     /// Не меньше длины самого длинного пути внутри (от каталога, без первого
@@ -566,6 +648,44 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
 
     fn hides(&self, path: &str) -> bool {
         self.binds.is_some_and(|v| v.hides(path))
+    }
+
+    /// Нынешний путь каталога номер `ino`, который открыли по пути `was`: его
+    /// или каталог над ним могли переименовать, а под прежним путём — создать
+    /// другой. `None` — каталога нет или программе он больше не виден.
+    pub fn dir_path(&self, ino: u64, was: &str) -> Option<String> {
+        let here = |path: &str| {
+            let found = self.node(path);
+            found.is_some_and(|n| n.ino == ino && matches!(n.kind, Kind::Dir))
+        };
+        if here(was) {
+            return Some(was.to_string());
+        }
+        let mut names = Vec::new();
+        let mut dir = self.tree.dirs.get(&ino)?;
+        while dir.up != TOPS {
+            names.push(&*dir.name);
+            dir = self.tree.dirs.get(&dir.up)?;
+        }
+        let top = Top::of(self.generation);
+        let shared = self.tree.shared.iter().any(|s| **s == *dir.name);
+        let mut raw = match shared {
+            true => String::from(&*dir.name),
+            false if *dir.name == *top.as_str() => String::new(),
+            false => return None,
+        };
+        for name in names.iter().rev() {
+            raw.push('/');
+            raw.push_str(name);
+        }
+        if raw.is_empty() {
+            raw.push('/');
+        }
+        // Обратно к пути программы: подмена, если каталог внутри неё.
+        let mounts = self.binds.map_or(&[][..], |b| &b.mounts);
+        let inside = mounts.iter().filter(|(_, inner)| under(&raw, inner));
+        let bound = inside.map(|(user, inner)| alloc::format!("{user}{}", &raw[inner.len()..]));
+        bound.chain([raw.clone()]).find(|path| here(path))
     }
 
     /// [`Tree::lookup`] без копии узла: последнюю ссылку на файл, который
@@ -1085,8 +1205,8 @@ impl<'d, F: FileData> Tree<'d, F> {
             d.count += count;
             d.bytes += bytes;
             d.deep = d.deep.max(len);
-            bytes += u64::from(count) * u64::from(d.name + 1);
-            len = len.saturating_add(d.name + 1);
+            bytes += u64::from(count) * (d.name.len() as u64 + 1);
+            len = len.saturating_add(d.name.len() as u32 + 1);
             dir = d.up;
         }
     }
@@ -1096,7 +1216,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         while let Some(d) = self.dirs.get_mut(&dir) {
             d.count -= count;
             d.bytes -= bytes;
-            bytes += u64::from(count) * u64::from(d.name + 1);
+            bytes += u64::from(count) * (d.name.len() as u64 + 1);
             dir = d.up;
         }
     }
@@ -1123,7 +1243,7 @@ impl<'d, F: FileData> Tree<'d, F> {
                 node.ino,
                 Dir {
                     up: dir,
-                    name: name.len() as u32,
+                    name: name.into(),
                     count: 0,
                     deep: 0,
                     bytes: 0,
@@ -1143,6 +1263,7 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// Снимает узел; каталог — только пустой.
     fn detach(&mut self, dir: u64, name: &str) -> Option<Node<'d, F>> {
         let node = self.nodes.remove(&(dir, name) as &dyn AsKey)?;
+        node.unnamed();
         let (count, bytes, _) = self.whole(&node, name.len());
         if matches!(node.kind, Kind::Dir) {
             self.dirs.remove(&node.ino);
@@ -1161,7 +1282,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         if matches!(node.kind, Kind::Dir)
             && let Some(d) = self.dirs.get_mut(&node.ino)
         {
-            (d.up, d.name) = (to.0, to.1.len() as u32);
+            (d.up, d.name) = (to.0, to.1.into());
         }
         let (count, bytes, len) = self.whole(&node, to.1.len());
         let key = Key {
@@ -1350,9 +1471,9 @@ impl<'d, F: FileData> Tree<'d, F> {
         while let Some(dir) = left.pop() {
             while let Some((k, _)) = self.after(dir, None).next().filter(|(k, _)| k.dir == dir) {
                 let k = k.clone();
-                if let Some(n) = self.nodes.remove(&k)
-                    && self.dirs.remove(&n.ino).is_some()
-                {
+                let Some(n) = self.nodes.remove(&k) else { break };
+                n.unnamed();
+                if matches!(n.kind, Kind::Dir) && self.dirs.remove(&n.ino).is_some() {
                     left.push(n.ino);
                 }
             }
@@ -1599,7 +1720,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         assert_eq!(self.dirs.len(), self.nodes.values().filter(is_dir).count());
         for (k, n) in self.nodes.iter().filter(|(_, n)| is_dir(n)) {
             let d = &self.dirs[&n.ino];
-            assert_eq!((d.up, d.name as usize), (k.dir, k.name.len()));
+            assert_eq!((d.up, &d.name), (k.dir, &k.name));
             let (mut count, mut bytes, mut deep) = (0, 0, 0);
             for (path, n) in self.walk(n.ino, "/") {
                 count += 1;
@@ -1693,12 +1814,13 @@ impl<'d, F: FileData> Tree<'d, F> {
         }
         let area = self.area_of(&path);
         self.next_ino += 1;
-        let node = Node {
+        let mut node = Node {
             kind,
             mode,
             ino: self.next_ino,
             times: Times::at((self.clock)()),
         };
+        node.named();
         self.attach(dir, &name, node.clone());
         self.note(&raw);
         if let Some(i) = area {
@@ -1709,12 +1831,17 @@ impl<'d, F: FileData> Tree<'d, F> {
     }
 
     /// Заменяет узел по каноническому пути (запись в файл архива, chmod).
-    pub fn replace(&mut self, path: &str, node: Node<'d, F>) {
+    pub fn replace(&mut self, path: &str, mut node: Node<'d, F>) {
         if let Some(n) = self.node_mut(path) {
             // Каталог остаётся собой: содержимое записано под его номером.
             if matches!(n.kind, Kind::Dir) || matches!(node.kind, Kind::Dir) {
                 (n.mode, n.times) = (node.mode, node.times);
             } else {
+                let same = matches!((&n.kind, &node.kind), (Kind::Mem(a), Kind::Mem(b)) if Arc::ptr_eq(a, b));
+                if !same {
+                    n.unnamed();
+                    node.named();
+                }
                 *n = node;
             }
             let raw = self.bound(path).into_owned();
@@ -1926,7 +2053,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         let base = self.bound(from).into_owned();
         let last = at.take();
         if last.is_none() {
-            self.insert(String::from(to), Kind::Dir, top.mode)?;
+            self.insert(String::from(to), Kind::Dir, top.mode())?;
         }
         let mut walk = self.walk(top.ino, &base);
         if let Some(last) = &last {
@@ -1956,7 +2083,10 @@ impl<'d, F: FileData> Tree<'d, F> {
         for (k, n) in inside {
             let path = alloc::format!("{to}{k}");
             let dir = matches!(n.kind, Kind::Dir);
-            self.insert(path.clone(), n.kind, n.mode)?;
+            {
+                let mode = n.mode();
+                self.insert(path.clone(), n.kind, mode)?;
+            }
             // Файлы — с прежними метками: копия делается при каждом запуске,
             // и `.pyc` рядом с исходником не должен устаревать.
             if !dir {

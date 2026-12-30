@@ -200,7 +200,8 @@ pub struct OpenFile {
     pub turn: AsyncLock,
     /// Канонический путь (для fstat, getdents64, /proc/self/fd).
     pub path: String,
-    pub mode: u32,
+    /// Вид и права при открытии; у каталога без имени — нынешние.
+    mode: AtomicU32,
     pub ino: u64,
     /// Флаги open (O_NONBLOCK и O_APPEND меняет fcntl F_SETFL, O_NONBLOCK — и
     /// ioctl FIONBIO).
@@ -267,6 +268,26 @@ impl OpenFile {
             _ => {}
         }
         Ok(())
+    }
+
+    pub fn mode(&self) -> u32 {
+        self.mode.load(Ordering::Relaxed)
+    }
+
+    /// Права файла в памяти; `None` — имени у него не было.
+    fn mode_now(&self) -> Option<u32> {
+        match &self.kind {
+            FileKind::Mem(m) => m.names.mode(),
+            _ => None,
+        }
+    }
+
+    /// Имён у файла (`st_nlink`); без имён бывает только файл в памяти.
+    pub fn links(&self) -> u32 {
+        match &self.kind {
+            FileKind::Mem(m) => m.names.links(),
+            _ => 1,
+        }
     }
 
     /// Файл дерева: каталог, файл выпуска или файл в памяти.
@@ -404,7 +425,7 @@ fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
         pos: IrqMutex::new("file pos", 0),
         turn: AsyncLock::new("file position"),
         path: path.to_string(),
-        mode,
+        mode: AtomicU32::new(mode),
         ino: 0,
         flags: AtomicU32::new(0),
     })
@@ -512,10 +533,10 @@ impl FdTable {
         Some(self.fds.get(fd as u32 as usize)?.as_ref()?.cloexec)
     }
 
-    /// Путь открытого каталога дерева `fd`.
-    pub fn dir_path(&self, fd: u64) -> Option<String> {
+    /// Путь, по которому открыли каталог дерева `fd`, и номер узла.
+    pub fn dir_path(&self, fd: u64) -> Option<(String, u64)> {
         let f = &self.fds.get(fd as u32 as usize)?.as_ref()?.file;
-        matches!(f.kind, FileKind::Dir(_)).then(|| f.path.clone())
+        matches!(f.kind, FileKind::Dir(_)).then(|| (f.path.clone(), f.ino))
     }
 
     /// Имя программы на другом конце принятого соединения с порта `port`
@@ -703,7 +724,7 @@ fn is_notifier(t: &Thread) -> bool {
 
 /// Синтетический файл по пути с `/` в конце (`/dev/null/`) — `ENOTDIR`.
 fn as_asked(path: &str, f: &OpenFile) -> Result<(), i64> {
-    if fs::wants_dir(path) && f.mode & S_IFMT != S_IFDIR {
+    if fs::wants_dir(path) && f.mode() & S_IFMT != S_IFDIR {
         return Err(-fs::ENOTDIR);
     }
     Ok(())
@@ -1009,6 +1030,15 @@ pub fn read_path(t: &Thread, addr: u64) -> Result<String, i64> {
     String::from_utf8(buf).map_err(|_| -fs::ENOENT)
 }
 
+/// Нынешний путь файла `f`: каталог находится по номеру узла, где бы он теперь
+/// ни лежал, прочее — под именем, с которым открыт. `None` — каталога нет.
+pub fn dir_now(tree: &fs::Look, f: &OpenFile) -> Option<String> {
+    match f.kind {
+        FileKind::Dir(_) => tree.dir_path(f.ino, &f.path),
+        _ => Some(f.path.clone()),
+    }
+}
+
 /// Каталог, от которого считается относительный путь: cwd или каталог `dirfd`.
 pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
     if path.starts_with('/') || dirfd == AT_FDCWD {
@@ -1016,7 +1046,14 @@ pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
     }
     let file = t.proc.files.lock().get(dirfd as u64).ok_or(-EBADF)?;
     match file.kind {
-        FileKind::Dir(_) | FileKind::StoreDir(_) | FileKind::Fds => Ok(file.path.clone()),
+        FileKind::Dir(_) => {
+            let policy = &t.proc.policy;
+            let now = |tree: &mut fs::Tree| {
+                dir_now(&tree.seen_by(policy.generation, policy.binds.as_deref()), &file)
+            };
+            fs_with(t, now)?.ok_or(-fs::ENOENT)
+        }
+        FileKind::StoreDir(_) | FileKind::Fds => Ok(file.path.clone()),
         _ => Err(-fs::ENOTDIR),
     }
 }
@@ -1175,7 +1212,7 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
     }
     if let Some(file) = tri!(synthetic(t, &full)) {
         tri!(as_asked(&path, &file));
-        if flags & O_DIRECTORY != 0 && file.mode & S_IFMT != S_IFDIR {
+        if flags & O_DIRECTORY != 0 && file.mode() & S_IFMT != S_IFDIR {
             return -fs::ENOTDIR;
         }
         let secret = file.secret_name().and(full.strip_prefix("/run/secrets/"));
@@ -1296,7 +1333,7 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
             FileKind::Mem(m)
         }
     };
-    install_file(&t.proc, kind, canon, node.mode, node.ino, flags, cloexec)
+    install_file(&t.proc, kind, canon, node.mode(), node.ino, flags, cloexec)
 }
 
 /// Открытый файл — в таблицу дескрипторов.
@@ -1316,7 +1353,7 @@ pub fn install_file(
         pos: IrqMutex::new("file pos", 0),
         turn: AsyncLock::new("file position"),
         path,
-        mode,
+        mode: AtomicU32::new(mode),
         ino,
         flags: AtomicU32::new(flags as u32),
     });
@@ -2096,7 +2133,7 @@ pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
         pos: IrqMutex::new("file pos", 0),
         turn: AsyncLock::new("file position"),
         path: String::from(path),
-        mode,
+        mode: AtomicU32::new(mode),
         ino: 0,
         flags: AtomicU32::new(flags & !(O_CLOEXEC as u32)),
     });
@@ -2237,12 +2274,12 @@ pub fn node_times(node: &Node) -> fs::Times {
 
 /// `struct stat`. Время чтения не хранится (как `noatime`): `st_atime` — время
 /// изменения.
-pub fn stat_bytes(mode: u32, ino: u64, size: u64, times: fs::Times) -> [u8; 144] {
+pub fn stat_bytes(mode: u32, ino: u64, size: u64, times: fs::Times, links: u32) -> [u8; 144] {
     let mut b = [0u8; 144];
     let put = |b: &mut [u8; 144], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
     put(&mut b, 0, &1u64.to_le_bytes()); // st_dev
     put(&mut b, 8, &ino.to_le_bytes());
-    put(&mut b, 16, &1u64.to_le_bytes()); // st_nlink
+    put(&mut b, 16, &u64::from(links).to_le_bytes()); // st_nlink
     put(&mut b, 24, &mode.to_le_bytes());
     put(&mut b, 48, &size.to_le_bytes());
     put(&mut b, 56, &4096u64.to_le_bytes()); // st_blksize
@@ -2255,23 +2292,26 @@ pub fn stat_bytes(mode: u32, ino: u64, size: u64, times: fs::Times) -> [u8; 144]
     b
 }
 
-/// Нынешний узел открытого файла; `None` — его переименовали, удалили или
-/// заменили. Путь — без перехода по ссылке: файл заменили ссылкой — это уже
+/// Нынешний узел открытого файла; `None` — его удалили, заменили или (не
+/// каталог) переименовали. Путь — без перехода по ссылке: файл заменили ссылкой — это уже
 /// не он (аудит 2026-12-16, M11). Дескриптор ссылки не бывает.
 fn current_node(t: &Thread, f: &OpenFile) -> Option<(String, Node)> {
-    let (canon, node) = fs_lookup(t, "/", &f.path, false).ok()?;
+    let policy = &t.proc.policy;
+    let now = |tree: &mut fs::Tree| {
+        dir_now(&tree.seen_by(policy.generation, policy.binds.as_deref()), f)
+    };
+    let path = fs_with(t, now).ok()??;
+    let (canon, node) = fs_lookup(t, "/", &path, false).ok()?;
     f.is_node(&node).then_some((canon, node))
 }
 
 fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
     if let Some((size, times)) = stored::open_stat(f) {
-        return stat_bytes(f.mode, f.ino, size, times);
+        return stat_bytes(f.mode(), f.ino, size, times, 1);
     }
     // Права и метки могли смениться после открытия.
     let now = match f.kind {
-        FileKind::Mem(_) | FileKind::Dir(_) | FileKind::Data(_) => {
-            current_node(t, f).map(|(_, node)| node)
-        }
+        FileKind::Dir(_) | FileKind::Data(_) => current_node(t, f).map(|(_, node)| node),
         _ => None,
     };
     let times = match &f.kind {
@@ -2285,7 +2325,11 @@ fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
         FileKind::Dir(_) => 4096,
         _ => 0,
     };
-    stat_bytes(now.map_or(f.mode, |n| n.mode), f.ino, size, times)
+    let mode = match &f.kind {
+        FileKind::Mem(m) => m.names.mode(),
+        _ => now.map(|n| n.mode()),
+    };
+    stat_bytes(mode.unwrap_or(f.mode()), f.ino, size, times, f.links())
 }
 
 pub fn fstat(t: &mut Thread, fd: u64, out: u64) -> i64 {
@@ -2420,10 +2464,10 @@ pub fn fstatat(t: &mut Thread, dirfd: i64, path_addr: u64, out: u64, flags: u64)
         file_stat(t, &f)
     } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
         let (mode, ino, size, times) = tri!(stored::stat(&p));
-        stat_bytes(mode, ino, size, times)
+        stat_bytes(mode, ino, size, times, 1)
     } else {
         match resolve(t, dirfd, &path, follow) {
-            Ok((_, node)) => stat_bytes(node.mode, node.ino, node.size(), node_times(&node)),
+            Ok((_, n)) => stat_bytes(n.mode(), n.ino, n.size(), node_times(&n), n.links()),
             Err(e) => return e,
         }
     };
@@ -2472,10 +2516,10 @@ pub fn statx(
             file_stat(t, &f)
         } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
             let (mode, ino, size, times) = tri!(stored::stat(&p));
-            stat_bytes(mode, ino, size, times)
+            stat_bytes(mode, ino, size, times, 1)
         } else {
             match resolve(t, dirfd, &path, follow) {
-                Ok((_, n)) => stat_bytes(n.mode, n.ino, n.size(), node_times(&n)),
+                Ok((_, n)) => stat_bytes(n.mode(), n.ino, n.size(), node_times(&n), n.links()),
                 Err(e) => return e,
             }
         }
@@ -2495,7 +2539,7 @@ pub fn statx_bytes(st: &[u8; 144]) -> [u8; 256] {
     let put = |b: &mut [u8; 256], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
     put(&mut b, 0, &0x7ffu32.to_le_bytes()); // stx_mask: базовые поля
     put(&mut b, 4, &4096u32.to_le_bytes()); // stx_blksize
-    put(&mut b, 16, &1u32.to_le_bytes()); // stx_nlink
+    put(&mut b, 16, &(word(16) as u32).to_le_bytes()); // stx_nlink
     put(&mut b, 28, &(mode as u16).to_le_bytes()); // stx_mode
     put(&mut b, 32, &ino.to_le_bytes());
     put(&mut b, 40, &size.to_le_bytes());
@@ -2544,7 +2588,7 @@ fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) 
         tri!(as_asked(path, &f));
         // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
         // Исполняемых среди них нет (X_OK = 1).
-        let runs = f.mode & 0o111 != 0 || f.mode & S_IFMT == S_IFDIR;
+        let runs = f.mode() & 0o111 != 0 || f.mode() & S_IFMT == S_IFDIR;
         return if mode & 2 != 0 && full != "/dev/null" || mode & 1 != 0 && !runs {
             -EACCES
         } else {
@@ -2558,7 +2602,7 @@ fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) 
         return stored::access(&p, mode);
     }
     match resolve(t, dirfd, path, follow) {
-        Ok((_, n)) if mode & 1 != 0 && n.mode & 0o111 == 0 && n.mode & S_IFMT != S_IFDIR => -EACCES,
+        Ok((_, n)) if mode & 1 != 0 && n.mode() & 0o111 == 0 && n.mode() & S_IFMT != S_IFDIR => -EACCES,
         // W_OK — по правилам записи, как потом у openat: проверка не обещает
         // записи, в которой откажут, и не отрицает той, что удастся, — по
         // ссылке из выпуска в `/data`. Без строки в логе и счётчика: это
@@ -2575,16 +2619,19 @@ fn fd_link(t: &Thread, path: &str) -> Option<Result<String, i64>> {
     let fd = path.strip_prefix("/proc/self/fd/").or_else(|| path.strip_prefix("/dev/fd/"))?;
     let file = fd.parse::<u32>().ok().and_then(|n| get(t, n.into()));
     let Some(f) = file else { return Some(Err(-fs::ENOENT)) };
-    let gone = matches!(f.kind, FileKind::Mem(_) | FileKind::Dir(_)) && current_node(t, &f).is_none();
+    let now = match f.kind {
+        FileKind::Mem(_) | FileKind::Dir(_) => current_node(t, &f).map(|n| n.0),
+        _ => Some(f.path.clone()),
+    };
     Some(Ok(match f.kind {
         // Имя файла уже ведёт не к нему — как в Linux.
-        _ if gone => alloc::format!("{} (deleted)", f.path),
+        _ if now.is_none() => alloc::format!("{} (deleted)", f.path),
         FileKind::Socket(_) => alloc::format!("socket:[{}]", f.ino),
         FileKind::EventFd(_) => String::from("anon_inode:[eventfd]"),
         FileKind::TimerFd(_) => String::from("anon_inode:[timerfd]"),
         FileKind::Inotify(_) => String::from("anon_inode:inotify"),
         FileKind::Epoll(_) => String::from("anon_inode:[eventpoll]"),
-        _ => f.path.clone(),
+        _ => now.unwrap_or_default(),
     }))
 }
 
@@ -2739,9 +2786,10 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
     let listed = fs_with(t, |tree| {
         let policy = &t.proc.policy;
         let look = tree.seen_by(policy.generation, policy.binds.as_deref());
-        list_dir(&look, &f, seen, *pos, room, &mut out)
+        let _ = dir_now(&look, &f).ok_or(-fs::ENOENT)?;
+        Ok(list_dir(&look, &f, seen, *pos, room, &mut out))
     });
-    let (next, last, more) = match listed {
+    let (next, last, more) = match listed.flatten() {
         Ok(Some(l)) => l,
         // Корень: общие каталоги вперемешку с остальными. Его имён программа
         // не меняет, и места по номеру хватает.
@@ -2757,7 +2805,7 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
             let extra = extra.iter().filter(|e| f.path == "/" && e.1);
             let all = [(".", S_IFDIR, f.ino), ("..", S_IFDIR, 0)]
                 .into_iter()
-                .chain(names.iter().map(|(n, x)| (&**n, x.mode & S_IFMT, x.ino)))
+                .chain(names.iter().map(|(n, x)| (&**n, x.mode() & S_IFMT, x.ino)))
                 .chain(extra.map(|e| (e.0, S_IFDIR, 0)));
             let mut next = *pos;
             let mut more = false;
@@ -2795,7 +2843,7 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
 
 /// Записи каталога `f` с места `pos` — в `out`, до `room` байт: новое место,
 /// последнее отданное имя и остались ли ещё. `None` — в этом каталоге лежат
-/// общие поддеревья.
+/// общие поддеревья или его самого уже нет.
 pub fn list_dir(
     tree: &fs::Look,
     f: &OpenFile,
@@ -2817,10 +2865,10 @@ pub fn list_dir(
     // Место задала программа (`seekdir`): имени за ним нет, остаётся номер.
     let skip = if from.is_some() { 0 } else { next.saturating_sub(2) };
     let mut last: Option<&str> = None;
-    let names = tree.entries(&f.path, from.as_deref())?;
+    let names = tree.entries(&dir_now(tree, f)?, from.as_deref())?;
     let mut more = false;
     for (name, n) in names.skip(skip as usize) {
-        if !put_dirent(out, room, name, n.mode & S_IFMT, n.ino, next as i64 + 1) {
+        if !put_dirent(out, room, name, n.mode() & S_IFMT, n.ino, next as i64 + 1) {
             more = true;
             break;
         }
@@ -3399,7 +3447,7 @@ pub async fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new
         Kind::Symlink(_) => node.kind.clone(),
         _ => Kind::Mem(tri!(mem_of(t, &from, &node).await)),
     };
-    match fs_with(t, |tree| tree.insert(to.clone(), kind, node.mode)) {
+    match fs_with(t, |tree| tree.insert(to.clone(), kind, node.mode())) {
         Ok(Ok(_)) => {
             changes::name(t, &to);
             0
@@ -3540,7 +3588,7 @@ pub fn fchmodat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, flags: u6
         return -EACCES;
     }
     changes::name(t, &canon);
-    node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
+    node.set_mode((node.mode() & S_IFMT) | (mode as u32 & 0o7777));
     let times = fs::Times {
         ctime: fs::now_ns(),
         ..node_times(&node)
@@ -3727,15 +3775,30 @@ pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
         return 0;
     }
     // Файл переименован или удалён после открытия: путь дескриптора уже
-    // не его, менять права по нему нельзя (аудит 2026-12-14, п. 2.7).
+    // не его, менять права по нему нельзя (аудит 2026-12-14, п. 2.7). У файла в
+    // памяти права — свои, имя для них не нужно.
     let Some((canon, mut node)) = current_node(t, &f) else {
-        return -fs::ENOENT;
+        // Удалённый каталог виден только через дескриптор.
+        if let FileKind::Dir(_) = &f.kind {
+            f.mode.store((f.mode() & S_IFMT) | (mode as u32 & 0o7777), Ordering::Relaxed);
+            return 0;
+        }
+        let (FileKind::Mem(m), Some(old)) = (&f.kind, f.mode_now()) else {
+            return -fs::ENOENT;
+        };
+        if write_denied(t, &f.path) {
+            return -EACCES;
+        }
+        changes::wrote(t, &f);
+        m.names.set_mode((old & S_IFMT) | (mode as u32 & 0o7777));
+        m.set_times(fs::Times { ctime: fs::now_ns(), ..m.times() });
+        return 0;
     };
     if write_denied(t, &canon) {
         return -EACCES;
     }
     changes::name(t, &canon);
-    node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
+    node.set_mode((node.mode() & S_IFMT) | (mode as u32 & 0o7777));
     let times = fs::Times {
         ctime: fs::now_ns(),
         ..node_times(&node)

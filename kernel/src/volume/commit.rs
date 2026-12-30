@@ -496,8 +496,10 @@ async fn carry(st: &mut State, c: &Capture, swap: bool) -> Result<(), Error> {
             st.store.set_len(gate, id, len)?;
         }
         let times = f.seen.times;
-        if (row.mtime, row.ctime) != (times.mtime, times.ctime) {
-            st.store.set_meta(id, row.mode, times.mtime, times.ctime)?;
+        // Права меняют и по дескриптору, чьё имя уже другое.
+        let mode = f.file.names.mode().unwrap_or(row.mode);
+        if (row.mode, row.mtime, row.ctime) != (mode, times.mtime, times.ctime) {
+            st.store.set_meta(id, mode, times.mtime, times.ctime)?;
         }
         let mut from = 0;
         while let Some(i) = f.file.next_changed(from) {

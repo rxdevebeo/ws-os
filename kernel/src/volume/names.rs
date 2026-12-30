@@ -181,7 +181,7 @@ impl Found {
             };
             Some(Want {
                 what,
-                mode: n.mode,
+                mode: n.mode(),
                 times,
             })
         });
