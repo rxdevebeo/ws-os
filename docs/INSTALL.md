@@ -16,7 +16,7 @@ their messages in Russian.
 | Hetzner Cloud | [`tools/hetzner.sh`](#hetzner-cloud) through the rescue system | Works |
 | Any provider with ordinary Linux and SSH | [`tools/vps-deploy.sh`](#another-provider) over the running Linux | Tested in QEMU; needs virtio, DHCP or a static IPv4 |
 | AWS (Nitro), Google Cloud | [An own image](#aws-and-google-cloud) | Works |
-| Azure | An own image | Boots on `Standard_B2ts_v2`; no load tests yet |
+| Azure | [An own image](#aws-and-google-cloud) | Runs on `Standard_B2ts_v2` and `Standard_D2s_v5`, also with the virtual TPM; no load tests yet |
 | VMware Workstation, VirtualBox | [`tools/vm-image.sh`](#a-virtual-machine-on-your-computer) | Works |
 | Kubernetes | [A virtual machine of KubeVirt](KUBERNETES.md) | Works on one node; moving between nodes not tested |
 
@@ -187,9 +187,22 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
 - **Azure:** make a fixed-size VHD with
   `python3 -I tools/vhd.py out/wsos.vhd --image out/wsos-azure.img`, upload it as a page
   blob and create an image of generation 2 from it. Create the machine with the security
-  type `Standard` (the loader is not signed for Trusted Launch), without the Azure agent
-  and without accelerated networking: the kernel has no driver for its card. Disks must
-  be SCSI, not NVMe.
+  type `Standard`, without the Azure agent and without accelerated networking: the kernel
+  has no driver for its card. Disks must be SCSI, not NVMe.
+- **Azure with a virtual TPM**, for [sealed secrets](SECRETS.md#tpm) and
+  [encrypted disks](SECRETS.md#encrypted-disks): the security type is `TrustedLaunch` with
+  Secure Boot **off**, because the loader is not signed for it. Tested this way: make a
+  disk from the page blob and start the machine from that disk, with your login key in
+  the image.
+
+  ```bash
+  az disk create -g GROUP -n wsos-os --source BLOB_URL --source-storage-account-id STORAGE_ID \
+    --os-type Linux --hyper-v-generation V2 --security-type TrustedLaunch
+  az disk create -g GROUP -n wsos-data --size-gb 4 --sku Premium_LRS
+  az vm create -g GROUP -n wsos --size Standard_D2s_v5 --attach-os-disk wsos-os --os-type Linux \
+    --security-type TrustedLaunch --enable-secure-boot false --enable-vtpm true \
+    --accelerated-networking false --attach-data-disks wsos-data
+  ```
 - Do not put login keys into an image that several people can use. With
   `ssh_keys = ["metadata", "disk"]` in the manifest the machine takes them from the
   cloud on the first boot and makes its own host key: see

@@ -3,13 +3,12 @@
 
     tools/vhd.py OUT.vhd --image out/wsos-uefi.img [--size-mib N]
 
-Azure принимает только такой VHD, и размер диска в нём — целое число МиБ:
-образ дополняется нулями до границы или до N МиБ. Копия GPT и её заголовок
+Azure принимает только такой VHD, и размер диска в нём — целое число МиБ, не
+меньше 20: образ дополняется нулями до границы, до 20 или до N МиБ. Копия GPT и её заголовок
 переносятся в новый конец диска; образ для BIOS (MBR) только дополняется.
 
 Azure: загрузка — page blob (`az storage blob upload --type page`), поколение
-ВМ — V2 для UEFI и V1 для BIOS. Драйверов сети и дисков Hyper-V в ядре пока
-нет, сайт такая машина не отдаст.
+ВМ — V2 для UEFI и V1 для BIOS. Готовый стенд — tools/azure.sh.
 
 Один и тот же образ даёт один и тот же файл: время в описании нулевое, номер
 диска — из суммы содержимого.
@@ -24,6 +23,8 @@ import zlib
 
 SECTOR = 512
 MIB = 1 << 20
+# Меньший VHD Azure не принимает: «The size of the blob being imported is invalid».
+MIN_MIB = 20
 
 
 def geometry(sectors):
@@ -110,6 +111,8 @@ def convert(image, size_mib=None):
         if size_mib * MIB < size:
             sys.exit(f"--size-mib {size_mib}: образу нужно не меньше {size // MIB}")
         size = size_mib * MIB
+    else:
+        size = max(size, MIN_MIB * MIB)
     disk = bytearray(image) + bytes(size - len(image))
     gpt = move_gpt(disk)
     unique = hashlib.sha256(disk).digest()[:16]

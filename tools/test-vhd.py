@@ -52,7 +52,7 @@ def check_header(test, disk, lba, other):
 
 class Vhd(unittest.TestCase):
     def test_footer(self):
-        data, gpt = vhd.convert(b"\x01" * S)
+        data, gpt = vhd.convert(b"\x01" * S, 1)
         self.assertFalse(gpt)
         self.assertEqual(len(data), vhd.MIB + S)
         f = bytearray(data[-S:])
@@ -81,7 +81,12 @@ class Vhd(unittest.TestCase):
 
     def test_exact_size_keeps_the_disk(self):
         image = gpt_image(vhd.MIB // S)
-        self.assertEqual(vhd.convert(image)[0][:-S], image)
+        self.assertEqual(vhd.convert(image, 1)[0][:-S], image)
+
+    def test_not_smaller_than_azure_takes(self):
+        for sectors in (3000, 20 * vhd.MIB // S):
+            self.assertEqual(len(vhd.convert(gpt_image(sectors))[0]), 20 * vhd.MIB + S)
+        self.assertEqual(len(vhd.convert(gpt_image(20 * vhd.MIB // S + 1))[0]), 21 * vhd.MIB + S)
 
     def test_same_image_same_file(self):
         image = gpt_image(3000)

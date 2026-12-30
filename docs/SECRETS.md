@@ -188,7 +188,7 @@ pretend to be one and get a key that the machine seals while it is there. This n
 on the server. In a cloud the TPM is a part of the hypervisor, which can read the memory
 of the machine anyway.
 
-This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
+This has been tested with a virtual TPM in Google Cloud, in Azure and in QEMU. Hetzner Cloud
 has no TPM: there the secrets are in the image.
 
 ## Encrypted disks
@@ -230,6 +230,10 @@ key: it holds the copies of the vault key and the list of revoked login keys.
   `/db` and `/files` stay closed with the lost key: wipe them or attach blank ones.
 - **It needs a TPM.** Without one the blank disk is not formatted and programs do not
   start. It does not work with a mirror of the data disk.
+- **The price is small** when the processor has AES instructions; `ssh HOST log` says which
+  way is used. On Azure (`Standard_D2s_v5`, Premium SSD) a write with `fsync` took the same
+  3–5 ms with and without encryption, and a load of small writes, 48 MiB files and
+  reads took about 4% more processor time.
 - An archive from `wsos backup` is not encrypted by this. See `--recipient-cert` in
   [Operations](technical/OPERATIONS.md).
 
