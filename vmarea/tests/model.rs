@@ -64,6 +64,52 @@ fn edge_values() {
     }
 }
 
+/// Кадр внутри свободного блока, а не его начало, второй раз не принимается:
+/// иначе одну память выдали бы дважды.
+#[test]
+fn a_frame_inside_a_free_block_is_not_freed_again() {
+    use wsos_vmarea::buddy::{Buddy, Frames, MAX_ORDER};
+    struct Map(Vec<(u64, u64)>, Vec<u8>);
+    impl Frames for Map {
+        fn links(&self, frame: u64) -> (u64, u64) {
+            self.0[frame as usize]
+        }
+        fn set_links(&mut self, frame: u64, links: (u64, u64)) {
+            self.0[frame as usize] = links;
+        }
+        fn mark(&self, frame: u64) -> u8 {
+            self.1[frame as usize]
+        }
+        fn set_mark(&mut self, frame: u64, mark: u8) {
+            self.1[frame as usize] = mark;
+        }
+        fn known(&self) -> u64 {
+            self.1.len() as u64
+        }
+    }
+    let start = 1 << MAX_ORDER;
+    let twice = |block: u32, frame: u64, order: u32| {
+        panic::catch_unwind(|| {
+            let mut m = Map(vec![(0, 0); 4096], vec![0; 4096]);
+            let mut b = Buddy::new();
+            assert!(b.free(&mut m, start, block));
+            let _ = b.free(&mut m, frame, order);
+        })
+        .is_err()
+    };
+    for block in 1..MAX_ORDER {
+        for order in 0..block {
+            assert!(twice(block, start, order), "начало блока {block}");
+            assert!(
+                twice(block, start + (1 << block) - (1 << order), order),
+                "конец блока {block}"
+            );
+        }
+        assert!(!twice(block, start + (1 << block), 0), "сосед блока {block}");
+    }
+    assert!(twice(MAX_ORDER, start + 1, 0) && !twice(MAX_ORDER, 2 * start, 0));
+}
+
 /// Порция останавливается на таблицах, а не на пустом месте.
 #[test]
 fn a_piece_counts_only_tables() {

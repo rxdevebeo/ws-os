@@ -80,6 +80,7 @@ impl Buddy {
         }
         assert!(m.mark(frame) == 0, "frame {frame:#x} is freed twice");
         self.free += 1 << order;
+        let alone = order;
         let (mut frame, mut order) = (frame, order);
         while order < MAX_ORDER {
             let half = frame ^ (1 << order);
@@ -90,8 +91,24 @@ impl Buddy {
             frame &= !(1 << order);
             order += 1;
         }
+        // Слился со своей половинкой — значит, лежал отдельно от неё, и в
+        // свободном блоке побольше быть не мог.
+        assert!(
+            order != alone || !self.inside_free(m, frame, order),
+            "frame {frame:#x} is freed twice"
+        );
         self.link(m, frame, order);
         true
+    }
+
+    /// Лежит ли блок в свободном большего порядка. Такой возврат дал бы два
+    /// блока на одну память, и её получили бы двое (аудит 25 декабря 2026,
+    /// MEM-3).
+    fn inside_free(&self, m: &impl Frames, frame: u64, order: u32) -> bool {
+        (order + 1..=MAX_ORDER).any(|k| {
+            // Порядка без свободных блоков можно не смотреть.
+            self.heads[k as usize] != NONE && m.mark(frame >> k << k) == k as u8 + 1
+        })
     }
 
     /// Возвращает кадры `[start, end)` наибольшими блоками. Отвечает, с
