@@ -172,10 +172,15 @@ pub type FilePages = (u32, Vec<(u32, Box<Block>)>);
 pub enum Probe {
     /// Места суперблоков — нули.
     Blank,
+    /// То же, но открытая область ([`crate::open`]) на диске уже есть: разметку
+    /// шифрованного хранилища оборвал сбой.
+    Started,
     /// Хранилище; поколение новейшего суперблока.
     Store {
         role: u8,
         generation: u64,
+        /// Вид печати ([`crate::Guard::id`]).
+        guard: u8,
         mirror: Option<Mirror>,
     },
     /// Недописанная половина зеркала: блоки не новее `floor` на ней есть.
@@ -296,9 +301,10 @@ pub(crate) fn map_block(group: u64, copy: u64) -> u64 {
     }
 }
 
-/// Постоянные блоки группы.
-pub(crate) fn fixed(group: u64) -> impl Iterator<Item = u64> {
-    let first = (0..FIRST).chain(SUPERS.map(|s| s[1]));
+/// Постоянные блоки группы; `open` — на диске есть место под открытую область.
+pub(crate) fn fixed(group: u64, open: bool) -> impl Iterator<Item = u64> {
+    let area = open.then(crate::open::blocks).into_iter().flatten();
+    let first = (0..FIRST).chain(SUPERS.map(|s| s[1])).chain(area);
     let first = first.filter(move |_| group == 0);
     first.chain((0..COPIES).map(move |c| map_block(group, c)))
 }
@@ -378,7 +384,7 @@ impl Store {
         room(&mut self.maps, (to - from) as usize)?;
         for g in from..to {
             self.maps.push(Ptr::HOLE);
-            for b in fixed(g) {
+            for b in fixed(g, self.nodes.wide) {
                 self.used.set(b);
             }
             self.stale.insert(g as u32);
@@ -399,7 +405,8 @@ impl Store {
         }
     }
 
-    /// Пусты ли места суперблоков: только такой диск можно размечать.
+    /// Пусты ли места суперблоков и открытой области: только такой диск можно
+    /// размечать.
     pub fn blank<D: Disk + ?Sized>(disk: &mut D) -> Result<bool, Error> {
         let mut b = [0u8; BLOCK];
         for at in SUPERS.into_iter().flatten() {
@@ -411,7 +418,7 @@ impl Store {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(!crate::open::marked(disk)?)
     }
 
     /// Новое хранилище с пустым корневым каталогом.
@@ -568,12 +575,14 @@ impl Store {
             (Some((_, s)), _) => Probe::Store {
                 role: s.role,
                 generation: s.generation,
+                guard: s.guard,
                 mirror: s.half(),
             },
             (None, Rest::Unfinished(s)) => Probe::Unfinished {
                 id: s.mirror,
                 floor: s.generation,
             },
+            (None, Rest::Zero) if crate::open::marked(disk)? => Probe::Started,
             (None, Rest::Zero) => Probe::Blank,
             (None, Rest::Damaged) => Probe::Damaged,
             (None, Rest::Foreign) => Probe::Other,
@@ -2027,6 +2036,11 @@ impl Store {
         }
     }
 
+    /// Шифрует ли печать содержимое.
+    pub fn encrypted(&self) -> bool {
+        self.nodes.wide
+    }
+
     /// Обходит всё хранилище: печати всех блоков, на каждый — одна ссылка,
     /// карта сходится со ссылками. Только без незафиксированных изменений.
     pub fn verify<D: Disk + ?Sized>(&mut self, disk: &mut D) -> Result<(), Error> {
@@ -2042,7 +2056,7 @@ impl Store {
             Ok(())
         };
         for g in 0..groups(self.blocks) {
-            fixed(g).try_for_each(&mut claim)?;
+            fixed(g, self.nodes.wide).try_for_each(&mut claim)?;
         }
         self.chain.iter().try_for_each(|p| claim(p.block))?;
         let mut walk: Vec<Orphan> = Vec::new();

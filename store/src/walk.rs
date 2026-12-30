@@ -894,7 +894,7 @@ impl Store {
         let Some(mut seen) = self.seen.take() else {
             return Ok(None);
         };
-        for b in (0..groups(self.blocks)).flat_map(fixed) {
+        for b in (0..groups(self.blocks)).flat_map(|g| fixed(g, self.nodes.wide)) {
             seen.set(b);
         }
         let over = self.live.values().map(|l| &l.overlay);

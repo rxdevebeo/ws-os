@@ -46,6 +46,19 @@ pub fn guard(id: u8, keys: &[u8]) -> Option<Box<dyn Guard + Send>> {
 
 pub const GUARDS: [u8; 2] = [0, wsos_cipher::ID];
 
+/// Блоков, которые хранилище с этой печатью оставляет открытой области.
+pub fn reserved(id: u8) -> u64 {
+    if id == 0 { 0 } else { 4 * wsos_store::open::SLOT }
+}
+
+/// То же по диску.
+pub fn reserved_on(d: &Mem) -> u64 {
+    match Store::probe(&mut d.clone()) {
+        Ok(wsos_store::Probe::Store { guard, .. }) => reserved(guard),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Блок и содержимое; `None` — сброс.
 pub type Write = Option<(u64, Box<Block>)>;
 

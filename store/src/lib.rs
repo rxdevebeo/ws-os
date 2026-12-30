@@ -28,6 +28,7 @@ pub mod fresh;
 mod journal;
 pub mod head;
 pub mod names;
+pub mod open;
 pub mod pace;
 pub mod room;
 mod pages;

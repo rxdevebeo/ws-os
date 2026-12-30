@@ -43,7 +43,7 @@ fn random_calls_match_a_model() {
                 s.commit(&mut d, true).unwrap();
             }
             s.verify(&mut d).unwrap();
-            assert!(s.capacity().1 < 280, "leaked: {:?}", s.capacity());
+            assert!(s.capacity().1 < 280 + model::reserved(id), "leaked: {:?}", s.capacity());
         }
     }
 }
@@ -407,7 +407,7 @@ fn a_full_disk_recovers() {
                     s.commit(&mut d, false).unwrap();
                 }
             }
-            assert!(n > 30_000, "round {round}: only {n} pages");
+            assert!(u64::from(n) > 30_000 - model::reserved(id), "round {round}: only {n} pages");
             s.verify(&mut d).unwrap();
             if round == 1 {
                 s = mount(&mut d);
@@ -423,7 +423,7 @@ fn a_full_disk_recovers() {
             }
             // Остывающие блоки — ещё через одну фиксацию.
             s.commit(&mut d, true).unwrap();
-            assert!(s.free() > 32_400, "round {round}: {}", s.free());
+            assert!(s.free() > 32_400 - model::reserved(id), "round {round}: {}", s.free());
             s.verify(&mut d).unwrap();
         }
     }

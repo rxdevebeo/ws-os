@@ -74,7 +74,7 @@ fn empties(s: &mut Store, d: &mut Mem) {
     }
     s.commit(d, true).unwrap();
     s.verify(d).unwrap();
-    assert!(s.capacity().1 < 280, "leaked: {:?}", s.capacity());
+    assert!(s.capacity().1 < 280 + model::reserved_on(d), "leaked: {:?}", s.capacity());
     let (all, used) = s.capacity();
     // Остывает только журнал последней контрольной точки.
     assert!(
@@ -404,7 +404,7 @@ fn the_state_before_a_removal_survives() {
             // Место выделяется по кругу: следующее — снова с начала диска.
             let f = s.create(ROOT, "pad", Kind::File, 0).unwrap();
             s.set_len(&mut d, f, 1 << 30).unwrap();
-            for p in 0..29_000 {
+            for p in 0..29_000 - model::reserved(id) as u32 {
                 s.write_page(&mut d, f, p, &page(1, BLOCK)).unwrap();
             }
             s.remove(ROOT, "pad").unwrap();
