@@ -2578,7 +2578,77 @@ fn base_mark(slot: u8) -> Option<BaseRef> {
     STATE.lock().as_ref()?.header.bases[usize::from(slot)]
 }
 
+/// Базы слотов, чьи байты с загрузки прочитаны или записаны.
+static BASES_SEEN: IrqMutex<[Option<BaseRef>; 2]> = IrqMutex::new("release bases", [None; 2]);
+
+/// В слоте ли база `want` на самом деле — на каждом из дисков пары. Отметка в
+/// заголовке этого не доказывает: её получает и отставший диск, на который
+/// нечитаемый слот не скопировали. Негодная отметка снимается.
+async fn base_kept(dev: &blk::Device, slot: u8, want: BaseRef) -> Result<bool, String> {
+    if base_mark(slot) != Some(want) {
+        return Ok(false);
+    }
+    if BASES_SEEN.lock()[usize::from(slot)] == Some(want) {
+        return Ok(true);
+    }
+    let disks = match dev {
+        blk::Device::ReleasePair(first, peer) => {
+            let peer = peer.lock().clone();
+            [Some(blk::Device::Nvme(first.clone())), peer.map(blk::Device::Nvme)]
+        }
+        one => [Some(one.clone()), None],
+    };
+    for disk in disks.into_iter().flatten() {
+        // Своей задачей: брошенный запрос к диску ждал бы его на месте.
+        match detached(base_sum(disk, slot, want.len)).await {
+            Ok(sum) if sum == want.sha256 => {}
+            r => {
+                log!(
+                    "release",
+                    "WARNING: base {} of slot {} is not whole on the disk ({}): it must be sent again",
+                    want.short(),
+                    slot_name(slot),
+                    r.err().unwrap_or("bad checksum")
+                );
+                detached(set_base_mark(slot, None)).await?;
+                return Ok(false);
+            }
+        }
+    }
+    BASES_SEEN.lock()[usize::from(slot)] = Some(want);
+    Ok(true)
+}
+
+/// SHA-256 базы длиной `len` в конце слота.
+async fn base_sum(mut dev: blk::Device, slot: u8, len: u64) -> Result<[u8; 32], &'static str> {
+    const NO_MEMORY: &str = "no memory for the block";
+    let stop = 1 + (u64::from(slot) + 1) * (dev.blocks().saturating_sub(1) / 2);
+    let mut items = Vec::new();
+    for _ in 0..WRITE_BATCH {
+        items.push((0, blk::Frame::new().ok_or(NO_MEMORY)?));
+    }
+    let (mut hash, mut left) = (sha2::Sha256::new(), len);
+    let mut at = stop - rel::base_blocks(len);
+    while at < stop {
+        let n = (stop - at).min(WRITE_BATCH as u64);
+        let batch = &mut items[..n as usize];
+        for (item, block) in batch.iter_mut().zip(at..) {
+            item.0 = block;
+        }
+        blk::run_on(&mut dev, blk::Op::Read, batch).await.map_err(|_| "read error")?;
+        for (_, frame) in batch {
+            let part = left.min(BLOCK as u64);
+            hash.update(&frame.bytes()[..part as usize]);
+            left -= part;
+        }
+        at += n;
+        crate::user::yield_now().await;
+    }
+    Ok(hash.finalize().into())
+}
+
 async fn set_base_mark(slot: u8, base: Option<BaseRef>) -> Result<(), String> {
+    BASES_SEEN.lock()[usize::from(slot)] = base;
     let turn = CHANGE.lock().await;
     let old = {
         let mut g = STATE.lock();
@@ -3165,6 +3235,10 @@ pub async fn set_held(
     let sent = !got.is_empty();
     let mut kept = false;
     let mut memory: Option<&'static [u8]> = None;
+    let there = match base_ref {
+        Some(r) if !sent => base_kept(&w.dev, slot, r).await?,
+        _ => false,
+    };
     match base_ref {
         None if sent => {
             return Err(Code::BadRelease.with(
@@ -3177,7 +3251,7 @@ pub async fn set_held(
                 max >> 20
             )));
         }
-        Some(r) if !sent && base_mark(slot) == Some(r) => kept = true,
+        Some(_) if there => kept = true,
         // База не прислана: та же, что у работающего, — из памяти.
         Some(r) if !sent => match *RUNNING_BASE.lock() {
             Some((b, have)) if have == r => memory = Some(b),
