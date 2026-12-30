@@ -474,6 +474,11 @@ fn bun_profile_follows_admission_rules() {
         "F_SETLK without file_locks"
     );
     assert_eq!(p.check(72, [3, 4]), Verdict::Allow, "F_SETFL");
+    // Запечатанный процесс: блокировку запретила не печать, а профиль.
+    assert!(!p.dropped_by_seal(72, [3, 6]), "F_SETLK");
+    let listen = u64::from(profile::number("listen").unwrap());
+    assert!(p.dropped_by_seal(listen, [3, 6]), "listen");
+    assert!(!p.dropped_by_seal(57, [0, 0]), "fork");
     assert_eq!(p.check(73, [0, 0]), Verdict::Deny, "flock");
     // Процесс SSH разбирает пакеты анонима: ни файлов, ни сети, ни памяти.
     let ssh = Profile::ssh();

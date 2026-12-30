@@ -6,6 +6,8 @@
 #   - сборка с rbp — вызывающие помечены как достоверные (без «?»);
 #   - ps показывает последнее падение каждой программы, счёт и стек;
 #     код выхода не 0 — без стека, код 0 — не падение;
+#   - задание, завершённое ядром по сроку, — не падение;
+#   - блокировка файла без file_locks завершает и запечатанный процесс;
 #   - данных стека в отчёте нет.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,7 +24,7 @@ cp "$keys/client.pub" "$keys/authorized_keys"
 cc=(gcc -Wall -Wextra -Werror -static-pie -O2 -g userland/c/crash-fixture.c)
 "${cc[@]}" -fomit-frame-pointer -o "$work/root/bin/crash"
 "${cc[@]}" -fno-omit-frame-pointer -o "$work/root/bin/frames"
-export WSOS_SSH_DIR=$keys ROOTFS=$work/root MANIFEST=manifests/crash.toml MEMORY=1G TIMEOUT=300
+export WSOS_SSH_DIR=$keys ROOTFS=$work/root MANIFEST=manifests/crash.toml MEMORY=1G TIMEOUT=300 APP_PORT=3000
 start_server crash-report
 trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true; rm -rf "$work"' EXIT
 console() {
@@ -66,6 +68,8 @@ check denied crash "syscall 57 \(fork\) is outside profile bun: killed" "level3 
 console run exit >/dev/null && fail "exit: код 0"
 console run ok >/dev/null || fail "ok: код не 0"
 console run segv >/dev/null && fail "segv: код 0"
+console run hang >/dev/null && fail "hang: код 0"
+log_has "job hang: still running after 3 s: killed" || fail "hang: не завершено по сроку"
 
 out=$(console ps)
 for what in "segv \(crashes: 2\): killed: exception 14" "denied \(crashes: 1\): syscall 57 \(fork\) is outside profile bun" \
@@ -73,8 +77,15 @@ for what in "segv \(crashes: 2\): killed: exception 14" "denied \(crashes: 1\): 
     grep -Eq "^  [0-9-]+ [0-9:.]+ $what" <<<"$out" || fail "ps: нет «$what»: $out"
 done
 grep -q " ok (crashes" <<<"$out" && fail "ps: код 0 сочтён падением: $out"
+grep -q " hang (crashes" <<<"$out" && fail "ps: завершение по сроку сочтено падением: $out"
 [[ $(grep -c "^    stack: /bin/" <<<"$out") == 5 ]] || fail "ps: стеков не 5: $out"
 echo "ok   ps: последние падения со стеком"
+log_has "lock\[[0-9]*\]: listening: sealed" || fail "lock: программа не запечатана"
+curl --silent --max-time 10 "http://127.0.0.1:$((HOST_PORT + 2))/" >/dev/null || true
+for ((i = 0; i < 30; i++)); do out=$(console ps); [[ $out == *" lock (crashes"* ]] && break; sleep 1; done
+grep -Eq " lock \(crashes: [0-9]+\): syscall 72 \(fcntl\) is outside profile bun \(sealed\)" <<<"$out" ||
+    fail "lock: запечатанный процесс пережил запретную блокировку: $out"
+echo "ok   lock: блокировка без file_locks завершает и запечатанный процесс"
 log_lacks "stack-secret" || fail "данные стека попали в лог"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   crash-report"

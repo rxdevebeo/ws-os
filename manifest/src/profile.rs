@@ -2566,6 +2566,13 @@ impl Profile {
         Verdict::Allow
     }
 
+    /// Снят ли вызов печатью: у профиля до неё (`self`) он разрешён с теми же
+    /// аргументами. Блокировка `fcntl` без `file_locks` запрещена и до печати,
+    /// хотя сам `fcntl` в профиле есть.
+    pub fn dropped_by_seal(&self, nr: u64, args: [u64; 2]) -> bool {
+        self.check(nr, args) == Verdict::Allow
+    }
+
     /// Отвечает ли профиль на вызов вне себя тихим отказом ([`Verdict::Quiet`]):
     /// `EACCES` на новый процесс, на прочее `ENOSYS`.
     pub fn is_quiet(&self, nr: u64) -> bool {

@@ -35,3 +35,17 @@ console = true
 command = ["/bin/crash", "ok"]
 profile = "bun"
 console = true
+
+# Дольше срока: завершает ядро, и это не падение.
+[job.hang]
+command = ["/bin/crash", "hang"]
+profile = "bun"
+console = true
+timeout_s = 3
+
+# Запечатана, как только слушает порт.
+[program.lock]
+command = ["/bin/crash", "lock"]
+profile = "bun"
+port = 3000
+seal = true

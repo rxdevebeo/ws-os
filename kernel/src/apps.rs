@@ -2609,7 +2609,6 @@ pub fn instances_of(p: &wsos_manifest::Program) -> Vec<(String, Option<u16>)> {
     }
 }
 
-const SIGTERM: u32 = 15;
 /// Опрос при мягкой остановке, мс.
 const STOP_POLL_MS: u64 = 20;
 
@@ -2630,7 +2629,7 @@ async fn stop_process(proc: &user::Process, port: Option<u16>, timeout_s: u32) -
     if proc.finished_code().is_some() {
         return "exited";
     }
-    user::post_signal(proc, SIGTERM);
+    proc.ask_to_stop();
     use embassy_futures::select::{Either, select};
     match select(proc.finished(), crate::timer::sleep_ms(left_ms())).await {
         Either::First(_) => "exited on SIGTERM",
@@ -3037,7 +3036,7 @@ pub async fn stop_all() -> Result<(), String> {
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
     for (p, _, _) in &procs {
-        user::post_signal(p, SIGTERM);
+        p.ask_to_stop();
     }
     // Убитая программа ещё отдаёт память и файлы: пока она не вышла, данные
     // под ней менять рано.

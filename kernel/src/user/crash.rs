@@ -76,10 +76,12 @@ fn stack(proc: &Process, rip: u64, rsp: u64, rbp: u64) -> String {
     out
 }
 
-/// Выход по просьбе ядра: остановка машины, перезапуск, смена выпуска.
+/// Выход по решению ядра: остановка машины, перезапуск, смена выпуска, срок
+/// задания, карантин.
 fn expected(proc: &Process) -> bool {
     super::shutting_down()
         || proc.restart_requested()
+        || proc.ended_by_kernel()
         || (crate::apps::retired(proc.policy.generation)
             && !crate::apps::kept(&proc.policy.name, proc.policy.generation))
 }

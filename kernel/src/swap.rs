@@ -329,7 +329,6 @@ const GUARD_POLL_MS: u64 = 200;
 const FREE_POLL_MS: u64 = 5_000;
 /// Столько возврат данных ждёт память сорванного выпуска.
 const FREE_WAIT_MS: u64 = 20_000;
-const SIGTERM: u32 = 15;
 
 /// Программы, которые подменяются: все, кроме терминатора TLS.
 /// И кроме `kept`, которых она не касается.
@@ -1294,7 +1293,7 @@ async fn stop(generation: u32, gentle: bool, kept: &[String]) -> Stopped {
         crate::timer::sleep_ms(POLL_MS).await;
     }
     for (p, _, _) in &procs {
-        user::post_signal(p, SIGTERM);
+        p.ask_to_stop();
     }
     loop {
         let mut waiting = false;

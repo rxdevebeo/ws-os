@@ -815,10 +815,16 @@ static PROCESSES: IrqMutex<alloc::vec::Vec<alloc::sync::Weak<Process>>> =
 ///   идёт в следующий выпуск.
 ///
 /// В лог и журнал — первый раз на номер у процесса.
-fn deny(proc: &Process, profile: &str, nr: u64, sealed: bool, bit: Option<(usize, u64)>) -> bool {
+fn deny(
+    proc: &Process,
+    profile: &str,
+    (nr, args): (u64, [u64; 2]),
+    sealed: bool,
+    bit: Option<(usize, u64)>,
+) -> bool {
     use core::sync::atomic::Ordering;
     let name = wsos_manifest::profile::name(nr).unwrap_or("?");
-    let by_seal = sealed && proc.policy.profile.contains(nr);
+    let by_seal = sealed && proc.policy.profile.dropped_by_seal(nr, args);
     let fatal = if by_seal {
         wsos_manifest::profile::SEAL_FATAL.contains(&name)
             || proc.seal_strict.load(Ordering::Acquire)
@@ -1087,7 +1093,26 @@ impl Process {
 
     /// Завершение по сроку (задание дольше `timeout_s`): как SIGKILL.
     pub fn kill(&self) {
+        self.note_ended();
         self.exit_group(128 + 9);
+    }
+
+    /// Просьба ядра завершиться: `SIGTERM`.
+    pub fn ask_to_stop(&self) {
+        self.note_ended();
+        const SIGTERM: u32 = 15;
+        signal::post_kernel(self, SIGTERM);
+    }
+
+    /// Дальше процесс завершается по решению ядра. Уже выходящий — сам.
+    fn note_ended(&self) {
+        if self.state.lock().exit_code.is_none() {
+            self.ended_by_kernel.store(true, Ordering::Release);
+        }
+    }
+
+    fn ended_by_kernel(&self) -> bool {
+        self.ended_by_kernel.load(Ordering::Acquire)
     }
 
     fn restart_requested(&self) -> bool {
@@ -1238,6 +1263,9 @@ pub struct Process {
     /// новый сертификат TLS): надзор перезапускает его сразу и независимо
     /// от `restart` манифеста — это не падение.
     restart_requested: core::sync::atomic::AtomicBool,
+    /// Процесс завершает ядро: срок задания, карантин, брошенный запрос,
+    /// остановка. В отчёт о падениях ([`crash`]) это не идёт.
+    ended_by_kernel: core::sync::atomic::AtomicBool,
     /// `state.exit_code` задан: читается без лока на каждом шаге потока.
     exiting: core::sync::atomic::AtomicBool,
     /// Время процессора всех потоков, мкс (`CLOCK_PROCESS_CPUTIME_ID`).
@@ -1818,6 +1846,7 @@ fn spawn_process(
         io: io::Io::new(),
         syscalls_bsp: syscall::Counts::new(),
         restart_requested: core::sync::atomic::AtomicBool::new(false),
+        ended_by_kernel: core::sync::atomic::AtomicBool::new(false),
         exiting: core::sync::atomic::AtomicBool::new(false),
         cpu_us: core::sync::atomic::AtomicU64::new(0),
         prof: itimer::ProfTimer::new(),
@@ -2314,7 +2343,8 @@ async fn run_thread(mut t: Thread) {
                     && bit.is_some_and(|(w, m)| {
                         proc.seal_dropped[w].load(core::sync::atomic::Ordering::Relaxed) & m != 0
                     });
-                let verdict = profile.check(nr, [t.ctx.gprs.rdi, t.ctx.gprs.rsi]);
+                let args = [t.ctx.gprs.rdi, t.ctx.gprs.rsi];
+                let verdict = profile.check(nr, args);
                 // Тихий отказ: программа обходится без вызова (попытка
                 // запустить программу, io_uring) — отказ без лога.
                 if !dropped && verdict == wsos_manifest::profile::Verdict::Quiet {
@@ -2324,7 +2354,7 @@ async fn run_thread(mut t: Thread) {
                     continue;
                 }
                 if dropped || verdict == wsos_manifest::profile::Verdict::Deny {
-                    if deny(&proc, profile.name, nr, sealed, bit) {
+                    if deny(&proc, profile.name, (nr, args), sealed, bit) {
                         let cause = alloc::format!(
                             "syscall {nr} ({}) is outside profile {}{}",
                             wsos_manifest::profile::name(nr).unwrap_or("?"),
