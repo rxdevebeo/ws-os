@@ -76,8 +76,18 @@ fn truncated_archive_is_not_finished() {
     for cut in (0..end).step_by(97).chain(ends) {
         assert_eq!(read(&data[..cut], 600).unwrap(), None, "{cut}");
     }
-    // What follows the end does not matter, as with GNU tar's 10 KiB records.
-    assert!(read(&[&data[..], b"rest"].concat(), 600).unwrap().is_some());
+    // GNU tar pads the archive with zeros to records of 10 KiB.
+    assert!(read(&[&data[..], &[0; 9000]].concat(), 600).unwrap().is_some());
+}
+
+#[test]
+fn entries_behind_an_early_end_are_an_error() {
+    let all = sample();
+    let (first, rest) = (write(&all[..2].to_vec()), write(&all[2..].to_vec()));
+    let data = [first, rest].concat();
+    for step in [1, 511, 512, 4096, data.len()] {
+        assert!(read(&data, step).is_err(), "{step}");
+    }
 }
 
 #[test]

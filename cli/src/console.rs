@@ -1037,6 +1037,9 @@ pub fn tar_names(path: &Path) -> Result<u64, String> {
         let n = f
             .read(&mut buf)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 && reader.finished() {
+            return Ok(names);
+        }
         if n == 0 {
             return Err(format!("{}: tar archive is truncated", path.display()));
         }
@@ -1045,8 +1048,7 @@ pub fn tar_names(path: &Path) -> Result<u64, String> {
             match reader.next(&mut input) {
                 Ok(wsos_tar::Event::Entry(_)) => names += 1,
                 Ok(wsos_tar::Event::Data(_)) => {}
-                Ok(wsos_tar::Event::More) => break,
-                Ok(wsos_tar::Event::End) => return Ok(names),
+                Ok(wsos_tar::Event::More | wsos_tar::Event::End) => break,
                 Err(e) => return Err(format!("{} is not a tar archive: {}", path.display(), e.0)),
             }
         }

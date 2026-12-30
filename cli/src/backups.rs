@@ -332,8 +332,11 @@ fn entries(file: &mut File) -> Result<Found, String> {
     let mut links = Vec::new();
     let mut buf = vec![0u8; CHUNK];
     let mut before = 0u64;
-    'all: loop {
+    loop {
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 && reader.finished() {
+            break;
+        }
         if n == 0 {
             return Err("the archive is cut short".into());
         }
@@ -360,8 +363,7 @@ fn entries(file: &mut File) -> Result<Found, String> {
                         sum.update(data);
                     }
                 }
-                wsos_tar::Event::More => break,
-                wsos_tar::Event::End => break 'all,
+                wsos_tar::Event::More | wsos_tar::Event::End => break,
             }
         }
         before += n as u64;

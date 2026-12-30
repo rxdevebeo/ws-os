@@ -40,7 +40,7 @@ class Backups(unittest.TestCase):
         db.close()
         return path.read_bytes()
 
-    def archive(self, files, links=()):
+    def archive(self, files, links=(), hard=()):
         with tarfile.open(self.source, "w", format=tarfile.GNU_FORMAT) as tar:
             for name, data in files.items():
                 entry = tarfile.TarInfo(name)
@@ -49,6 +49,10 @@ class Backups(unittest.TestCase):
             for name, target in links:
                 entry = tarfile.TarInfo(name)
                 entry.type, entry.linkname = tarfile.SYMTYPE, target
+                tar.addfile(entry)
+            for name, target in hard:
+                entry = tarfile.TarInfo(name)
+                entry.type, entry.linkname = tarfile.LNKTYPE, target
                 tar.addfile(entry)
 
     def run_tool(self, *args):
@@ -351,5 +355,16 @@ class Backups(unittest.TestCase):
         self.assertIn("takes too long", r.stderr)
 
 
+    def test_an_early_end_is_not_a_whole_copy(self):
+        """Два нулевых блока посреди архива прячут остальные файлы."""
+        self.archive({".apps/app/one": b"1" * 512, ".apps/app/two": b"2" * 512, ".apps/app/three": b"3"})
+        data = bytearray(self.source.read_bytes())
+        data[1024:2048] = bytes(1024)
+        self.source.write_bytes(data)
+        r = self.pull()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("after the end of the archive", r.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает всё")
 if __name__ == "__main__":
     unittest.main()
