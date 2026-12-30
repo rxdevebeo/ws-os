@@ -3,6 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 
 // /data is the volume: it survives restarts and releases.
 const db = new DatabaseSync("/data/app.db");
+// Wait for a lock: a job may write to the database too.
+db.exec("PRAGMA busy_timeout = 5000");
 db.exec("PRAGMA journal_mode = WAL");
 db.exec("CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP)");
 const add = db.prepare("INSERT INTO visits DEFAULT VALUES");

@@ -10,6 +10,8 @@ import { existsSync } from "node:fs";
 const PORT = Number(process.env.PORT ?? 3100);
 const NATS = Number(process.env.NATS_PORT ?? 4222);
 const db = new Database(process.env.DB ?? "/data/app.db");
+// Litestream takes a lock for its snapshot and checkpoints.
+db.run("pragma busy_timeout = 5000");
 db.run("pragma journal_mode = wal");
 db.run("create table if not exists rows (id integer primary key, body text)");
 

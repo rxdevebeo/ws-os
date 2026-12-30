@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 
 // /data is the volume: it survives restarts and releases.
 const db = new Database("/data/app.db", { create: true });
+// Wait for a lock: a job may write to the database too.
+db.run("PRAGMA busy_timeout = 5000");
 db.run("PRAGMA journal_mode = WAL");
 db.run("CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP)");
 const add = db.query("INSERT INTO visits DEFAULT VALUES");
