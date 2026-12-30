@@ -1930,6 +1930,23 @@ impl Store {
         Ok(())
     }
 
+    /// Переносит `name` на место файла `new`, а его — под имя `hidden`: оба
+    /// имени меняются вместе или не меняется ни одно.
+    pub fn displace(
+        &mut self,
+        (dir, name): (u32, &str),
+        (to, new): (u32, &str),
+        (aside, hidden): (u32, &str),
+    ) -> Result<(), Error> {
+        self.lookup(dir, name)?;
+        self.rename(to, new, aside, hidden)?;
+        self.rename(dir, name, to, new).inspect_err(|_| {
+            // Место имени только что освобождено, и вернуть его нечему мешать.
+            let back = self.rename(aside, hidden, to, new);
+            debug_assert!(back.is_ok());
+        })
+    }
+
     /// Занимает место, на которое вырос диск; `false` — не вырос.
     pub fn grow(&mut self, disk: u64) -> Result<bool, Error> {
         self.idle()?;

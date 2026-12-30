@@ -172,6 +172,36 @@ fn a_mount_keeps_the_previous_state() {
     }
 }
 
+/// Файл заменяет другой, а тот остаётся под скрытым именем: оба имени
+/// меняются вместе.
+#[test]
+fn a_displaced_file_keeps_its_content() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let aside = s.create(ROOT, "aside", Kind::Dir, 0).unwrap();
+    let new = s.create(ROOT, "new", Kind::File, 0).unwrap();
+    let old = s.create(ROOT, "old", Kind::File, 0).unwrap();
+    s.commit(&mut d, false).unwrap();
+    let refused = [
+        s.displace((ROOT, "none"), (ROOT, "old"), (aside, "1")),
+        s.displace((ROOT, "new"), (ROOT, "none"), (aside, "1")),
+        s.displace((aside, "none"), (ROOT, "old"), (aside, "1")),
+    ];
+    assert_eq!(refused, [Err(Error::NotFound); 3]);
+    s.displace((ROOT, "new"), (ROOT, "old"), (aside, "1")).unwrap();
+    assert_eq!((s.resolve("old"), s.resolve("aside/1")), (Ok(new), Ok(old)));
+    // Второй шаг невозможен, каталог не перенести в него самого: возвращается
+    // и первый.
+    let r = s.displace((ROOT, "aside"), (aside, "1"), (ROOT, "x"));
+    assert!(matches!(r, Err(Error::Invalid(_))));
+    assert_eq!((s.resolve("aside/1"), s.resolve("x")), (Ok(old), Err(Error::NotFound)));
+    s.displace((ROOT, "old"), (aside, "1"), (aside, "2")).unwrap();
+    s.commit(&mut d, false).unwrap();
+    let s = mount(&mut d);
+    assert_eq!((s.resolve("aside/1"), s.resolve("aside/2")), (Ok(new), Ok(old)));
+    assert_eq!(s.resolve("old"), Err(Error::NotFound));
+}
+
 #[test]
 fn damage_of_any_block_is_noticed() {
     for id in GUARDS {

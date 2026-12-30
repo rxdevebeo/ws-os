@@ -945,12 +945,17 @@ impl State {
             return Err(ENOMEM);
         }
         let name = owned(path)?;
+        self.hide(path, ino)?;
+        self.changes.push(Change::Rename(name, gone_path(ino)));
+        Ok(())
+    }
+
+    /// Файл теряет имя; запись об этом в очередь ставит вызывающий.
+    fn hide(&mut self, path: &str, ino: u64) -> Result<(), i64> {
         let i = self.inode(ino)?;
         i.gone = true;
         let dead = i.dead();
-        if self.names.remove(path).is_some() {
-            self.changes.push(Change::Rename(name, gone_path(ino)));
-        }
+        self.names.remove(path);
         if dead {
             self.discard(ino);
         }
@@ -1099,18 +1104,29 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
         if more > 0 && units(all) > s.names_for(area_of(from), more) {
             return Err(ENOSPC);
         }
-        match (node, target) {
-            (_, None) => s.may_create(to)?,
-            (Node::File(_), Some(Node::File(old))) => s.forget(to, old)?,
+        let change = match (node, target) {
+            (_, None) => {
+                s.may_create(to)?;
+                Change::Rename(from.into(), to.into())
+            }
+            (Node::File(_), Some(Node::File(old))) => {
+                s.hide(to, old)?;
+                Change::Replace(from.into(), to.into(), Some(old))
+            }
             (Node::File(_), Some(Node::Dir)) => return Err(EISDIR),
             (Node::Dir, Some(Node::File(_))) => return Err(ENOTDIR),
-            (Node::Dir, Some(Node::Dir)) => s.rmdir(to)?,
-        }
-        if !s.names.rename(from, to) {
-            return Err(EIO);
-        }
-        s.changes.push(Change::Rename(from.into(), to.into()));
-        Ok(())
+            (Node::Dir, Some(Node::Dir)) => {
+                if s.names.has_children(to) {
+                    return Err(ENOTEMPTY);
+                }
+                s.names.remove(to);
+                Change::Replace(from.into(), to.into(), None)
+            }
+        };
+        // Имя `from` есть, а `to` уже свободно.
+        let moved = s.names.rename(from, to);
+        s.changes.push(change);
+        moved.then_some(()).ok_or(EIO)
     })?
 }
 
@@ -2369,7 +2385,7 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
     let mut portion = usize::MAX;
     loop {
         let start = crate::time::uptime_us();
-        let (changes, names, (mut parts, more), shares) = state(|s| {
+        let (changes, names, acts, (mut parts, more), shares) = state(|s| {
             // Подмена могла сорваться, пока шла прошлая часть.
             abandoned()?;
             if WHOLE.load(Ordering::Acquire) {
@@ -2390,9 +2406,10 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
                     taken => u.fresh.saturating_sub(taken.copied().unwrap_or(0)),
                 };
             }
-            Ok((changes, names, (parts, more), shares))
+            let acts = changes.acts(names);
+            Ok((changes, names, acts, (parts, more), shares))
         })??;
-        let enough = ensure(names, &parts, owed).await;
+        let enough = ensure(acts, &parts, owed).await;
         let r = match enough {
             Ok(()) => apply(changes, names, &mut parts, owed).await,
             Err(e) => {
@@ -2429,7 +2446,7 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
 /// удалённого, затем то, что держит выгрузка: программы важнее. Половина
 /// снимка в хранилище попасть не должна: фиксация, которая вернёт место,
 /// записала бы и её.
-async fn ensure(names: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Error> {
+async fn ensure(acts: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Error> {
     let leaf = state(|s| s.leaf)?;
     let mut count = 0;
     let mut sizes = Vec::new();
@@ -2448,7 +2465,7 @@ async fn ensure(names: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Err
     let enough = || {
         on_store(|s| {
             let nodes = sizes.iter().map(|&(id, len, n)| s.fold_cost(id, len, n));
-            s.fits(count, nodes.sum(), files, names as u64)
+            s.fits(count, nodes.sum(), files, acts as u64)
         })
     };
     if enough().await? {
@@ -2594,6 +2611,19 @@ async fn change_names(c: &Change) -> Result<(), Error> {
                 let (dir, name) = place(s, from)?;
                 let (to, new) = place(s, to)?;
                 s.rename(dir, name, to, new)
+            })
+            .await?
+        }
+        Change::Replace(from, to, old) => {
+            on_store(|s| {
+                let from = place(s, from)?;
+                let to = place(s, to)?;
+                let Some(ino) = old else {
+                    return s.rename(from.0, from.1, to.0, to.1);
+                };
+                let hidden = gone_path(*ino);
+                let aside = place(s, &hidden)?;
+                s.displace(from, to, aside)
             })
             .await?
         }
