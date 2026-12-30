@@ -1551,10 +1551,10 @@ impl<'w> Env for Sim<'w> {
 
     fn hit_renew(&self, _hit: &mut Vec<Vec<u8>>) -> bool {
         #[cfg(test)]
-        if self.0.spare_over {
-            return false;
-        }
-        true
+        let over = self.0.spare_over;
+        #[cfg(not(test))]
+        let over = false;
+        !over
     }
 
     fn websocket(&self, _client: IpAddr) -> Result<SimSlot<'w>, u16> {
