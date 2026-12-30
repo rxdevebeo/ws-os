@@ -135,7 +135,7 @@ fn a_mount_keeps_the_previous_state() {
     for id in GUARDS {
         for seed in 0..6 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(900 + seed), Content::new());
             for round in 0..60 {
                 let before = want.clone();
@@ -177,7 +177,7 @@ fn a_mount_keeps_the_previous_state() {
 #[test]
 fn a_displaced_file_keeps_its_content() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mut s = Store::format(&mut d, guard(0, &[]).unwrap()).unwrap();
     let aside = s.create(ROOT, "aside", Kind::Dir, 0).unwrap();
     let new = s.create(ROOT, "new", Kind::File, 0).unwrap();
     let old = s.create(ROOT, "old", Kind::File, 0).unwrap();

@@ -73,9 +73,10 @@
       "properties": {
         "state": {"enum": ["image", "locked", "sealed", "until-reboot"]},
         "spare_taken": {"type": "boolean"},
+        "encrypted": {"type": "array", "items": {"enum": ["/data", "/db", "/files"]}},
         "reason": {"type": ["string", "null"]}
       },
-      "required": ["state", "spare_taken", "reason"]
+      "required": ["state", "spare_taken", "encrypted", "reason"]
     },
     "slots": {
       "type": "array",
@@ -155,6 +156,7 @@
                 "trial-held",
                 "vault-locked",
                 "tpm-required",
+                "disk-encryption",
                 "ssh-port"
               ]
             },

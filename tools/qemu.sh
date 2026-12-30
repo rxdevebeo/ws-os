@@ -34,6 +34,8 @@
 #   FILES_DISK  диск хранилища /files (kernel/src/filestore.rs): virtio-blk,
 #         с FILES_BUS=scsi — за своим контроллером virtio-scsi, nvme — на своём
 #         контроллере NVMe: 00:0c.0, серийный номер WSOS-FILES, NSID 1 (q35)
+#   DB_DISK  диск хранилища /db (kernel/src/dbstore.rs), если нужен рядом с
+#         FILES_DISK: virtio-blk
 #   HOST_FLUSH=0  сбросы тома и /files не доходят до диска компьютера (fsync):
 #         для замеров задержки. Скорость диска тогда задаёт только QMP
 #         (block_set_io_throttle), а не то, чем занят компьютер. Сброс машины
@@ -235,6 +237,9 @@ if [[ -n ${FILES_DISK:-} ]]; then
     else
         data+=(-device "virtio-blk-pci,drive=files$vio$vio_blk")
     fi
+fi
+if [[ -n ${DB_DISK:-} ]]; then
+    data+=(-drive if=none,id=db,format=raw,cache=$cache,file="$DB_DISK" -device "virtio-blk-pci,drive=db$vio$vio_blk")
 fi
 qmp=()
 [[ -n ${QMP_PORT:-} ]] && QMP_ADDRESS=tcp:127.0.0.1:$QMP_PORT

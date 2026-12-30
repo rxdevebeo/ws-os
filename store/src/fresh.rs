@@ -66,7 +66,8 @@ fn places(blocks: u64) -> Vec<u64> {
 pub fn prepare<D: Disk + ?Sized>(disk: &mut D) -> Result<Fresh, Error> {
     let mut first = Box::new([0u8; BLOCK]);
     disk.read(0, &mut first)?;
-    if !zero(&first) {
+    // Открытая область без суперблока — начатая разметка шифрованного тома.
+    if !zero(&first) || crate::open::marked(disk)? {
         return Ok(Fresh::Used(0));
     }
     let mut dirty = Vec::new();
@@ -187,6 +188,19 @@ mod tests {
                 assert_eq!(d.writes, 0);
             }
         }
+    }
+
+    /// Обрыв между ключом и разметкой шифрованного тома: диск уже свой.
+    #[test]
+    fn started_volume_is_kept() {
+        let mut d = ebs(40_000);
+        assert_eq!(prepare(&mut d), Ok(Fresh::Cleared));
+        let files = [("vault-key", &b"copies"[..])];
+        crate::open::Area::default().write(&mut d, files.into_iter()).unwrap();
+        d.writes = 0;
+        assert_eq!(prepare(&mut d), Ok(Fresh::Used(0)));
+        assert_eq!(d.writes, 0);
+        assert!(matches!(Store::probe(&mut d), Ok(crate::Probe::Started)));
     }
 
     #[test]

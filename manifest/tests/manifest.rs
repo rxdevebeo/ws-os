@@ -1821,6 +1821,22 @@ fn tpm_required_needs_a_volume() {
     );
 }
 
+/// `encrypt = true`: ключ дисков держит TPM, без него — отказ с объяснением.
+#[test]
+fn encryption_needs_the_tpm() {
+    let with = |more: &str| Manifest::parse(&format!("volume = true\ntpm = \"required\"\n{more}"));
+    let (plain, encrypted) = (with("").unwrap(), with("encrypt = true\n").unwrap());
+    assert!(encrypted.encrypt && !plain.encrypt && !with("encrypt = false\n").unwrap().encrypt);
+    let e = Manifest::parse("volume = true\nencrypt = true\n").unwrap_err();
+    assert!(e.line == 2 && e.msg.contains("needs tpm"), "{e:?}");
+    assert!(with("encrypt = 1\n").is_err());
+    assert!(Manifest::parse("volume = true\nencrypt = false\n").is_ok());
+    let [added] = &plain.rights_diff(&encrypted)[..] else { panic!() };
+    let [removed] = &encrypted.rights_diff(&plain)[..] else { panic!() };
+    assert!(added.starts_with("+ encrypt = true") && removed.contains("stay encrypted"));
+    assert!(plain.live_obstacles(&encrypted).iter().any(|s| s.contains("encrypt")));
+}
+
 #[test]
 fn rights_diff_treats_default_cpu_budget_as_wider() {
     let default = Manifest::parse(FULL).unwrap();

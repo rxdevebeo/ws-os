@@ -187,5 +187,6 @@ dhcp          full   -        N10        tools/test-dhcp.sh
 guard         full   -        -          tools/test-guard.sh
 tpm           full   -        -          tools/test-tpm.sh
 sealing       full   partial  -          tools/test-sealing.sh
+encrypt       full   data     -          tools/test-encrypt.sh
 broker        full   -        -          tools/test-broker.sh
 out           full   partial  -          tools/test-out.sh

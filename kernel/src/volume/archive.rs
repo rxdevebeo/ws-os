@@ -405,6 +405,26 @@ pub async fn export(
             bytes += len;
         }
     }
+    // У шифрованного тома служебные файлы — не в хранилище, и в снимке их нет:
+    // в архив идут нынешние.
+    for (name, data) in if system { super::open::contents() } else { Vec::new() } {
+        if name == crate::vaultkey::FILE {
+            continue;
+        }
+        head.clear();
+        let entry = tar::Entry {
+            path: format!("{KERNEL_DIR}{name}"),
+            mode: 0o100600,
+            mtime: now,
+            kind: tar::Kind::File(data.len() as u64),
+        };
+        tar::header(&mut head, &entry);
+        for part in [&head, &data, &tar::END[..tar::padding(data.len() as u64)]] {
+            out.send(part).await.map_err(gone)?;
+        }
+        files += 1;
+        bytes += data.len() as u64;
+    }
     out.send(&tar::END).await.map_err(gone)?;
     let what = format!(
         "export of {}: {files} files, {} KiB{}{}",
@@ -975,6 +995,9 @@ fn has_files() -> bool {
 async fn check(over: bool) -> Result<(), String> {
     if !super::mounted() {
         return Err(String::from("no mounted data volume"));
+    }
+    if super::closed() {
+        return Err(String::from("the data volume is encrypted and not open: see status"));
     }
     if !has_files() {
         return Ok(());

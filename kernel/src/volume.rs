@@ -10,6 +10,8 @@
 //! - Разметка диска — крейт `wsos-store`. Состояние
 //!   после сбоя — ровно одно из зафиксированных: `rename` и замена файла
 //!   атомарны, порядок `fsync` соблюдён (каждый — полная фиксация).
+//! - `encrypt = true`: пустой диск размечается шифрованным, служебные файлы
+//!   ядра — в открытой области диска (`open.rs`).
 //! - Фиксация смотрит только на изменённые имена и файлы (`names.rs`): её
 //!   время не растёт с числом файлов тома.
 //! - Когда: `fsync`, `fdatasync`, `sync`, `syncfs`, `msync` (возврат — после
@@ -27,7 +29,7 @@
 
 use crate::blk;
 use crate::fs::{self, MemFile};
-use crate::storage::{self, guard};
+use crate::storage::{self, CIPHER, guard};
 use crate::sync::IrqMutex;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -47,9 +49,11 @@ mod commit;
 mod disks;
 mod listed;
 mod names;
+mod open;
 mod slices;
 mod upkeep;
 
+pub use open::{closed, erase, keeps_data, unlock};
 pub use upkeep::{Contents, Entry};
 
 /// Точка монтирования.
@@ -81,6 +85,8 @@ struct State {
     /// Суперблок отправлен, а диск о нём не ответил: до удачного повтора
     /// хранилище не меняется.
     unsealed: Option<commit::Unsealed>,
+    /// Том шифрован: служебные файлы ядра — не в хранилище.
+    open: Option<open::Open>,
 }
 
 impl State {
@@ -1029,6 +1035,20 @@ pub fn early(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selection, nam
     let disks = own.iter_mut().chain(shared.iter_mut().map(|f| &mut f.disk));
     for disk in disks {
         match Store::probe(disk) {
+            Ok(Probe::Store { role, guard: CIPHER, generation, .. }) if role == storage::DATA => {
+                match open::early(disk, generation, names) {
+                    Ok(files) => {
+                        if best.as_ref().is_none_or(|b| b.0 < generation) {
+                            best = Some((generation, files));
+                        }
+                    }
+                    Err(e) => {
+                        log!("volume", "WARNING: the system files are not readable before the mount: {e:?}");
+                        unread = true;
+                    }
+                }
+                continue;
+            }
             Ok(probe) if disks::ours(&probe) => {}
             Ok(Probe::Damaged) => {
                 unread = true;
@@ -1040,7 +1060,7 @@ pub fn early(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selection, nam
                 continue;
             }
         }
-        let files = Store::mount_as(disk, storage::DATA, guard).and_then(|store| {
+        let files = Store::mount_as(disk, storage::DATA, guard(storage::DATA)).and_then(|store| {
             let mut store = store.ok_or(Error::Corrupt("no store"))?;
             let files: Result<Vec<_>, Error> =
                 names.iter().map(|name| early_file(&mut store, disk, name)).collect();
@@ -1095,7 +1115,11 @@ fn early_file(
 
 /// Монтирует том (манифест с `volume = true`).
 pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
-    let (name, disks, mut store) = if secondary.is_some() && nvme.is_some() {
+    let (name, disks, store) = if secondary.is_some() && nvme.is_some() {
+        if storage::encrypt() {
+            storage::refuse("volume", String::from("encrypt = true does not work with a mirror of /data: remove the mirror"));
+            return;
+        }
         match Disks::open_pair(nvme, secondary) {
             Ok((disks, store)) => (String::from("NVMe /data mirror"), disks, store),
             Err(error) => {
@@ -1112,6 +1136,11 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         };
         (name, Disks::One(disk), store)
     };
+    start(&name, disks, store, None);
+}
+
+/// Файлы тома — в память, и дальше его ведёт задача фиксаций.
+fn start(name: &str, disks: Disks, mut store: Store, open: Option<open::Open>) {
     if store.rolled_back() {
         crate::metrics::VOL_ROLLED_BACK.set(1);
         log!(
@@ -1133,6 +1162,7 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         lost: false,
         leaves,
         unsealed: None,
+        open,
     };
     let started = crate::time::uptime_us();
     match load(&mut st) {
@@ -1155,12 +1185,20 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
             }
             GENERATION.store(st.store.generation(), Ordering::Release);
             MOUNTED.store(true, Ordering::Release);
+            storage::mounted("volume", MOUNT, st.open.is_some());
             crate::executor::spawn(committer(st));
             crate::logfile::start(blocks * BLOCK as u64);
             crate::accesslog::start(blocks * BLOCK as u64);
             crate::executor::spawn(crate::logrotate::keeper());
         }
-        Err(e) => log!("volume", "{name}: cannot load into memory: {e}"),
+        Err(e) => {
+            log!("volume", "{name}: cannot load into memory: {e}");
+            // Служебные файлы уже показаны, а писать их некому.
+            if st.open.is_some() {
+                MOUNTED.store(false, Ordering::Release);
+                storage::refuse("volume", alloc::format!("{MOUNT} is not loaded: {e}"));
+            }
+        }
     }
 }
 
@@ -1182,19 +1220,34 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
         None => (blk::disks(), true),
     };
     let mut chosen = None;
-    let mut blank = None;
+    // Шифрованный том: смонтирует [`unlock`].
+    let mut held = false;
+    // Имя, диск и начата ли на нём разметка.
+    let mut blank: Option<(String, blk::Device, bool)> = None;
     // Диск, на котором, может быть, и лежит том.
     let mut broken: Option<String> = None;
     let shared = nvme_given(&candidates);
     let mut rest = Vec::new();
     for found in candidates {
         let (name, mut disk) = (found.name, found.disk);
-        if chosen.is_some() {
+        if chosen.is_some() || held {
             rest.push(blk::Found { name, disk });
             continue;
         }
         match Store::probe(&mut disk) {
-            Ok(probe) if disks::ours(&probe) => match Store::mount_as(&mut disk, storage::DATA, guard) {
+            Ok(Probe::Store { role, guard: CIPHER, generation, .. }) if role == storage::DATA => {
+                match open::hold(name.clone(), disk.clone(), generation) {
+                    Ok(()) => {
+                        held = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        log!("volume", "{name}: damaged encrypted volume ({e:?}): left alone");
+                        broken = Some(name.clone());
+                    }
+                }
+            }
+            Ok(probe) if disks::ours(&probe) => match Store::mount_as(&mut disk, storage::DATA, guard(storage::DATA)) {
                 Ok(Some(store)) => {
                     chosen = Some((name, disk, store));
                     continue;
@@ -1209,11 +1262,19 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
                 log!("volume", "{name}: all superblocks are damaged: left alone");
                 broken = Some(name.clone());
             }
+            Ok(Probe::Started) if allow_format && blank.as_ref().is_none_or(|(.., started)| !started) => {
+                // Начатая разметка важнее просто пустого диска: на ней уже ключи.
+                if let Some((name, disk, _)) = blank.replace((name, disk, true)) {
+                    rest.push(blk::Found { name, disk });
+                }
+                continue;
+            }
+            Ok(Probe::Started) => log!("volume", "{name}: an unfinished encrypted volume: left alone"),
             Ok(Probe::Blank) if !allow_format => {
                 log!("volume", "{name}: blank disk and format not enabled");
             }
             Ok(Probe::Blank) if blank.is_none() => {
-                blank = Some((name, disk));
+                blank = Some((name, disk, false));
                 continue;
             }
             // Хранилище `/db`.
@@ -1242,21 +1303,29 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
         }
         rest.push(blk::Found { name, disk });
     }
-    if chosen.is_none() {
+    let done = chosen.is_some() || held;
+    if !done {
         blank = spared("volume", blank, broken.as_deref());
     }
     // Остальные диски — хранилищу `/files`.
     if shared {
-        if chosen.is_some()
-            && let Some((name, disk)) = blank.take()
+        if done
+            && let Some((name, disk, _)) = blank.take()
         {
             rest.push(blk::Found { name, disk });
         }
         blk::give_back(rest);
     }
+    if held {
+        return None;
+    }
     match (chosen, blank) {
         (Some(c), _) => Some(c),
-        (None, Some((name, mut disk))) => {
+        (None, Some((name, disk, started))) if started || storage::encrypt() => {
+            open::hold_blank(name, disk);
+            None
+        }
+        (None, Some((name, mut disk, _))) => {
             match Store::format_as(&mut disk, Box::new(Sum), storage::DATA) {
                 Ok(store) => {
                     log!("volume", "{name}: blank disk formatted");
@@ -1302,7 +1371,7 @@ pub trait DiskName {
     fn name(&self) -> &str;
 }
 
-impl DiskName for (String, blk::Device) {
+impl DiskName for (String, blk::Device, bool) {
     fn name(&self) -> &str {
         &self.0
     }
@@ -1508,6 +1577,9 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
     .map_err(|_| "no root tree")??;
     Areas::report(said);
     fs::adopt_areas(crate::apps::live());
+    if st.open.is_some() {
+        kernel_files.retain(|(name, _)| open::logged(name));
+    }
     KERNEL_FILES.lock().append(&mut kernel_files);
     Ok((names.len(), bytes))
 }
@@ -1762,6 +1834,36 @@ pub fn request() -> u64 {
     need
 }
 
+/// Начинает фиксацию, если её просили; её номер.
+fn begin() -> Option<u64> {
+    let mut c = CTL.lock();
+    if c.wanted <= c.started {
+        return None;
+    }
+    c.started += 1;
+    Some(c.started)
+}
+
+/// Фиксация `seq` закончена; `kernel` — служебные файлы записаны, даже если
+/// остальное — нет.
+fn end(seq: u64, result: Result<(), Error>, kernel: bool) {
+    let waiters = {
+        let mut c = CTL.lock();
+        c.finished = seq;
+        if result.is_ok() || kernel {
+            c.kernel_ok = seq;
+        }
+        match result {
+            Ok(()) => c.ok = seq,
+            Err(e) => c.error = errno(e),
+        }
+        core::mem::take(&mut c.waiters)
+    };
+    for w in waiters {
+        w.wake();
+    }
+}
+
 /// Начатая работа и кто ждёт её конца.
 type Running = (upkeep::Job, Option<Arc<Answer>>);
 
@@ -1944,21 +2046,7 @@ async fn committer(mut st: State) {
             let ms = (crate::time::uptime_us() - started) / 1000;
             log!("volume", "commit failed: {e:?} ({ms} ms)");
         }
-        let waiters = {
-            let mut c = CTL.lock();
-            c.finished = seq;
-            if result.is_ok() || core::mem::take(&mut st.kernel_saved) {
-                c.kernel_ok = seq;
-            }
-            match result {
-                Ok(_) => c.ok = seq,
-                Err(e) => c.error = errno(e),
-            }
-            core::mem::take(&mut c.waiters)
-        };
-        for w in waiters {
-            w.wake();
-        }
+        end(seq, result.map(|_| ()), core::mem::take(&mut st.kernel_saved));
         // Пока идёт выгрузка или удаление снимка, блоки держат они.
         let now = crate::time::uptime_us();
         if let Ok(changed) = result

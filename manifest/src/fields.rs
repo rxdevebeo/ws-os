@@ -262,6 +262,8 @@ fields! {
     "precompress" bool() Bool(true), Advanced 0, "wsos puts .br and .gz copies of the text files of root and alias into the release; a copy of yours stays";
     "tpm" choice("required") Unset, Advanced 0,
         "Start programs only when the vault key is sealed in the TPM", needs "volume";
+    "encrypt" bool() Bool(false), Advanced 0,
+        "Encrypt the disks of /data, /db and /files (AES-256-GCM) with a key that the TPM keeps. Programs start once the spare key is taken. Only a blank disk becomes encrypted", needs "tpm";
     "acme_directory" text(Url, "\"https://...\" up to 256") Unset, Expert 0,
         "ACME server that issues certificates. Without the key: Let's Encrypt", like "https://acme-v02.api.letsencrypt.org/directory";
     "gateway_rate_per_ip" int(20, 1_000_000) Unset, Advanced 0, "Requests per second allowed from one address";

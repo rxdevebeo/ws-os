@@ -36,7 +36,7 @@ pub const FILE: &str = "vault-key";
 /// должен запирать машину.
 const TRIES: usize = 3;
 
-type Key = Zeroizing<[u8; 32]>;
+pub type Key = Zeroizing<[u8; 32]>;
 
 #[derive(Clone, core::marker::Copy, PartialEq, Eq)]
 enum Mode {
@@ -99,6 +99,12 @@ pub fn master() -> Option<Key> {
     }
 }
 
+/// Ключ, который сделала сама машина: ключом из образа диски не шифруются.
+pub fn own() -> Option<Key> {
+    let st = STATE.lock();
+    st.key.clone().filter(|_| st.mode == Mode::Open)
+}
+
 /// Секреты живут на томе: закрытые секреты образа не читаются.
 pub fn enforced() -> bool {
     mode() != Mode::Image
@@ -114,14 +120,28 @@ pub fn private(name: &str) -> bool {
 }
 
 /// Почему программам нельзя работать: `tpm = "required"`, а ключ не открыт
-/// или не запечатан.
+/// или не запечатан; `encrypt = true`, а диски не шифрованы, не открыты или у
+/// владельца нет запасного ключа.
 pub fn refusal() -> Option<String> {
-    if !crate::apps::get().is_some_and(|m| m.tpm_required) {
-        return None;
+    refused().map(|(_, why)| why)
+}
+
+fn refused() -> Option<(&'static str, String)> {
+    let m = crate::apps::get();
+    {
+        let st = STATE.lock();
+        if m.is_some_and(|m| m.tpm_required) && (st.mode != Mode::Open || !st.sealed) {
+            return Some(("tpm-required", alloc::format!("tpm = \"required\", but {}", state_text(&st))));
+        }
     }
-    let st = STATE.lock();
-    (st.mode != Mode::Open || !st.sealed)
-        .then(|| alloc::format!("tpm = \"required\", but {}", state_text(&st)))
+    if let Some(why) = crate::storage::refusal() {
+        return Some(("disk-encryption", why));
+    }
+    // Новый образ или другой TPM запер бы машину вместе с данными.
+    (m.is_some_and(|m| m.encrypt) && !STATE.lock().spare).then(|| {
+        let why = "encrypt = true, but the spare key is not taken: without it a new image or another TPM loses all data (ssh HOST vault spare)";
+        ("disk-encryption", String::from(why))
+    })
 }
 
 fn set(mode: Mode, key: Option<Key>, why: impl Into<String>) {
@@ -612,6 +632,16 @@ pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Re
         activate(session).await;
         release::policy::settle(false).await;
         crate::audit::record("vault-key", "opened with the spare key");
+        // Данные откроет только загрузка: том монтируется до программ.
+        if volume::closed() {
+            return Ok(if sealed {
+                reboot_soon();
+                String::from("the vault key is open and sealed again; rebooting to open the encrypted data\n")
+            } else {
+                let why = tpm::measured().err().unwrap_or("the reason is in the log");
+                alloc::format!("the vault key is open until the reboot: it is not sealed ({why}), and the encrypted data does not open on this machine\n")
+            });
+        }
         let look = "check who may log in and what is forbidden: ssh HOST keys, quarantine, release\n";
         log!("vault", "the vault key is opened with the spare key");
         Ok(if let Some(gap) = gap.filter(|_| sealed) {
@@ -631,6 +661,11 @@ pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Re
 pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
     if mode() != Mode::Locked {
         return Err(Code::Already.with("the vault key is not locked: there is nothing to reset"));
+    }
+    if !confirmed && volume::keeps_data() {
+        return Ok(String::from(
+            "vault reset starts with a new vault key. The data disk is encrypted with the old one: ALL DATA OF THE PROGRAMS IS LOST FOR GOOD, and so are secrets, TLS certificates, the journal key, the host key of SSH, keys and rules set from the console. With the spare key use vault recover instead.\nconfirm: vault reset confirm\n",
+        ));
     }
     if !confirmed {
         return Ok(String::from(
@@ -667,6 +702,9 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             None => set(Mode::Image, None, tpm::measured().err().unwrap_or("no TPM 2.0")),
         }
         STATE.lock().spare = false;
+        if volume::keeps_data() {
+            volume::erase();
+        }
         if let Err(e) = volume::restart_kernel_files(kept, copies).await {
             set(Mode::Locked, None, why);
             STATE.lock().spare = spare;
@@ -683,12 +721,25 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
         } else {
             "the vault key is not sealed any more: secrets come from the image after a reboot\n"
         });
+        if volume::closed() {
+            text.push_str("rebooting to start with an empty encrypted volume\n");
+            reboot_soon();
+        }
         if accepted {
             text.push_str("releases signed by the code-only key are not accepted any more: store them again (release set)\n");
         }
         Ok(text)
     })
     .await
+}
+
+/// Перезагрузка, когда ответ на команду уже ушёл.
+fn reboot_soon() {
+    executor::spawn(async {
+        crate::timer::sleep_ms(1_000).await;
+        crate::boot::leave();
+        crate::boot::reboot_clean().await
+    });
 }
 
 /// Служебные файлы, которые действуют и без проверки подписи: они только
@@ -803,10 +854,8 @@ pub fn problem() -> Option<Problem> {
         );
         return Some(Problem::new("vault-locked", text));
     }
-    Some(Problem::new(
-        "tpm-required",
-        alloc::format!("{}: no programs started", refusal()?),
-    ))
+    let (code, why) = refused()?;
+    Some(Problem::new(code, alloc::format!("{why}: no programs started")))
 }
 
 /// Поля `status --json`.
@@ -819,6 +868,8 @@ pub fn json(j: &mut Json) {
         Mode::Open => "until-reboot",
     });
     j.key("spare_taken").bool(st.spare);
+    let encrypted = crate::storage::mounts().into_iter().filter(|(_, on)| *on);
+    j.key("encrypted").strs(encrypted.map(|(mount, _)| mount));
     let gap = gap(&st).filter(|_| st.mode == Mode::Open && st.sealed);
     j.key("reason")
         .opt(gap.or((!st.why.is_empty()).then_some(st.why.as_str())));
@@ -856,6 +907,9 @@ pub fn text() -> String {
     }
     if mode() == Mode::Open {
         t.push_str(&volume::count_text());
+    }
+    for (mount, encrypted) in crate::storage::mounts() {
+        let _ = writeln!(t, "disk of {mount}: {}", if encrypted { "encrypted" } else { "not encrypted" });
     }
     if locked() {
         t.push_str(

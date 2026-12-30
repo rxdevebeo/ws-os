@@ -38,7 +38,7 @@ impl Disk for Image {
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: system_file DISK_IMAGE")?;
     let mut disk = Image(OpenOptions::new().read(true).write(true).open(path)?);
-    let guard = |id: u8| -> Option<Box<dyn Guard + Send>> { (id == Sum.id()).then(|| Box::new(Sum) as _) };
+    let guard = |id: u8, _: &[u8]| -> Option<Box<dyn Guard + Send>> { (id == Sum.id()).then(|| Box::new(Sum) as _) };
     let failed = |e: StoreError| format!("{e:?}");
     let mut store = Store::mount_as(&mut disk, DATA, guard).map_err(failed)?.ok_or("no store")?;
     let dir = store.resolve(DIR).map_err(failed)?;

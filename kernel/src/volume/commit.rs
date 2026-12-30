@@ -2,6 +2,7 @@
 //! запись на диск — пока ядро обслуживает сеть и программы.
 
 use super::names::{self, Capture};
+use super::open::Open;
 use super::slices::Slices;
 use super::{GENERATION, KERNEL_FILES, MOUNT, State, mib};
 use crate::blk::Frame;
@@ -145,6 +146,9 @@ pub(super) fn withdraw(_turn: &AsyncGuard<'_>) -> bool {
 /// Одна фиксация; `Ok(false)` — изменений не было.
 pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
     let _turn = TURN.lock().await;
+    if !swapping() {
+        save_open(st).await?;
+    }
     if SWAP.load(Ordering::Acquire) == SWAP_ABANDONED {
         return match st.torn {
             true => Err(Error::Io),
@@ -170,6 +174,25 @@ pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
         _ => {}
     }
     r
+}
+
+/// Файлы программ подменены, и до диска это ещё не дошло.
+fn swapping() -> bool {
+    matches!(SWAP.load(Ordering::Acquire), SWAP_WHOLE | SWAP_TRIED_ONCE)
+}
+
+/// Служебные файлы шифрованного тома — в открытую область. Место и куча,
+/// занятые данными программ, им не помеха.
+async fn save_open(st: &mut State) -> Result<(), Error> {
+    if !st.open.as_ref().is_some_and(Open::changed) {
+        return Ok(());
+    }
+    finish(st).await?;
+    if let Some(open) = &mut st.open {
+        open.save(&mut st.disks, 0).await?;
+        st.kernel_saved = true;
+    }
+    Ok(())
 }
 
 /// Хранилище вернули к снимку ([`Store::rewind`]): фиксирует это вместе с
@@ -311,6 +334,10 @@ async fn commit_capture(
     kernel_only: bool,
 ) -> Result<bool, Error> {
     if !names::differs(st, capture) && !st.store.dirty() {
+        // Подменили только служебные файлы.
+        if !kernel_only {
+            save_open(st).await?;
+        }
         capture.saved = true;
         st.half = false; // незафиксированного в хранилище нет
         return Ok(false);
@@ -325,7 +352,7 @@ async fn commit_capture(
     // Отсюда часть изменений уже в хранилище: без остальных их не записать.
     st.torn |= !kernel_only;
     st.half = true;
-    let r = carry(st, capture).await;
+    let r = carry(st, capture, !kernel_only && swapping()).await;
     if let Some(u) = &mut st.unsealed {
         u.capture = Some(kernel_only);
     }
@@ -449,7 +476,7 @@ async fn shorten(st: &mut State, c: &mut Capture, mut error: Error) -> Result<()
 }
 
 /// Переносит снимок в хранилище и фиксирует его.
-async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
+async fn carry(st: &mut State, c: &Capture, swap: bool) -> Result<(), Error> {
     let mut writes = names::apply(st, c).await?;
     let mut slices = Slices::new();
     for f in &c.files {
@@ -497,7 +524,7 @@ async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
         }
     }
     let due = st.store.leaves() + st.store.changed_files() >= st.leaves;
-    write(st, writes, due).await
+    write_as(st, writes, due, swap).await
 }
 
 /// Фиксация того, что уже в хранилище. `checkpoint` — влить журнал в деревья.
@@ -559,14 +586,33 @@ pub(super) async fn finish(st: &mut State) -> Result<(), Error> {
     }
     UNSURE.store(false, Ordering::Release);
     st.disks.committed(st.store.generation());
+    if let Some(open) = &mut st.open {
+        open.committed(st.store.generation());
+    }
     GENERATION.store(st.store.generation(), Ordering::Release);
     crate::metrics::VOL_USED_BLOCKS.set(st.store.capacity().1);
     crate::metrics::VOL_CACHE_BYTES.set((st.store.cached_nodes() * BLOCK) as u64);
     Ok(())
 }
 
-async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(), Error> {
+async fn write(st: &mut State, writes: Writes, checkpoint: bool) -> Result<(), Error> {
+    write_as(st, writes, checkpoint, false).await
+}
+
+/// `swap` — этой фиксацией меняются и файлы программ, и служебные.
+async fn write_as(
+    st: &mut State,
+    mut writes: Writes,
+    checkpoint: bool,
+    swap: bool,
+) -> Result<(), Error> {
     finish(st).await?;
+    if let Some(open) = &mut st.open {
+        open.settle(&mut st.disks).await?;
+        if swap && open.changed() {
+            open.save(&mut st.disks, st.store.generation() + 1).await?;
+        }
+    }
     loop {
         let checkpoint = checkpoint || st.store.due();
         if checkpoint {

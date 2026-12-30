@@ -393,6 +393,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     // Ключ хранилища — сразу после тома: им подписаны служебные файлы.
     vaultkey::init();
+    // Шифрованный том открывается этим ключом.
+    volume::unlock();
     // После тома: свой диск он берёт первым.
     if apps::get().is_some_and(|m| !m.files_areas().is_empty()) {
         filestore::init(nvme_files);

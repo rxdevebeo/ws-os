@@ -1484,7 +1484,8 @@ pub fn start_programs() {
     start_notifier(m);
     // Прежняя проба с миграцией: данные — к снимку до проверки формата и до
     // программ.
-    if crate::migrate::unsettled() {
+    // Запертый том данных не отдаст, и программы всё равно ждут перезагрузки.
+    if !crate::volume::closed() && crate::migrate::unsettled() {
         crate::executor::spawn(async move {
             crate::migrate::settle_before_start().await;
             start_checked(m);

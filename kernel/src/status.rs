@@ -49,7 +49,7 @@ impl Problem {
             "trial-held" => "release",
             "volume-full" => "volume snapshots",
             "certificate" => "tls",
-            "vault-locked" | "tpm-required" => "vault",
+            "vault-locked" | "tpm-required" | "disk-encryption" => "vault",
             "not-saved" => "volume status",
             _ => "log",
         }

@@ -15,7 +15,9 @@ server.
 
 **Whoever writes to the disks of the server** past the kernel (an account at the provider,
 a stolen snapshot, a disk attached elsewhere) can read and change `/data`, `/files` and
-`/db`: they are not encrypted. What else such a person can do depends on the TPM:
+`/db`, unless they are [encrypted](SECRETS.md#encrypted-disks) with `encrypt = true`. That
+needs a TPM; a changed block then gives a read error, but an older copy of a whole disk of
+`/files` or `/db` is not noticed. What else such a person can do depends on the TPM:
 
 | | With a [TPM](SECRETS.md#tpm) | Without it |
 | --- | --- | --- |
@@ -30,7 +32,7 @@ the provider, can seal a key of their own in the TPM and write all these files a
 do not get the old secrets, and you can notice it: the secrets are gone, the host key of SSH
 is another one, and your spare key does not fit.
 
-So a TPM protects secrets, not the console and not the data. If a server is suddenly
+So a TPM protects secrets, not the console, and the data only with `encrypt = true`. If a server is suddenly
 `vault-locked` and you did not change the image or the disks, treat it as an attack: look
 at `ssh HOST vault` for the reason before you enter the spare key, and compare the host
 key with the serial console.
@@ -57,6 +59,7 @@ different machines.
 - [ ] `code` when several applications share a machine.
 - [ ] `allow` or a [client certificate](WEB.md#login-with-a-client-certificate) for admin sites, `ssh_allow` for the console.
 - [ ] `limit_req` on login, search and other expensive paths.
+- [ ] `encrypt = true` on a machine with a TPM, from the first image on.
 - [ ] `audit = true`, and the log sent to another place.
 - [ ] No `profile = "unrestricted"`.
 

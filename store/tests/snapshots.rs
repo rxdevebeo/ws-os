@@ -446,7 +446,7 @@ fn a_removal_is_abandoned_while_a_commit_waits() {
     for id in GUARDS {
         for seed in 0..10 {
             let mut d = Mem::new(MIN_BLOCKS);
-            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
             let (mut r, mut want) = (Rng(700 + seed), Content::new());
             let mut snaps = BTreeMap::new();
             for name in ["a", "b"] {

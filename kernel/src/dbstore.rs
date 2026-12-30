@@ -35,9 +35,10 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_store::names::{Gone, Names, Size};
+use wsos_store::NO_KEY;
 use wsos_store::{
     BLOCK, Block, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
-    Sum, pace, room,
+    pace, room,
 };
 
 pub const MOUNT: &str = "/db";
@@ -599,16 +600,22 @@ pub fn init(nvme: crate::nvme::Selection) {
         // Том `/data` и чужое хранилище — не наши, даже если целы.
         let ours = match Store::probe(&mut d.disk) {
             Ok(Probe::Store { role, .. }) => role == storage::DB,
+            Ok(Probe::Started) => false,
             _ => true,
         };
         if !ours {
             rest.push(d);
             continue;
         }
-        match Store::mount_as(&mut d.disk, storage::DB, guard) {
+        match Store::mount_as(&mut d.disk, storage::DB, guard(storage::DB)) {
             Ok(Some(s)) => found = Some((d, s)),
             Ok(None) if blank.is_none() => blank = Some(d),
             Ok(None) => rest.push(d),
+            Err(NO_KEY) => {
+                storage::unopened("db", MOUNT);
+                broken = Some(d.name.clone());
+                rest.push(d);
+            }
             Err(e) => {
                 // Без суперблока или меньше наименьшего — просто чужой диск.
                 let foreign = [
@@ -646,12 +653,15 @@ pub fn init(nvme: crate::nvme::Selection) {
         );
     }
     if let Some(mut d) = blank {
-        match Store::format_as(&mut d.disk, Box::new(Sum), storage::DB) {
-            Ok(s) => {
-                log!("db", "{}: blank disk formatted", d.name);
-                found = Some((d, s));
-            }
-            Err(e) => log!("db", "{}: format failed: {e:?}", d.name),
+        match storage::fresh(storage::DB) {
+            Err(why) => storage::unformatted("db", &d.name, why),
+            Ok(seals) => match Store::format_as(&mut d.disk, seals, storage::DB) {
+                Ok(s) => {
+                    log!("db", "{}: blank disk formatted", d.name);
+                    found = Some((d, s));
+                }
+                Err(e) => log!("db", "{}: format failed: {e:?}", d.name),
+            },
         }
     }
     let Some((d, mut store)) = found else {
@@ -661,6 +671,7 @@ pub fn init(nvme: crate::nvme::Selection) {
         );
         return;
     };
+    storage::mounted("db", MOUNT, store.encrypted());
     if store.rolled_back() {
         metrics::DB_ROLLED_BACK.set(1);
         log!(

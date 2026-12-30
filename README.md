@@ -233,6 +233,8 @@ Each procedure is recorded in the signed journal.
 
 ### Secrets and keys
 
+- **Encrypted disks.** With a TPM, `encrypt = true` encrypts the disks of `/data`, `/db`
+  and `/files` ([details](docs/SECRETS.md#encrypted-disks)).
 - **Sealed in the TPM.** With TPM 2.0 the machine creates its own vault key and
   seals it to the measured boot chain. Secrets are delivered over SSH after the
   first boot and are not in the image; a copied disk or a replaced kernel does not
@@ -469,7 +471,7 @@ More manifests are in [`manifests/`](manifests).
 | `store/`, `files/`, `tmpfs/`, `tar/`, `fat/` | Storage and file formats |
 | `manifest/` | The manifest, system call profiles, release format |
 | `ena/`, `gve/`, `hyperv/` | Protocols of cloud network cards and VMBus |
-| `sshd/`, `sshmon/`, `approval/`, `vault/`, `tpm/` | The console, confirmations, secrets |
+| `sshd/`, `sshmon/`, `approval/`, `vault/`, `tpm/`, `cipher/` | The console, confirmations, secrets, disk encryption |
 | `cli/` | The `wsos` command |
 | `userland/` | Ring 3 programs, the TLS terminator, test applications |
 | `tools/` | Build, QEMU, test and cloud scripts |

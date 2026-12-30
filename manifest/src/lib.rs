@@ -316,6 +316,9 @@ pub struct Manifest {
     /// `tpm = "required"`: программы — только с ключом хранилища,
     /// запечатанным в TPM (kernel/src/vaultkey.rs).
     pub tpm_required: bool,
+    /// Диски `/data`, `/db` и `/files` — только шифрованные, ключ — под ключом
+    /// хранилища (kernel/src/storage.rs).
+    pub encrypt: bool,
     /// Метка сброса правил, ключей SSH, порогов, пакета TLS, ключа журнала и секретов во время работы ([`overlay`], [`keys`], [`signals`], [`tls`]): если она не та, с
     /// которой сохранены изменения на томе, ядро их отбрасывает. Сброс без
     /// консоли (консоль скомпрометирована) — новый образ с новой меткой.
@@ -1859,6 +1862,7 @@ impl Manifest {
             access_log_mib: 0,
             volume: false,
             tpm_required: false,
+            encrypt: false,
             rules_reset: None,
             signals: signals::Policies::default(),
             network: Network::default(),
@@ -1904,6 +1908,13 @@ impl Manifest {
                             ));
                         }
                         m.tpm_required = true;
+                    }
+                    m.encrypt = keys.flag("encrypt")?;
+                    if m.encrypt && !m.tpm_required {
+                        return Err(err(
+                            keys.line("encrypt"),
+                            "encrypt = true needs tpm = \"required\": the TPM keeps the key of the disks",
+                        ));
                     }
                     if let Some((v, line)) = keys.string("acme_directory")? {
                         let ok = v.len() <= 256
@@ -2734,6 +2745,11 @@ impl<'a> Keys<'a> {
         let i = self.entries.iter().position(|e| e.key == key)?;
         self.used[i] = true;
         Some(&self.entries[i])
+    }
+
+    /// Строка ключа; 0 — его нет.
+    fn line(&self, key: &str) -> usize {
+        self.entries.iter().find(|e| e.key == key).map_or(0, |e| e.line)
     }
 
     /// Целое в границах таблицы.

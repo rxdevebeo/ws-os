@@ -18,6 +18,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "disks"
+test = false
+bench = false
+
+[[bin]]
 name = "spin"
 test = false
 bench = false

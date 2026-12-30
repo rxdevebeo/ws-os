@@ -157,7 +157,8 @@ or programs: only names from the manifest and words of the kernel.
 - `vault` is the vault key. `state`: `sealed` in the TPM, `image` if it is not
   and secrets come from the image, `locked` if it did not open, `until-reboot`
   if it was opened with the spare key but is not sealed. `spare_taken` tells
-  whether the spare key was taken, `reason` why the key is not sealed, is
+  whether the spare key was taken, `encrypted` lists the mounted disks that are
+  encrypted (`/data`, `/db`, `/files`), `reason` why the key is not sealed, is
   locked or has no copy for a release whose slot does not read. A key that is not sealed or a spare one not taken does not make the
   machine unhealthy: watch these fields.
 - `problems[]` has `code`, the program, an explanation and `next`, the command
@@ -182,6 +183,7 @@ or programs: only names from the manifest and words of the kernel.
 | `db-rolled-back`, `files-rolled-back` | The newest state of `/db` or `/files` was damaged and the previous one is mounted: the last commit is lost |
 | `vault-locked` | The vault key did not open, or the volume is older than the TPM remembers: no secrets, TLS, console settings or `key add` until `vault recover` |
 | `tpm-required` | The manifest has `tpm = "required"` and the key is not sealed: programs are not started |
+| `disk-encryption` | The manifest has `encrypt = true`, and a disk is not encrypted or did not open, or the spare key is not taken: programs are not started |
 | `trial-held` | The trial waits for the owner and will not confirm itself: the profile or `outbound` was violated, a program that crashed before the release crashes again, or the release is unhealthy and `--hold` is set ([OPERATIONS.md](OPERATIONS.md#a-captured-program-keeps-a-release-from-being-confirmed)) |
 
 ### Refusals

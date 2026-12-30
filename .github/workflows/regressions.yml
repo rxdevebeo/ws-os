@@ -64,6 +64,9 @@ jobs:
           - area: sealing
             scenarios: sealing
             tpm: true
+          - area: encrypt
+            scenarios: encrypt
+            tpm: true
           # Данные на томе.
           - area: data
             scenarios: volume-full,volume-damaged,configs
@@ -180,6 +183,7 @@ jobs:
             out/test-log.*/*.log
             out/test-tpm.*/*.log
             out/test-sealing.*/*.log
+            out/test-encrypt.*/*.log
             out/test-volume-damaged.*/*.log
             out/test-release-key.*/*.log
             out/test-nvme.*/*.log

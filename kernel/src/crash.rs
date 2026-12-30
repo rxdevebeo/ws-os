@@ -164,6 +164,7 @@ pub fn early_begin(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selectio
             role,
             generation,
             mirror,
+            ..
         }) if role == crate::storage::DATA => Some((generation, mirror.map(|m| m.id))),
         _ => None,
     };

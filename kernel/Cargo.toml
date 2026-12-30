@@ -214,6 +214,7 @@ wsos-clock = { path = "../clock" }
 wsos-logrec = { path = "../logrec" }
 wsos-files = { path = "../files" }
 wsos-store = { path = "../store" }
+wsos-cipher = { path = "../cipher" }
 wsos-vault = { path = "../vault" }
 # Запечатывание ключа хранилища (kernel/src/vaultkey.rs).
 wsos-tpm = { path = "../tpm" }

@@ -33,6 +33,9 @@ keys changed from the console are on the volume too, so without it they do not a
 program that was in quarantine starts as well, and a deleted key of the image opens the
 console again.
 
+On a machine with a TPM `encrypt = true` [encrypts all three](SECRETS.md#encrypted-disks),
+if it is there when the kernel formats them.
+
 After you enlarge a disk at the provider, `ssh HOST volume grow`,
 `ssh HOST files grow` or `ssh HOST db grow` takes the new space without a reboot.
 Disks cannot shrink.
@@ -495,7 +498,8 @@ customers. See [Operations](technical/OPERATIONS.md#data).
 
 Create a new server, attach the data disk and
 [install](INSTALL.md) the same image. The volume mounts by itself. On a machine
-with a TPM run `ssh HOST vault recover < spare.txt`.
+with a TPM run `ssh HOST vault recover < spare.txt`. [Encrypted](SECRETS.md#encrypted-disks)
+disks open after the reboot that follows. Without the spare key their data is lost.
 
 ### Everything is lost
 

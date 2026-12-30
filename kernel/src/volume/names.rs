@@ -355,7 +355,10 @@ fn kernel(st: &State) -> Result<Vec<Entry>, Error> {
         })
     };
     let mut out = Vec::new();
-    let files = KERNEL_FILES.lock();
+    let mut files = KERNEL_FILES.lock().clone();
+    if st.open.is_some() {
+        files.retain(|(name, _)| super::open::logged(name));
+    }
     if have.is_none() && !files.is_empty() {
         out.push((String::from(dir), want(What::Dir, 0o40700)));
     }

@@ -1436,6 +1436,7 @@ version = "0.1.0"
 name = "wsos-files"
 version = "0.1.0"
 dependencies = [
+ "wsos-cipher",
  "wsos-store",
 ]
 
@@ -1512,6 +1513,7 @@ dependencies = [
  "smoltcp",
  "virtio-drivers",
  "wsos-approval",
+ "wsos-cipher",
  "wsos-clock",
  "wsos-control",
  "wsos-dhcp6",

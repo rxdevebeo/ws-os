@@ -361,6 +361,12 @@ Before writing a new image, make sure the spare key is at hand: without it the
 secrets have to be sent again. Releases, including those with a new kernel, do
 not need it.
 
+With [encrypted disks](../SECRETS.md#encrypted-disks) the key opens the data too:
+`vault recover` ends with a reboot, and `vault reset confirm` erases the volume. The
+system files are then not in the volume but in an open area of its disk: two slots of
+4 MiB, each in two places, all in the first 128 MiB. `volume export --system` takes them
+from there.
+
 The TPM also keeps a counter (NV index `0x01805753`). The signed file `.wsos/index` holds
 its value and the hashes of the files with revoked keys, floors, quarantine, login keys
 and accepted releases. Every change of them moves the counter. An older copy locks the

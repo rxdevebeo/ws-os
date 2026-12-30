@@ -111,6 +111,10 @@ audit = true
 ssh_allow = ["203.0.113.0/24"]        # your network; leave the line out to allow all
 ```
 
+On a machine with a TPM decide now whether to
+[encrypt the disks](SECRETS.md#encrypted-disks): the first boot formats them, and later
+only blank ones can become encrypted.
+
 ## Hetzner Cloud
 
 1. Create a server with any Linux and your SSH key, and two empty volumes, attached

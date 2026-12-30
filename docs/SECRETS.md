@@ -191,6 +191,51 @@ of the machine anyway.
 This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
 has no TPM: there the secrets are in the image.
 
+## Encrypted disks
+
+`encrypt = true` encrypts the disks of `/data`, `/db` and `/files` with AES-256-GCM. Each
+disk has its own random key, which the vault key closes, so it opens only on this machine
+or with the spare key.
+
+```toml
+volume = true
+tpm = "required"
+encrypt = true
+```
+
+Put it into the manifest of the **first image**. Only a blank disk becomes encrypted, and
+the first boot formats the disk. Programs start once you have taken the spare key
+(`ssh HOST vault spare`): without it a new image or a lost TPM would cost you all data.
+
+| On a disk that somebody took | |
+| --- | --- |
+| Encrypted | Files of programs and their names, the log and the access log |
+| Encrypted as before, with the vault key | Secrets, certificates, the journal key, the host key of SSH |
+| **Open**, but signed: a change is noticed | Settings made from the console: `env`, rules, public login keys, quarantine, edited config files |
+| Open | The sizes and times of writes, the report about a crash of the kernel, the release disk |
+
+So passwords belong in `secret`, not in `env`. The kernel needs the open part before the
+key: it holds the copies of the vault key and the list of revoked login keys.
+
+- **A disk with data.** The kernel does not encrypt it in place. With `encrypt = true` such a
+  disk is mounted, but programs do not start and `status` says `disk-encryption`. Make a
+  [backup](DATA.md#backups), attach blank disks and load the backup. A new image also
+  needs `vault recover` with the spare key, and on the same machine blank disks need
+  `ssh HOST vault reset confirm`: its TPM remembers the old key. A new server needs neither.
+- **Taking `encrypt` out** does not decrypt anything: encrypted disks keep working, new
+  ones are not encrypted.
+- **While the vault key is locked** the data is closed: no `/data`, no export. After
+  `vault recover` the server reboots by itself and opens the disks.
+- **`vault reset confirm` loses the data for good.** The volume starts empty. The disks of
+  `/db` and `/files` stay closed with the lost key: wipe them or attach blank ones.
+- **It needs a TPM.** Without one the blank disk is not formatted and programs do not
+  start. It does not work with a mirror of the data disk.
+- An archive from `wsos backup` is not encrypted by this. See `--recipient-cert` in
+  [Operations](technical/OPERATIONS.md).
+
+It protects a disk, a snapshot or a returned drive. It does not hide data from a captured
+program, from the console, or from whoever reads the memory of the machine.
+
 ## Rotating a secret
 
 1. Create the new value at the service, keep the old one working.

@@ -17,6 +17,7 @@ pub mod archive;
 
 use crate::blk::{self, Device, Frame, Op};
 use crate::metrics;
+use crate::storage;
 use crate::sync::{AsyncLock, IrqMutex};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -26,10 +27,10 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_files::{
-    BLOCK, CHUNK, Disk as _, Draft, Error, File, Node, Refused, Store, chunks, data_blocks,
-    sum_blocks, sum_table,
+    At, BLOCK, Block, Bulk, CHUNK, Cipher, Disk as _, Draft, Error, File, NO_KEY, Node, Refused,
+    Seal, Store, chunk_at, chunks, data_blocks, from_words, sum_blocks, sum_table, to_words, words,
 };
-use wsos_store::{BlockBuf, hash, hash_pages};
+use wsos_store::{BlockBuf, Guard as _, hash, hash_pages};
 
 pub const MOUNT: &str = "/files";
 
@@ -181,6 +182,45 @@ async fn io<B: BlockBuf>(op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
     r
 }
 
+// --- Шифр ------------------------------------------------------------------
+
+/// Порция шифруется за десятки микросекунд: замок берётся на каждую.
+struct Locked(IrqMutex<wsos_cipher::Cipher>);
+
+impl Bulk for Locked {
+    fn id(&self) -> u8 {
+        self.0.lock().id()
+    }
+    fn keys(&self) -> Vec<u8> {
+        self.0.lock().keys().to_vec()
+    }
+    fn stamp(&self, superblock: &Block) -> [u8; 16] {
+        self.0.lock().stamp(superblock)
+    }
+    fn seal(&self, at: &At, data: &mut [&mut [u8]]) -> Seal {
+        self.0.lock().seal_parts(at, data)
+    }
+    fn open(&self, at: &At, seal: &Seal, data: &mut [&mut [u8]]) -> bool {
+        self.0.lock().open_parts(at, seal, data)
+    }
+    fn mac(&self, at: &At, data: &[u8]) -> u64 {
+        self.0.lock().mac(at, data)
+    }
+}
+
+fn shared(cipher: wsos_cipher::Cipher) -> Cipher {
+    Arc::new(Locked(IrqMutex::new("files cipher", cipher)))
+}
+
+/// Чем шифрован диск; `None` — ничем.
+fn cipher() -> Result<Option<Cipher>, i64> {
+    with(|s| s.store.cipher().cloned())
+}
+
+fn pages(frames: &mut [Frame]) -> Vec<&mut [u8]> {
+    frames.iter_mut().map(|f| &mut f.bytes()[..]).collect()
+}
+
 // --- Монтирование ---------------------------------------------------------
 
 fn list(names: &[String]) -> String {
@@ -207,7 +247,8 @@ pub fn init(nvme: crate::nvme::Selection) {
             rest.push(d);
             continue;
         }
-        match Store::mount(&mut d.disk) {
+        let open = |id, keys: &[u8]| Some(shared(storage::opened(storage::FILES, id, keys)?));
+        match Store::mount(&mut d.disk, open) {
             Ok(Some(s)) => found = Some((d, s)),
             Ok(None) => {
                 let empty = matches!(wsos_store::Store::blank(&mut d.disk), Ok(true));
@@ -217,6 +258,11 @@ pub fn init(nvme: crate::nvme::Selection) {
                     other.push(d.name.clone());
                     rest.push(d);
                 }
+            }
+            Err(NO_KEY) => {
+                storage::unopened("files", MOUNT);
+                broken = Some(d.name.clone());
+                rest.push(d);
             }
             Err(e) => {
                 log!("files", "{}: damaged store ({e:?}): left alone", d.name);
@@ -240,12 +286,19 @@ pub fn init(nvme: crate::nvme::Selection) {
         );
     }
     if let Some(mut d) = blank {
-        match Store::format(&mut d.disk) {
-            Ok(s) => {
-                log!("files", "{}: blank disk formatted", d.name);
-                found = Some((d, s));
-            }
-            Err(e) => log!("files", "{}: format failed: {e:?}", d.name),
+        let cipher = match storage::encrypt() {
+            true => storage::cipher(storage::FILES).map(|c| Some(shared(c))),
+            false => Ok(None),
+        };
+        match cipher {
+            Err(why) => storage::unformatted("files", &d.name, why),
+            Ok(cipher) => match Store::format(&mut d.disk, cipher) {
+                Ok(s) => {
+                    log!("files", "{}: blank disk formatted", d.name);
+                    found = Some((d, s));
+                }
+                Err(e) => log!("files", "{}: format failed: {e:?}", d.name),
+            },
         }
     }
     let Some((d, mut store)) = found else {
@@ -256,6 +309,7 @@ pub fn init(nvme: crate::nvme::Selection) {
         );
         return;
     };
+    storage::mounted("files", MOUNT, store.cipher().is_some());
     if store.rolled_back() {
         metrics::FILES_ROLLED_BACK.set(1);
         log!(
@@ -1229,7 +1283,8 @@ fn places(file: &File, first: u64, n: u64) -> Result<Vec<(u64, Frame)>, i64> {
 
 /// Порции с диска; `None` — не сошлась сумма.
 async fn read_chunks(file: &File, first: u64, n: u64) -> Result<Vec<Option<Chunk>>, i64> {
-    let sums = table(file).await?;
+    let by = cipher()?;
+    let sums = table(file, by.as_ref()).await?;
     let from = first * PAGES as u64;
     let end = (from + n * PAGES as u64).min(data_blocks(file.size));
     let mut items = places(file, from, end.saturating_sub(from))?;
@@ -1239,11 +1294,17 @@ async fn read_chunks(file: &File, first: u64, n: u64) -> Result<Vec<Option<Chunk
     let mut out = Vec::with_capacity(n as usize);
     for i in first..first + n {
         let len = file.size.saturating_sub(i * CHUNK as u64).min(CHUNK as u64) as usize;
-        let c = Chunk {
+        let mut c = Chunk {
             frames: frames.by_ref().take(len.div_ceil(BLOCK)).collect(),
             len,
         };
-        let good = sums.get(i as usize) == Some(&hash_pages(0, len, c.parts(0, len)));
+        let w = words(file.wide);
+        let sum = sums.get(i as usize * w..(i as usize + 1) * w).ok_or(EIO)?;
+        let good = match &by {
+            None => sum[0] == hash_pages(0, len, c.parts(0, len)),
+            Some(by) => from_words(sum)
+                .is_some_and(|seal| by.open(&chunk_at(file.id, i), &seal, &mut pages(&mut c.frames))),
+        };
         if !good {
             metrics::FILES_ERRORS.inc();
             log!(
@@ -1261,19 +1322,19 @@ async fn read_chunks(file: &File, first: u64, n: u64) -> Result<Vec<Option<Chunk
 }
 
 /// Таблица сумм файла.
-async fn table(file: &File) -> Result<Sums, i64> {
+async fn table(file: &File, by: Option<&Cipher>) -> Result<Sums, i64> {
     let known = CACHE.lock().sums(file.id);
     if let Some(s) = known {
         return Ok(s);
     }
-    let n = sum_blocks(file.size);
+    let n = sum_blocks(file.size, file.wide);
     let mut raw = crate::memory::try_zeroed(n as usize * BLOCK).ok_or(ENOMEM)?;
     let mut items = places(file, file.sums_at(), n)?;
     io(Op::Read, &mut items).await.map_err(errno)?;
     for ((_, f), out) in items.iter().zip(raw.as_chunks_mut::<BLOCK>().0) {
         *out = *f.data();
     }
-    let sums = file.parse_sums(&raw).map_err(|e| {
+    let sums = file.parse_sums(&raw, by).map_err(|e| {
         metrics::FILES_ERRORS.inc();
         log!("files", "ERROR: file {}: {e:?}", file.id);
         errno(e)
@@ -1467,6 +1528,7 @@ pub struct Writer {
     /// Путь внутри хранилища, с областью.
     path: String,
     pub id: u64,
+    cipher: Option<Cipher>,
     /// Заменить прежний файл с этим именем.
     replace: bool,
     /// Файл, который был под этим именем при открытии.
@@ -1486,7 +1548,7 @@ pub struct Writer {
 impl Writer {
     /// `old` — длина прежнего файла, если его открыли без `O_TRUNC`.
     pub fn open(path: String, replace: bool, old: Option<u64>) -> Result<Arc<Self>, i64> {
-        let (id, replaced) = with(|s| {
+        let (id, replaced, cipher) = with(|s| {
             if !(replace && s.file_blocks(&path).is_some()) {
                 s.store.may_create(&path).map_err(refusal)?;
                 s.name_fits(&path)?;
@@ -1500,11 +1562,12 @@ impl Writer {
                 Some(Node::File(f)) if replace => Some(Arc::downgrade(f)),
                 _ => None,
             };
-            Ok((s.store.new_id(), replaced))
+            Ok((s.store.new_id(), replaced, s.store.cipher().cloned()))
         })??;
         let w = Arc::new(Self {
             path,
             id,
+            cipher,
             replace,
             replaced,
             old,
@@ -1540,6 +1603,10 @@ impl Writer {
 
     pub fn size(&self) -> u64 {
         self.body.lock().size
+    }
+
+    fn sum_blocks(&self, size: u64) -> u64 {
+        sum_blocks(size, self.cipher.is_some())
     }
 
     pub fn mark_closed(&self) {
@@ -1666,7 +1733,7 @@ impl Writer {
             return Err(EPERM);
         }
         let size = b.size.checked_add(len as u64).ok_or(EFBIG)?;
-        let need = data_blocks(size) + sum_blocks(size);
+        let need = data_blocks(size) + self.sum_blocks(size);
         if need <= b.draft.blocks() {
             return Ok(());
         }
@@ -1727,7 +1794,7 @@ impl Writer {
             let pages = fill.div_ceil(BLOCK);
             let first = b.flushed;
             self.reserve(b, first + pages as u64)?;
-            if !crate::memory::try_grow(&mut b.sums, BUFFER / CHUNK) {
+            if !crate::memory::try_grow(&mut b.sums, BUFFER / CHUNK * words(self.cipher.is_some())) {
                 return Err(EFBIG);
             }
             let mut places = Vec::with_capacity(pages);
@@ -1738,7 +1805,14 @@ impl Writer {
             if !fill.is_multiple_of(BLOCK) {
                 b.buf[pages - 1].bytes()[fill % BLOCK..].fill(0);
             }
-            for (i, pages) in b.buf[..pages].chunks(PAGES).enumerate() {
+            // Дальше отказов нет: зашифрованное на месте второй раз не шифруется.
+            for (i, pages) in b.buf[..pages].chunks_mut(PAGES).enumerate() {
+                if let Some(c) = &self.cipher {
+                    let at = chunk_at(self.id, first / PAGES as u64 + i as u64);
+                    let seal = c.seal(&at, &mut self::pages(pages));
+                    b.sums.extend(to_words(&seal));
+                    continue;
+                }
                 let len = (fill - i * CHUNK).min(CHUNK);
                 let parts = pages
                     .iter()
@@ -1837,8 +1911,8 @@ impl Writer {
             if !crate::memory::heap_allows(b.sums.len() as u64 * 16) {
                 return Err(ENOMEM);
             }
-            self.reserve(&mut b, data_blocks(size) + sum_blocks(size))?;
-            sum_table(&b.sums)
+            self.reserve(&mut b, data_blocks(size) + self.sum_blocks(size))?;
+            sum_table(self.id, &b.sums, self.cipher.as_ref())
         };
         let mut items = Vec::new();
         {
@@ -1873,6 +1947,7 @@ impl Writer {
                 size,
                 mtime,
                 sums,
+                wide: self.cipher.is_some(),
                 extents: Vec::new(),
             };
             let replaced = match self.replace {

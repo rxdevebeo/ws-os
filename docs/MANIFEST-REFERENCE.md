@@ -38,6 +38,7 @@ The whole machine; these keys go before the first section.
 | `audit` | advanced | `false` | `true` or `false` | Signed journal of boots, logins, commands and refusals. Needs the secret audit/key. |
 | `precompress` | advanced | `true` | `true` or `false` | wsos puts .br and .gz copies of the text files of root and alias into the release; a copy of yours stays. |
 | `tpm` | advanced | — | "required" | Start programs only when the vault key is sealed in the TPM. Needs `volume`. |
+| `encrypt` | advanced | `false` | `true` or `false` | Encrypt the disks of /data, /db and /files (AES-256-GCM) with a key that the TPM keeps. Programs start once the spare key is taken. Only a blank disk becomes encrypted. Needs `tpm`. |
 | `gateway_rate_per_ip` | advanced | — | 20..1000000 | Requests per second allowed from one address. |
 | `gateway_burst_per_ip` | advanced | — | 40..2000000 | Requests from one address allowed in a burst; not below gateway_rate_per_ip. |
 | `gateway_conns_per_ip` | advanced | — | 1..4096 | Connections allowed from one address. Without the key: 1/8 of all, 48 to 512. |

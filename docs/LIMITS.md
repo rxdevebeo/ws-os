@@ -15,6 +15,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Incoming UDP, HTTP/3 | HTTP/1.1 and HTTP/2 over TCP |
 | Compression of answers in the gateway | Files of the site are [compressed in the release](WEB.md#static-files); the rest: the application |
 | Regular expressions, `rewrite` and `auth_basic` in the gateway | The application |
+| Encrypting a disk that has data, encryption without a TPM or with a mirror of `/data` | Blank disks with [`encrypt = true`](SECRETS.md#encrypted-disks) and a backup |
 | A web panel on the server | `wsos ui` on your computer, `wsos top` |
 | Clusters, moving programs between servers | Several servers behind a load balancer, state in an external database |
 

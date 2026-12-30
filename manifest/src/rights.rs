@@ -136,6 +136,12 @@ impl Manifest {
                 false => "~ tpm = \"required\" is removed: the machine starts without the TPM",
             }));
         }
+        if self.encrypt != new.encrypt {
+            out.push(String::from(match new.encrypt {
+                true => "+ encrypt = true: programs do not start if the data disks are not encrypted",
+                false => "~ encrypt = true is removed: encrypted disks stay encrypted, new ones are not",
+            }));
+        }
         if self.release_target != new.release_target {
             out.push(String::from("~ release_target"));
         }
@@ -276,6 +282,7 @@ impl Manifest {
             release_target: _,
             wsos: _,
             tpm_required: _,
+            encrypt: _,
         } = self;
         for name in crate::signals::NAMES {
             let (a, b) = (signals.get(name), new.signals.get(name));

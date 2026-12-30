@@ -616,6 +616,8 @@ fn classify(disk: &mut Found) -> Kind {
     // блоке случайно лежит заголовок выпусков.
     match Store::probe(&mut disk.disk) {
         Ok(Probe::Store { role, .. }) if role == crate::storage::DATA => return Kind::Volume,
+        // Разметку шифрованного тома оборвал сбой.
+        Ok(Probe::Started) => return Kind::Volume,
         Ok(Probe::Store { .. } | Probe::Unfinished { .. }) => return Kind::Other,
         _ => {}
     }
