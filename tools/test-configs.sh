@@ -248,6 +248,7 @@ out=$(console release live) && fail "переключение не увидел�
 [[ $out == *"web /app/web.conf"* ]] || fail "release live: $out"
 answers "edited 5"
 out=$(console release live --config keep) || fail "release live --config keep: $out"
+[[ $out == *"config web /app/web.conf: the edit from the console is kept"* ]] || fail "release live молчит о выборе: $out"
 answers "edited 5"
 [[ $(console config get web /app/web.conf --release | head -1) == "release 2" ]] || fail "работает не v2"
 echo "ok   тот же текст снимает правку; правка после записи выпуска замечена"

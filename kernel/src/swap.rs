@@ -474,14 +474,18 @@ pub async fn apply_held(
         )));
     }
     let accepted = match crate::configs::accept_live(target, generation, config) {
-        Ok(mut v) => crate::configs::adopt(&mut v).await.map(|_| ()),
+        Ok(mut v) => crate::configs::adopt(&mut v).await.map(|_| v.chosen()),
         Err(e) => Err(e),
     };
-    if let Err(e) = accepted {
-        crate::fs::remove_generation(generation).await;
-        staged.free();
-        return Err(e);
-    }
+    // Выбор остаётся и после неудачи: следующая попытка о нём не спросит.
+    let choice = match accepted {
+        Ok(text) => text,
+        Err(e) => {
+            crate::fs::remove_generation(generation).await;
+            staged.free();
+            return Err(e);
+        }
+    };
     let (slot, id, full_id, sha256) = (
         staged.slot,
         staged.id.clone(),
@@ -542,7 +546,14 @@ pub async fn apply_held(
             full_id,
             sha256,
         };
-        return apply_stopped(generation, old, release, before, exclusive, &in_place).await;
+        let done = apply_stopped(generation, old, release, before, exclusive, &in_place).await;
+        return match done {
+            Ok(text) => Ok(text + &choice),
+            Err(mut e) => {
+                e.text += &choice;
+                Err(e)
+            }
+        };
     }
     if jobs && let Err(e) = crate::migrate::prepare(m, &sha256, false).await {
         log!("swap", "WARNING: no snapshot before the migration: {e}");
@@ -605,14 +616,14 @@ pub async fn apply_held(
         };
         crate::migrate::over().await;
         return Err(Code::ProgramFailed.with(alloc::format!(
-            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}{}",
+            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}{}{choice}",
             crate::release::cancel_note()
         )));
     }
     let up_ms = (crate::time::uptime_us() - started) / 1000;
     // Переключение: новые запросы — новому поколению.
     apps::set_live(generation, false);
-    let mut notes = String::from(ignored);
+    let mut notes = choice + ignored;
     if let Some(since) = held.get() {
         hold(&ports, false);
         let ms = (crate::time::uptime_us() - since) / 1000;

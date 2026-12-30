@@ -480,6 +480,13 @@ pub struct Verdict {
     pub note: String,
 }
 
+impl Verdict {
+    /// Строки о выборе, если он был.
+    pub fn chosen(self) -> String {
+        if self.edits.is_empty() { String::new() } else { self.note }
+    }
+}
+
 fn verdict(out: &Outlook, choice: Option<Choice>, seen: configs::Seen) -> Result<Verdict, Refusal> {
     let mut note = String::new();
     for name in &out.kept {
