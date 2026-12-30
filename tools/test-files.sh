@@ -139,9 +139,10 @@ for ((i = 0; i < count; i++)); do same "big$i" "$work/big$i" || fail "big$i: н�
 echo "ok   $FILES_BUS: $total МиБ загружены при MEMORY=$MEMORY и прочитаны, суммы те же"
 
 # Десятки файлов сразу: строки «адрес файл». По процессу curl на ответ: с
-# `--parallel` curl изредка на минуту оставлял принятое непрочитанным.
+# `--parallel` curl изредка на минуту оставлял принятое непрочитанным. 503 —
+# очередь шлюза полна: без KVM ответы идут секундами, клиент повторяет.
 fetch_all() {
-    xargs -P 40 -n 2 sh -c 'curl --silent --show-error --fail --max-time 400 -o "$2" "$1"' sh <"$1"
+    xargs -P 40 -n 2 sh -c 'curl --silent --show-error --fail --retry 8 --max-time 400 -o "$2" "$1"' sh <"$1"
 }
 cfg=$work/curl.cfg
 : >"$cfg"
