@@ -851,6 +851,56 @@ fn damaged_newest_state_rolls_back() {
     assert_eq!(contents(&again, &mut d)["a/old"], old["a/old"]);
 }
 
+/// Перезагрузка не отнимает откат: журнал прежнего состояния и удалённые
+/// последней фиксацией файлы лежат нетронутыми до следующей.
+#[test]
+fn a_remount_keeps_the_previous_state() {
+    for whole in [false, true] {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = format_disk(&mut d).unwrap();
+        s.mkdir("a").unwrap();
+        store_file(&mut s, &mut d, "a/old", &pattern(1, 3 * CHUNK)).unwrap();
+        store_file(&mut s, &mut d, "a/more", &pattern(2, 100)).unwrap();
+        s.commit(&mut d).unwrap();
+        s.commit(&mut d).unwrap();
+        let old = contents(&s, &mut d);
+        // Рост диска переписывает каталог целиком.
+        if whole {
+            d.size += 64;
+            assert!(s.grow(d.size));
+        } else {
+            s.remove("a/old", false).unwrap();
+        }
+        s.mkdir("b").unwrap();
+        s.commit(&mut d).unwrap();
+        let now = contents(&s, &mut d);
+        let last = wsos_store::head::read(&mut d).unwrap().0[0].1.block;
+
+        let mut m = mount(&mut d);
+        assert_eq!(contents(&m, &mut d), now);
+        assert_eq!(m.free(), s.free(), "{whole}");
+        m.mkdir("c").unwrap();
+        // Место раздаётся всё, а фиксации ещё нет.
+        let mut draft = Draft::default();
+        while m.extend(&mut draft, 1).is_ok() {
+            let (at, _) = wsos_files::locate(draft.extents(), draft.blocks() - 1).unwrap();
+            d.write(at, &[0xEE; BLOCK]).unwrap();
+        }
+        let plan = m.prepare().unwrap().unwrap().seal();
+        for (at, data) in &plan.writes {
+            for (i, b) in data.chunks(BLOCK).enumerate() {
+                d.write(at + i as u64, b.try_into().unwrap()).unwrap();
+            }
+        }
+        d.flush().unwrap();
+        // Питание пропало до суперблока, а новейший журнал испорчен.
+        d.stable.get_mut(&last).unwrap()[2] ^= 1;
+        let back = mount(&mut d);
+        assert!(back.rolled_back());
+        assert_eq!(contents(&back, &mut d), old, "{whole}");
+    }
+}
+
 /// На шифрованном диске нет ни имён, ни содержимого, чужой ключ его не
 /// открывает, а подмена любого блока видна.
 #[test]

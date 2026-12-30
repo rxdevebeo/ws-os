@@ -435,8 +435,9 @@ pub fn valid_path(path: &str) -> bool {
         })
 }
 
-/// Изменение каталога при монтировании: те же правила, что в работе.
-fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
+/// Изменение каталога при монтировании: те же правила, что в работе. Место
+/// удалённого файла с номером меньше `held` ещё нужно прежнему состоянию.
+fn replay(s: &mut Store, op: Op, held: u64) -> Result<(), Error> {
     let bad = |_| Error::Corrupt("catalogue");
     match op {
         Op::Dir(path) => {
@@ -465,8 +466,13 @@ fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
         }
         Op::Remove(path) => {
             check_remove(&s.names, &path).map_err(bad)?;
-            if let Some(Node::File(f)) = take(&mut s.names, &mut s.live, &path) {
-                s.space.give_all(&f.extents);
+            if let Some(Node::File(file)) = take(&mut s.names, &mut s.live, &path) {
+                if file.id < held && room(&mut s.limbo).is_ok() {
+                    let generation = s.generation;
+                    s.limbo.push(Limbo { file, generation });
+                } else {
+                    s.space.give_all(&file.extents);
+                }
             }
         }
         Op::Rename(from, to) => {
@@ -665,7 +671,13 @@ impl Store {
                 last = Error::Corrupt("superblock stamp");
                 continue;
             }
-            match Self::load(disk, h, by) {
+            // На состояние второго слота можно откатиться, пока слот не
+            // переписан следующей фиксацией.
+            let old = heads.get(i + 1).map(|(_, o)| o).filter(|o| {
+                o.guard == h.guard
+                    && by.as_ref().is_none_or(|c| (*o).clone().stamped(|b| c.stamp(b)) == **o)
+            });
+            match Self::load(disk, h, old, by) {
                 Ok(mut s) => {
                     // Следующая фиксация — новее и испорченного.
                     s.generation = top.unwrap_or(h.generation);
@@ -679,7 +691,33 @@ impl Store {
         Err(last)
     }
 
-    fn load(disk: &mut impl Disk, h: &Head, by: Option<Cipher>) -> Result<Self, Error> {
+    /// Номер, с которого начинались новые файлы, когда писали суперблок.
+    fn planned(h: &Head) -> u64 {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&h.seal[NEXT_ID]);
+        u64::from_le_bytes(w)
+    }
+
+    /// Занимает до следующей фиксации журнал прежнего состояния, который
+    /// кончается записью `next`. Не прочитался или не хватило памяти — занято
+    /// то, что известно: нынешнему состоянию это не мешает.
+    fn keep(&mut self, disk: &mut impl Disk, mut next: Option<Link>) {
+        while let Some(link) = next {
+            // Дальше цепочки общие.
+            if self.chain.contains(&link) || self.cooling.try_reserve(1).is_err() {
+                return;
+            }
+            if self.space.take(link.start, link.blocks()).is_err() {
+                return;
+            }
+            self.cooling.push((link.start, link.blocks()));
+            next = read_record(disk, self.blocks, link, self.cipher.as_ref())
+                .and_then(|data| record::previous(&data))
+                .unwrap_or(None);
+        }
+    }
+
+    fn load(disk: &mut impl Disk, h: &Head, old: Option<&Head>, by: Option<Cipher>) -> Result<Self, Error> {
         let (generation, blocks) = (h.generation, h.blocks);
         if generation > MAX_ID || !(MIN_BLOCKS..=disk.blocks().min(MAX_BLOCKS)).contains(&blocks) {
             return Err(Error::Corrupt("superblock"));
@@ -703,10 +741,18 @@ impl Store {
         }
         s.chain.reverse();
         let mut part = Vec::new();
+        let last = old.and_then(Self::last);
+        let mut held = 0;
         for link in s.chain.clone() {
             let data = read_record(disk, blocks, link, s.cipher.as_ref())?;
             for op in record::ops(&data, &mut part)? {
-                replay(&mut s, op?)?;
+                replay(&mut s, op?, held)?;
+            }
+            // Дальше — изменения, которых в прежнем состоянии нет.
+            if let Some(old) = old
+                && last == Some(link)
+            {
+                held = Self::planned(old);
             }
         }
         if !part.is_empty() {
@@ -719,14 +765,13 @@ impl Store {
         }
         // Номер удалённого файла после переписывания каталога в журнале не
         // виден, а выдать его снова нельзя: по номерам выбирает выгрузка.
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&h.seal[NEXT_ID]);
-        let next_id = u64::from_le_bytes(w);
+        let next_id = Self::planned(h);
         if next_id > MAX_ID + 1 {
             return Err(Error::Corrupt("superblock"));
         }
         s.next_id = s.next_id.max(next_id);
         s.planned = s.next_id;
+        s.keep(disk, last);
         Ok(s)
     }
 
@@ -1028,11 +1073,14 @@ impl Store {
             let bytes = ops.iter().map(|o| o.item().len() as u64).sum();
             placed.fill(space, ops.as_slice(), bytes, head)
         };
-        // Неудачный план оставит здесь свои записи ([`Store::failed`]).
+        // Неудачный план оставит здесь свои записи ([`Store::failed`]), удачный
+        // отложит освобождение прежних ([`Store::applied`]).
         let n = placed.links.len();
+        let gone = self.stale.len() + if whole { self.chain.len() } else { 0 };
         let done = done.and_then(|ok| {
             (self.chain.try_reserve(n))
                 .and_then(|()| self.stale.try_reserve(n))
+                .and_then(|()| self.cooling.try_reserve(gone))
                 .map_or(Err(Error::NoMemory), |()| Ok(ok))
         });
         if matches!(done, Ok(true)) {
@@ -1106,7 +1154,7 @@ impl Store {
         self.generation += 1;
         self.slot = 1 - self.slot;
         // Освобождённое прошлой фиксацией прежнему состоянию больше не нужно.
-        for (start, len) in core::mem::take(&mut self.cooling) {
+        for (start, len) in self.cooling.drain(..) {
             self.space.give(start, len);
         }
         let old = if whole {
@@ -1114,16 +1162,9 @@ impl Store {
         } else {
             Vec::new()
         };
+        // Память взята до записи плана ([`Store::place`]).
         let gone = old.iter().chain(&self.stale).map(|l| (l.start, l.blocks()));
-        if self.cooling.try_reserve(old.len() + self.stale.len()).is_ok() {
-            self.cooling.extend(gone);
-        } else {
-            // Без памяти — свободно сразу: теряется откат на прежнее
-            // состояние, но не нынешнее.
-            for (start, len) in gone {
-                self.space.give(start, len);
-            }
-        }
+        self.cooling.extend(gone);
         self.stale.clear();
         self.chain.extend(links);
         self.reap();
