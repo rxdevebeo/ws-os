@@ -575,6 +575,10 @@ impl Executor {
                 };
                 let busy = busy || net::tx_unblocked();
                 let event = busy && spin(end + spin_us);
+                let spun = time::uptime_us();
+                if busy {
+                    metrics::BSP_SPIN_US.add(spun - end);
+                }
                 if !event && (wakes || !busy) {
                     halt(wakes);
                 }
@@ -687,7 +691,9 @@ fn halt(wakes: bool) {
         if let Some(us) = nap {
             crate::apic::tick_after(us);
         }
+        let slept = time::uptime_us();
         interrupts::enable_and_hlt();
+        metrics::BSP_SLEEP_US.add(time::uptime_us().saturating_sub(slept));
         if nap.is_some() {
             timer::awake();
             crate::apic::tick_again();

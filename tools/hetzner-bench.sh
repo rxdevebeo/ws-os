@@ -278,10 +278,12 @@ setup_gens() {
     done
 }
 
-# Простой процессора сервера в середине прогона.
+# Простой процессора сервера в середине прогона: доля времени всех ядер в `hlt`
+# за 5 с, у обеих систем. Активное ожидание у WS-OS — занятость.
 cpu_idle() { # cpu_idle ЦЕЛЬ АДРЕС
     if [[ $1 == wsos ]]; then
-        on "$2" metrics </dev/null | awk '$1 == "cpu_idle_pct" { print $2 }'
+        { on "$2" metrics </dev/null; sleep 5; on "$2" metrics </dev/null; } |
+            awk '$1 == "cpu_total_us" { t = $2 - p; p = $2 } $1 == "cpu_sleep_us" { s = $2 - q; q = $2 } END { printf "%.0f\n", 100 * s / t }'
     else
         on "$2" 'a=$(head -1 /proc/stat); sleep 5; b=$(head -1 /proc/stat); echo "$a" "$b"' |
             awk '{ t1 = 0; for (i = 2; i <= 11; i++) t1 += $i; i1 = $5 + $6; t2 = 0; for (i = 13; i <= 22; i++) t2 += $i; i2 = $16 + $17; printf "%.0f\n", 100 * (i2 - i1) / (t2 - t1) }'

@@ -424,6 +424,14 @@ pub static LOCK_WAIT_US_MAX: Counter = Counter::new();
 pub static CPU_IDLE_PCT: Counter = Counter::new();
 pub static BSP_BUSY_US: Counter = Counter::new();
 pub static BSP_OBSERVED_US: Counter = Counter::new();
+/// Сон CPU 0 в `hlt` и его активное ожидание, мкс: входят в суммы ниже.
+pub static BSP_SLEEP_US: Counter = Counter::new();
+pub static BSP_SPIN_US: Counter = Counter::new();
+/// Время всех ядер с запуска, мкс: всего, сон в `hlt` (то же, что `idle` в
+/// `/proc/stat` Linux) и активное ожидание работы. Остальное — работа.
+pub static CPU_TOTAL_US: Counter = Counter::new();
+pub static CPU_SLEEP_US: Counter = Counter::new();
+pub static CPU_SPIN_US: Counter = Counter::new();
 pub static TIMER_TICKS: Counter = Counter::new();
 /// Ядер процессора, на которых идут программы (этап 11).
 pub static CPUS: Counter = Counter::new();
@@ -925,6 +933,9 @@ const ALL: &[(&str, &Counter)] = &[
     ("cpu_idle_pct", &CPU_IDLE_PCT),
     ("bsp_busy_us", &BSP_BUSY_US),
     ("bsp_observed_us", &BSP_OBSERVED_US),
+    ("cpu_total_us", &CPU_TOTAL_US),
+    ("cpu_sleep_us", &CPU_SLEEP_US),
+    ("cpu_spin_us", &CPU_SPIN_US),
     ("timer_ticks", &TIMER_TICKS),
     ("cpus", &CPUS),
     ("ap_runs", &AP_RUNS),
@@ -1131,6 +1142,10 @@ fn sync_derived() {
     TCP_MTU_LOWERED.set(smoltcp::socket::tcp::WSOS_MTU_LOWERED.load(Relaxed));
     TCP_MTU_PROBES.set(smoltcp::socket::tcp::WSOS_MTU_PROBES.load(Relaxed));
     TCP_MTU_RAISED.set(smoltcp::socket::tcp::WSOS_MTU_RAISED.load(Relaxed));
+    let (sleep, spin) = crate::smp::idle_us();
+    CPU_TOTAL_US.set(crate::time::uptime_us() * CPUS.get());
+    CPU_SLEEP_US.set(BSP_SLEEP_US.get() + sleep);
+    CPU_SPIN_US.set(BSP_SPIN_US.get() + spin);
 }
 
 pub struct KernelMetrics;

@@ -10,6 +10,8 @@
 #     ядрами; срок ожидания в 1 мс, поставленный на другом ядре, будит
 #     спящее CPU 0 вовремя; короткие сны, poll, eventfd, getrandom,
 #     вопросы о сокете, взгляд MSG_PEEK, флаги fcntl и запись в лог не идут через CPU 0;
+#   - время ядер: сон, ожидание и работа вместе — всё время, а без нагрузки
+#     ядра спят (cpu_total_us, cpu_sleep_us, cpu_spin_us);
 #   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
 #   - SMP=4: куча (brk) сжимается, пока другие потоки пишут в stdout
 #     (userland/src/bin/heap.rs); порядок замков, вместе с ожиданием чужого
@@ -26,6 +28,12 @@ cargo build -q -p wsos-userland --target x86_64-unknown-none --release --target-
 bin=$WSOS_TARGET_DIR/x86_64-unknown-none/release
 source tools/qemu-server.sh
 export FEATURES=user-init WSOS_USER_INIT=$bin/smp WSOS_USER_INIT_NAME=smp
+
+# Всё время ядер, сон и активное ожидание, мкс — из одного ответа.
+cpu_time() {
+    curl --silent --fail --max-time 5 "$url/metrics" |
+        awk '{ v[$1] = $2 } END { print v["cpu_total_us"], v["cpu_sleep_us"], v["cpu_spin_us"] }'
+}
 
 # run <ядер> — запуск, проверки программы; выводит строку итога.
 run() {
@@ -46,6 +54,15 @@ run() {
     # Чтений соединения, ушедших на CPU 0: ядро пишет их при выходе программы.
     recv_cpu0=$(grep -a 'smp\[[0-9]*\]: of them on CPU 0' "$log" | grep -o '\b45x[0-9]*' | cut -dx -f2 || true)
     queries=$(value queries)
+    local total sleep spin total1 sleep1
+    read -r total sleep spin < <(cpu_time)
+    # Сон ядра, которое ещё спит, в счётчик не попал, а не наоборот.
+    ((sleep + spin <= total)) || fail "сон $sleep и ожидание $spin мкс больше всего времени ядер $total"
+    sleep 3
+    read -r total1 sleep1 _ < <(cpu_time)
+    # Порог низкий: эмулятор считает медленно, и опрос метрик виден.
+    idle=$((100 * (sleep1 - sleep) / (total1 - total)))
+    ((idle >= 40 && idle <= 100)) || fail "без нагрузки ядра спят $idle % времени"
     kill $qemu; wait $qemu 2>/dev/null || true
 }
 
@@ -60,11 +77,11 @@ run 4
 # (TCG) плавает между запусками и внутри одного, и сравнение времени двух
 # прогонов падало и без вины ядра.
 ((par >= 140)) || fail "два потока: параллельность $((par / 100)).$((par % 100 / 10)) (двое ${two} мкс, один ${one} мкс)"
-echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 подмен без устаревших записей (выводов из программы $evictions); счётчик: один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); заходов на других ядрах $ap_runs; futex между ядрами; срок 1 мс опаздывает на $late мкс; коротких вызовов $own, вызовов на других ядрах $ap_syscalls"
+echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 подмен без устаревших записей (выводов из программы $evictions); счётчик: один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); заходов на других ядрах $ap_runs; futex между ядрами; срок 1 мс опаздывает на $late мкс; коротких вызовов $own, вызовов на других ядрах $ap_syscalls; без нагрузки ядра спят $idle % времени"
 
 run 1
 ((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
-echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"
+echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); без нагрузки ядро спит $idle % времени)"
 
 if [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && grep -qw pcid /proc/cpuinfo; then
     CPU=host WSOS_SPECULATION=kpti run 4

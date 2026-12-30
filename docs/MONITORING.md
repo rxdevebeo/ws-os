@@ -173,6 +173,13 @@ counts the lost requests. The gateway did nothing with such a request for longer
 of its timeouts, so the kernel closes the connection and frees its place in the program.
 Both counters should stay at 0.
 
+Three counters show where the time of all processors goes, in microseconds since the
+start: `cpu_total_us` is all of it, `cpu_sleep_us` is sleep, the same as `idle` in Linux,
+and `cpu_spin_us` is active waiting. A free processor waits up to 0.5 ms for the next
+request before it sleeps, because waking up takes longer. The rest is work. Take the
+difference of two answers: the load is `1 - sleep / total`. `cpu_idle_pct` is only about
+processor 0 and counts its active waiting as idle.
+
 Useful alerts: `up == 0`, more 5xx, restarts of programs, the volume above 80 %, a
 certificate with less than 14 days, no backup for a day (`vol_export_time_seconds`).
 

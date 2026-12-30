@@ -253,6 +253,10 @@ struct Cpu {
     /// Ядро разбудило задачу CPU 0 (`notify_bsp`): IPI — из `run_job`, когда
     /// локов ядро уже не держит.
     bsp_ipi: AtomicBool,
+    /// Сколько ядро проспало в `hlt` и сколько ждало поток активно, мкс. Пишет
+    /// только само ядро.
+    sleep_us: AtomicU64,
+    spin_us: AtomicU64,
     /// Когда CPU 0 выставил задание (мкс от старта).
     posted_at: AtomicU64,
     /// Что увидело ядро по NMI от CPU 0: rip, ISR и IRR векторов 0x20–0x3f, TPR.
@@ -325,6 +329,8 @@ impl Cpu {
             entries: AtomicU64::new(0),
             woke_kick: AtomicBool::new(false),
             bsp_ipi: AtomicBool::new(false),
+            sleep_us: AtomicU64::new(0),
+            spin_us: AtomicU64::new(0),
             posted_at: AtomicU64::new(0),
             nmi_done: AtomicBool::new(false),
             nmi_rip: AtomicU64::new(0),
@@ -342,6 +348,21 @@ impl Cpu {
 }
 
 static CPUS: [Cpu; MAX_APS] = [const { Cpu::new() }; MAX_APS];
+
+/// Сон в `hlt` и активное ожидание всех ядер, кроме CPU 0, с запуска, мкс.
+pub fn idle_us() -> (u64, u64) {
+    CPUS.iter().fold((0, 0), |(sleep, spin), cpu| {
+        (
+            sleep + cpu.sleep_us.load(Ordering::Relaxed),
+            spin + cpu.spin_us.load(Ordering::Relaxed),
+        )
+    })
+}
+
+/// Прибавляет `us` к счётчику, который пишет только своё ядро: без `lock`.
+fn add_own(counter: &AtomicU64, us: u64) {
+    counter.store(counter.load(Ordering::Relaxed) + us, Ordering::Relaxed);
+}
 
 /// Регистры управления CPU 0, которые копируют остальные ядра.
 struct Regs {

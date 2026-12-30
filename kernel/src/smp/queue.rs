@@ -267,8 +267,16 @@ fn next(
     // снова незачем — иначе простой стоил бы `spin_us` каждые
     // [`HALT_TIMEOUT_MS`].
     let mut by_timer = false;
+    // С какого момента ядро ждёт активно; `None` — ещё не искало или нашло сразу.
+    let mut spinning: Option<u64> = None;
+    let spun = |from: Option<u64>| {
+        if let Some(from) = from {
+            super::add_own(&cpu.spin_us, time::uptime_us().saturating_sub(from));
+        }
+    };
     loop {
         if sampling(cpu) {
+            spun(spinning.take());
             with(|q| q.set_usable(index, false));
             signal_all();
             crate::profile::sampler_loop();
@@ -294,10 +302,12 @@ fn next(
             {
                 metrics::AP_LOST_WAKEUPS.inc();
             }
+            spun(spinning);
             return slot;
         }
         *fed = time::uptime_us();
         streak.idle(*fed);
+        spinning.get_or_insert(*fed);
         if !by_timer && time::uptime_us() - since < spin_us {
             core::hint::spin_loop();
             continue;
@@ -316,8 +326,11 @@ fn next(
         }
         // Таймер — страховка от пропавшего прерывания.
         apic::timer_once(HALT_TIMEOUT_MS);
+        spun(spinning.take());
+        let slept = time::uptime_us();
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
+        super::add_own(&cpu.sleep_us, time::uptime_us().saturating_sub(slept));
         cpu.halted.store(false, Ordering::Relaxed);
         #[cfg(feature = "gve-ap")]
         flush_bsp_ipi(cpu);
