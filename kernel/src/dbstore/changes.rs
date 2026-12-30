@@ -12,6 +12,10 @@ pub enum Change {
     Create(u64, String),
     Mkdir(String),
     Rename(String, String),
+    /// Перенос поверх файла — с номером, под которым прежний ждёт очистки, —
+    /// или пустого каталога. Одна запись: между двумя могла бы пройти
+    /// фиксация, и после сбоя не было бы ни прежнего файла, ни нового.
+    Replace(String, String, Option<u64>),
     Rmdir(String),
 }
 
@@ -20,15 +24,24 @@ impl Change {
     fn cost(&self) -> usize {
         let names = match self {
             Self::Create(_, a) | Self::Mkdir(a) | Self::Rmdir(a) => a.capacity(),
-            Self::Rename(a, b) => a.capacity() + b.capacity(),
+            Self::Rename(a, b) | Self::Replace(a, b, _) => a.capacity() + b.capacity(),
         };
         size_of::<Self>() + names
     }
 
     /// Область программы, чьё это изменение.
     fn area(&self) -> &str {
-        let (Self::Create(_, path) | Self::Mkdir(path) | Self::Rmdir(path) | Self::Rename(path, _)) = self;
+        let (Self::Create(_, path)
+        | Self::Mkdir(path)
+        | Self::Rmdir(path)
+        | Self::Rename(path, _)
+        | Self::Replace(path, _, _)) = self;
         path.split_once('/').map_or(path, |(area, _)| area)
+    }
+
+    /// Сколько действий с именами это в хранилище.
+    fn acts(&self) -> usize {
+        1 + usize::from(matches!(self, Self::Replace(..)))
     }
 }
 
@@ -113,6 +126,11 @@ impl Changes {
         self.list.push_back(c);
     }
 
+    /// Действий с именами в первых `n` записях.
+    pub fn acts(&self, n: usize) -> usize {
+        self.list.iter().take(n).map(Change::acts).sum()
+    }
+
     pub fn first(&self) -> Option<&Change> {
         self.list.front()
     }
@@ -168,6 +186,20 @@ mod tests {
         }
         assert_eq!(q.bytes, 0);
         assert!(!q.is_long(1) && q.has_room("a", 1, 8192, 0));
+    }
+
+    /// Перенос поверх файла — одна запись, а места просит на две.
+    #[test]
+    fn a_replacement_is_counted_whole() {
+        let _guard = crate::testing::setup();
+        crate::memory::reset();
+        let mut q = Changes::new();
+        q.push(Change::Replace("a/new".into(), "a/old".into(), Some(7)));
+        q.push(rename(1));
+        assert_eq!((q.len(), q.acts(1), q.acts(usize::MAX)), (2, 2, 3));
+        q.drop_first();
+        q.drop_first();
+        assert_eq!((q.bytes, q.of.len()), (0, 0));
     }
 
     /// Удаление проходит и без свободной кучи.

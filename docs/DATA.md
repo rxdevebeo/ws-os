@@ -376,6 +376,7 @@ wsos backup HOST data.tar --data-only
 ```
 
 It is taken from a snapshot, so a database that is being written is consistent.
+An older `data.tar` is replaced only when the new one is complete and on the disk.
 Without `--data-only` the archive also has secrets, login keys, certificates and the
 account key of the ACME client: store it like a key. A server restored without the
 account key makes a new account by itself.
@@ -409,6 +410,8 @@ about.
    again; a copy that fails is `BAD` for `list`, `check` and `wsos drill` too. A copy
    whose description (the `.json` file) is lost is `UNKNOWN`: `check` does not count it
    and `pull` does not remove it until `verify` has written the description again.
+   A description that exists but cannot be read, for example without the rights to it,
+   is left as it is: `verify` reports an error, for it may hold the only good checksum.
 
 3. Check separately that copies are fresh, and connect the exit code to an alert:
 
@@ -477,6 +480,9 @@ customers. See [Operations](technical/OPERATIONS.md#data).
    wsos backups diff /srv/copies 20261201T030000Z 20261202T030000Z --area app
    ```
 
+   If one of the copies did not pass its check, `diff` compares what is known about it,
+   warns and ends with an error.
+
 3. Return only this program. The machine reboots:
 
    ```bash
@@ -522,9 +528,13 @@ with a TPM run `ssh HOST vault recover < spare.txt`.
    the server restarts. It refuses when the program has files in `/db`, also when
    they appear during the upload; `--replace` deletes them. When the disk is too full
    to change all the names at once, the old files stay: delete some of them first.
+   An archive that has the same file twice is refused.
    Files keep their modification time, to the second.
    `files import` skips a file that has the same size and time as the one in the
-   archive. To repair a damaged file, delete it before the import.
+   archive. To repair a damaged file, delete it before the import. It stores the files
+   one by one: after an error the answer says how many are in place, and the same
+   command continues. A file that a disk error may have damaged is written again. A
+   directory of the archive does not replace a file with that name.
 4. Deploy the application and check it.
 
 In tests on a small cloud server the first two cases took about two to three

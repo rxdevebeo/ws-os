@@ -29,6 +29,7 @@ kernel-heap   full   -        -          tools/test-kernel-heap.sh
 db-rules      full   data     -          tools/test-db.sh rules sqlite
 db-load       full   data     -          tools/test-db.sh big cache copy
 db-cut        full   data     -          tools/test-db.sh cut
+db-lose       full   data     -          tools/test-db.sh lose
 compact       full   data     -          tools/test-compact.sh
 db-power      full   data     -          tools/test-db.sh power
 volume-full   full   data     -          tools/test-volume-full.sh
@@ -76,6 +77,7 @@ swap-errors   full   partial  -          tools/test-swap-errors.sh
 swap          full   partial  -          tools/test-swap.sh
 update        full   partial  -          tools/test-update.sh
 slots         full   data     -          tools/test-slots.sh
+release-head  full   data     -          tools/test-release-header.sh
 swap-memory   full   partial  -          tools/test-swap-memory.sh
 swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh

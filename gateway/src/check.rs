@@ -2887,6 +2887,20 @@ fn cache_hit_conditional_fill_and_retry() {
         );
         assert_eq!(model.conns.borrow().len(), 2, "fail {fail}");
     }
+
+    // Ответ повтора заполняет кэш, как и ответ первой попытки.
+    for fail in [1u8, 2] {
+        let (model, status) = driven(two, peer_conn(false), |m| {
+            m.idle_fail_override = Some(fail);
+            m.cache = true;
+            m.cache_mode_override = Some(2);
+        });
+        assert_eq!(status, None, "fail {fail}");
+        assert_eq!(model.conns.borrow().len(), 2, "fail {fail}");
+        let stored: Vec<_> = model.stored.borrow().iter().map(|s| s.0.clone()).collect();
+        assert_eq!(stored, [b"/1".to_vec(), b"/2".to_vec()], "fail {fail}");
+        assert_eq!(model.open.borrow().fills, 0, "fail {fail}");
+    }
 }
 
 #[test]

@@ -15,6 +15,8 @@
 //   GET /names         пустые файлы до ошибки: число и код
 //   GET /hold?name=F   открыть F на запись, записать и не закрывать
 //   GET /held          fsync и закрытие последнего такого файла: ok или код
+//   GET /saved/ИМЯ     fsync готового файла: ok или код ошибки
+//   GET /moved?from=A&to=B  перенести и сохранить: ok или код ошибки
 //   GET /fs?op=ИМЯ&a=P[&b=Q]  операция node:fs: результат, ok или код ошибки
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -233,6 +235,15 @@ const server = Bun.serve({
           const fd = fs.openSync(`${root}/${q.get("name")}`, "w");
           fs.writeSync(fd, new Uint8Array(1 << 20));
           held.push(fd);
+          return new Response("ok\n");
+        }
+        case "saved":
+          await saved(path);
+          return new Response("ok\n");
+        case "moved": {
+          const to = `${root}/${q.get("to")}`;
+          fs.renameSync(`${root}/${q.get("from")}`, to);
+          await saved(to);
           return new Response("ok\n");
         }
         case "held": {

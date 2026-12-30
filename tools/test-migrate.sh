@@ -7,6 +7,8 @@
 #   - совместимая подмена на ходу: снимок migrate-<SHA> перед заданием,
 #     подтверждение выпуска его удаляет;
 #   - задание ничего не записало: снимка нет, выкатка так и говорит;
+#   - задание, начатое поколением до прежнего, монопольная подмена
+#     останавливает до снимка;
 #   - ломающая миграция без флага: старые отвечают 500 недолго, затем запросы
 #     ждут новых; вывод задания — в выводе выкатки;
 #   - программа мигрирует сама при запуске: экземпляры стартуют по одному;
@@ -44,8 +46,11 @@
 #     владелец;
 #   - release cancel, который не вернул данные, говорит об остановленных
 #     программах, а без снимка отказывает до их остановки.
-# ONLY=safety — только образ и последние случаи, ONLY=main — без них:
-# две части идут рядом в разных копиях.
+#   - программа с replace = "stop-first", оставленная от позапрошлого
+#     поколения, после SIGKILL ещё выходит: ни монопольная миграция, ни замена
+#     рядом с ней не начинаются, прежний выпуск работает снова.
+# ONLY=main, ONLY=exit, ONLY=safety — одна часть (и образ): части идут рядом в
+# разных копиях.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -108,6 +113,11 @@ if ("$3" === "fail") { writeFileSync("/data/schema", "half"); console.log("migra
 await new Promise((r) => setTimeout(r, 2000));
 writeFileSync("/data/schema", "$2");
 EOF
+    cat >"$d/long.js" <<EOF
+import { writeFileSync } from "fs";
+console.log("long job writes");
+for (let i = 0; ; i++) { writeFileSync("/data/long", String(i)); await new Promise((r) => setTimeout(r, 200)); }
+EOF
     echo "$d"
 }
 manifest() { # manifest ФАЙЛ DATA_FORMAT [ЛИШНЕЕ У ЗАДАНИЯ]
@@ -125,6 +135,12 @@ profile = "bun"
 port = 3000
 instances = 2
 stop_timeout_s = 15
+
+[job.long]
+command = ["/bin/bun", "/app/long.js"]
+profile = "bun"
+console = true
+timeout_s = 3600
 
 [job.migrate]
 command = ["/bin/bun", "/app/migrate.js"]
@@ -245,7 +261,8 @@ boot || fail "v1 не поднялся"
 echo "ok   образ: v1, схема 1, экземпляры стартовали по одному"
 
 cur=v1
-if [[ ${ONLY:-} != safety ]]; then
+part() { [[ -z ${ONLY:-} || $ONLY == "$1" ]]; }
+if part main; then
 # --- Совместимая подмена: снимок перед миграцией, подтверждение его удаляет.
 out=$(deploy v2 1 ok --live) || fail "v2: $out"
 v2_out=$out
@@ -267,6 +284,25 @@ grep -q "^job migrate| schema 1 is up to date$" <<<"$out" || fail "пустая 
 grep -q "^migrate-" <<<"$(snapshots)" && fail "пустая миграция: снимок остался: $(snapshots)"
 console release confirm </dev/null >/dev/null || fail "release confirm"
 echo "ok   задание ничего не записало: снимка нет"
+
+# --- Задание, которое подмена оставила дорабатывать, пишет в тот же том.
+console run long </dev/null >"$work/long.out" 2>&1 &
+wait_log "long job writes" 60 || fail "задание long не запустилось: $(cat "$work/long.out")"
+out=$(deploy v2 1 none --live) || fail "v2 при задании: $out"
+console release confirm </dev/null >/dev/null || fail "release confirm при задании"
+log_lacks "job long: exited" || fail "обычная подмена остановила задание"
+out=$(deploy v2 1 ok --live --exclusive) || fail "монопольная при задании: $out"
+log_settled
+python3 -I - "$log" <<'EOF' || fail "задание прежнего поколения не остановлено до миграции"
+import sys
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+at = lambda what: max((i for i, l in enumerate(lines) if what in l), default=-1)
+long, migrate = at("job long: exited"), at("job migrate: /bin/bun")
+print(long, migrate)
+sys.exit(not 0 <= long < migrate)
+EOF
+console release confirm </dev/null >/dev/null || fail "release confirm после монопольной"
+echo "ok   монопольная подмена останавливает и задание, начатое поколением до прежнего"
 
 export work keys base HOST_PORT
 export -f deploy app
@@ -396,7 +432,55 @@ log_has "audit: .*data returned to snapshot migrate-.*does not run any more" || 
 echo "ok   проба с монопольной миграцией не подтверждена за 2 загрузки: прежний слот, том — к снимку"
 cur=v2
 fi
-if [[ ${ONLY:-} != main ]]; then
+if part exit; then
+
+# --- Программа ещё выходит: рядом с ней ничего не начинать.
+keep='
+[program.keep]
+command = ["/bin/bun", "-e", "Bun.serve({ port: 7000, hostname: \"127.0.0.1\", fetch: () => new Response(\"keep\") })"]
+profile = "bun"
+listen = ["7000"]
+stop_timeout_s = 2
+'
+manifest "$work/mk.toml" 1 "$keep"
+manifest "$work/mk2.toml" 1 "${keep}env = [\"KEEP=2\"]"
+for v in k1 k2; do
+    out=$(MANIFEST_V=$work/mk.toml deploy $v 1 none --live) || fail "$v: $out"
+    console release confirm </dev/null >/dev/null || fail "$v, release confirm"
+done
+log_has "keep: not changed, keeps running" || fail "keep перезапущена без причины"
+# Помеха снимается, когда ядро уже отменило выпуск: прежний ждёт её выхода.
+stuck() { # stuck ВЕРСИЯ СХЕМА МИГРАЦИЯ КЛЮЧИ…
+    local before helper code=0
+    before=$(grep -ac "keep is still stopping" "$log" || true)
+    console volume snapshot fault-exit </dev/null >/dev/null || fail "volume snapshot fault-exit"
+    {
+        for ((i = 0; i < 300; i++)); do
+            (($(grep -ac "keep is still stopping" "$log" || true) > before)) && break
+            sleep 0.5
+        done
+        console volume drop fault-exit </dev/null >/dev/null
+    } &
+    helper=$!
+    out=$(deploy "$@") && code=1
+    wait "$helper" || fail "volume drop fault-exit"
+    ((code == 0)) || fail "$1 подменён, хотя keep не вышла: $out"
+    grep -q "keep is still stopping: the release is cancelled; .*the running release serves again" <<<"$out" || fail "$1: $out"
+    up || fail "$1: прежний выпуск не поднялся"
+    [[ $(get /) == k2 && $(get /schema) == 1 ]] || fail "$1: $(get / || true) $(get /schema || true)"
+}
+MANIFEST_V=$work/mk.toml stuck k3 3 ok --live --exclusive
+log_lacks "migrating to schema 3" || fail "миграция началась, пока keep выходит"
+echo "ok   оставленная программа ещё выходит: монопольная миграция не началась, прежний выпуск работает"
+MANIFEST_V=$work/mk2.toml stuck k4 1 none --live
+echo "ok   прежняя keep ещё выходит: новая рядом с ней не запущена, прежний выпуск работает"
+out=$(MANIFEST_V=$work/mk2.toml deploy k5 1 none --live) || fail "k5: $out"
+grep -q "is live after replacing keep in place" <<<"$out" || fail "k5: $out"
+console release confirm </dev/null >/dev/null || fail "k5, release confirm"
+echo "ok   keep вышла: замена на месте прошла"
+cur=k5
+fi
+if part safety; then
 
 # --- Отменённая проба до перезагрузки: её эпоха на том не попадает.
 manifest "$work/me.toml" 1
@@ -528,6 +612,6 @@ echo "ok   слот подтверждённого выпуска испорче
 fi
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-cat "$log".boot* "$log" >"$work/all.log"
+cat $(ls "$log".boot* 2>/dev/null) "$log" >"$work/all.log"
 no_panic "$work/all.log" || fail "ошибка в логе ядра"
 echo "ok   migrate"

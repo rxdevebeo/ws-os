@@ -5,7 +5,8 @@
 
 QEMU подключает его вместо файла: RELEASE_DISK=nbd://127.0.0.1:ПОРТ. Пока в
 файле УПРАВЛЕНИЕ есть слово read, write или flush, такие команды получают EIO.
-«read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше. «slow СЕКУНД» —
+«read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше, «write СМЕЩЕНИЕ» —
+так же. «first» — не читается первый блок диска. «slow СЕКУНД» —
 запись первого блока диска (заголовок выпусков) ждёт столько. «late» — запись
 суперблоков тома ложится на диск, но ответ — EIO. «trial» — то же с
 заголовком диска выпусков, в котором есть проба. Нет файла или
@@ -105,6 +106,8 @@ def serve(sock, fd, control):
             if kind is None:
                 error = 22
             elif broken(control, kind, offset):
+                error = EIO
+            elif command == READ and offset < 4096 and broken(control, "first", offset):
                 error = EIO
             elif command == READ:
                 answer = os.pread(fd, length, offset)

@@ -474,14 +474,18 @@ pub async fn apply_held(
         )));
     }
     let accepted = match crate::configs::accept_live(target, generation, config) {
-        Ok(mut v) => crate::configs::adopt(&mut v).await.map(|_| ()),
+        Ok(mut v) => crate::configs::adopt(&mut v).await.map(|_| v.chosen()),
         Err(e) => Err(e),
     };
-    if let Err(e) = accepted {
-        crate::fs::remove_generation(generation).await;
-        staged.free();
-        return Err(e);
-    }
+    // Выбор остаётся и после неудачи: следующая попытка о нём не спросит.
+    let choice = match accepted {
+        Ok(text) => text,
+        Err(e) => {
+            crate::fs::remove_generation(generation).await;
+            staged.free();
+            return Err(e);
+        }
+    };
     let (slot, id, full_id, sha256) = (
         staged.slot,
         staged.id.clone(),
@@ -542,7 +546,14 @@ pub async fn apply_held(
             full_id,
             sha256,
         };
-        return apply_stopped(generation, old, release, before, exclusive, &in_place).await;
+        let done = apply_stopped(generation, old, release, before, exclusive, &in_place).await;
+        return match done {
+            Ok(text) => Ok(text + &choice),
+            Err(mut e) => {
+                e.text += &choice;
+                Err(e)
+            }
+        };
     }
     if jobs && let Err(e) = crate::migrate::prepare(m, &sha256, false).await {
         log!("swap", "WARNING: no snapshot before the migration: {e}");
@@ -587,7 +598,7 @@ pub async fn apply_held(
             hold(&ports, false);
         }
         if lean {
-            let _ = gone(generation).await;
+            let _ = gone(generation, &[], GONE_S).await;
             apps::set_lean(generation, false);
             apps::unpark(old);
         }
@@ -605,14 +616,14 @@ pub async fn apply_held(
         };
         crate::migrate::over().await;
         return Err(Code::ProgramFailed.with(alloc::format!(
-            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}{}",
+            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}{}{choice}",
             crate::release::cancel_note()
         )));
     }
     let up_ms = (crate::time::uptime_us() - started) / 1000;
     // Переключение: новые запросы — новому поколению.
     apps::set_live(generation, false);
-    let mut notes = String::from(ignored);
+    let mut notes = choice + ignored;
     if let Some(since) = held.get() {
         hold(&ports, false);
         let ms = (crate::time::uptime_us() - since) / 1000;
@@ -752,19 +763,36 @@ fn hold(ports: &[u16], on: bool) {
     }
 }
 
-/// Ждёт, пока процессов поколения не останется (после `SIGKILL`). Терминатор
+type Stopped = Vec<alloc::sync::Arc<user::Process>>;
+
+/// Сколько ждать выхода после `SIGKILL`: прежде чем отменить подмену и прежде
+/// чем оставить прежний выпуск без программ, с.
+const GONE_S: u64 = 10;
+const RETURN_S: u64 = 60;
+
+/// Ждёт, пока процессов поколения и остановленных [`stop`] (`stopped`: среди
+/// них бывают оставленные от прежних поколений) не останется: `SIGKILL` только
+/// просит выйти, файлы закрываются позже. Терминатор
 /// TLS не в счёт: подмена его не останавливает ([`programs`]), и поколение, в
 /// котором он запущен, живёт до его перезапуска — ожидание длилось бы весь
 /// срок, а запросы всё это время стоят. Ошибка — срок вышел: данные под ними
 /// не менять.
-async fn gone(generation: u32) -> Result<(), String> {
-    let until = crate::time::uptime_us() + 10_000_000;
+async fn gone(generation: u32, stopped: &[alloc::sync::Arc<user::Process>], wait_s: u64) -> Result<(), String> {
+    let until = crate::time::uptime_us() + wait_s * 1_000_000;
     let stays: Vec<String> = apps::of(generation)
         .map(|m| m.programs.iter().filter(|p| p.tls).map(|p| p.process.name.clone()).collect())
         .unwrap_or_default();
-    while user::generation_alive(generation, &stays) {
+    loop {
+        let left = stopped.iter().find(|p| p.finished_code().is_none());
+        if left.is_none() && !user::generation_alive(generation, &stays) {
+            break;
+        }
         if crate::time::uptime_us() >= until {
-            return Err(alloc::format!("programs of generation {generation} are still stopping"));
+            let who = left.map_or_else(
+                || alloc::format!("programs of generation {generation} are"),
+                |p| alloc::format!("{} is", p.name),
+            );
+            return Err(alloc::format!("{who} still stopping"));
         }
         crate::timer::sleep_ms(POLL_MS).await;
     }
@@ -818,14 +846,16 @@ async fn apply_stopped(
     hold(&ports, true);
     retire(old, &[]);
     crate::gateway::close_idle_of(old);
-    stop(old, true, &[]).await;
-    apps::stop_jobs(old).await;
-    let stopped = gone(old).await;
+    let procs = stop(old, true, &[]).await;
+    let jobs = apps::stop_jobs(old, exclusive).await;
+    // Идущее задание мешает только миграции: рядом с новой программой оно
+    // работает и при обычной подмене.
+    let stopped = gone(old, &procs, GONE_S).await.and(if exclusive { jobs } else { Ok(()) });
     let stop_ms = (crate::time::uptime_us() - started) / 1000;
     // Без снимка неудачу не вернуть, а прежние программы писали бы вместе с
     // новыми: монопольная миграция не начинается.
     let snapshot = match apps::of(generation) {
-        _ if exclusive && let Err(e) = &stopped => Err(e.clone()),
+        _ if let Err(e) = &stopped => Err(e.clone()),
         Some(m) => crate::migrate::prepare(m, &release.sha256, true).await,
         None => Err(String::from("the new manifest is gone")),
     };
@@ -833,6 +863,8 @@ async fn apply_stopped(
         log!("swap", "WARNING: no snapshot before {what}: {e}");
     }
     let fail = match snapshot {
+        // Новая рядом с прежней не живёт.
+        _ if let Err(e) = &stopped => Some(e.clone()),
         Err(e) if exclusive => Some(alloc::format!(
             "no snapshot before the exclusive migration ({e})"
         )),
@@ -854,7 +886,7 @@ async fn apply_stopped(
         crate::audit::record("release", &alloc::format!("live failed: {e}"));
         retire(generation, &[]);
         stop(generation, false, &[]).await;
-        let stopped = gone(generation).await;
+        let stopped = gone(generation, &[], GONE_S).await;
         // Возврат держит в памяти вторую копию /data: сорванный выпуск место
         // ей уступает. Отмена пробы — после возврата: сбой питания между ними
         // оставил бы прежнему выпуску новые данные.
@@ -882,7 +914,11 @@ async fn apply_stopped(
         } else {
             String::from("no snapshot of /data was taken")
         };
-        let back = restart_on(old, returned).await;
+        // Прежние ещё выходят: рядом с ними не запустить и их самих.
+        let back = match gone(old, &procs, RETURN_S).await {
+            Err(e) if returned => Err(e),
+            _ => restart_on(old, returned).await,
+        };
         hold(&ports, false);
         crate::release::staged_failed().await;
         if matches!(kept, embassy_futures::select::Either::Second(())) {
@@ -1079,15 +1115,20 @@ async fn revert_stopped(
     hold(&ports, true);
     retire(cur, &[]);
     crate::gateway::close_idle_of(cur);
-    stop(cur, true, &[]).await;
-    apps::stop_jobs(cur).await;
-    let stopped = gone(cur).await;
-    let data = match (data, stopped) {
+    let procs = stop(cur, true, &[]).await;
+    let jobs = apps::stop_jobs(cur, data).await;
+    let stopped = gone(cur, &procs, GONE_S).await;
+    let alive = stopped.clone().err();
+    let data = match (data, stopped.and(jobs)) {
         (true, Ok(())) => Some(crate::migrate::restore(why).await),
         (true, Err(e)) => Some(Err(e)),
         (false, _) => None,
     };
-    let up = restart_on(back, !matches!(data, Some(Err(_)))).await;
+    let up = match (&data, alive) {
+        // Прежняя рядом с той, что ещё выходит, не живёт.
+        (None, Some(e)) => Err(e),
+        _ => restart_on(back, !matches!(data, Some(Err(_)))).await,
+    };
     settle_memory();
     hold(&ports, false);
     if up.is_ok() {
@@ -1216,9 +1257,10 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
 /// запросов (соединений входной точки с ним), `SIGTERM`, через
 /// `stop_timeout_s` — `SIGKILL`; иначе сразу `SIGKILL` (поколение запросов
 /// не получало). Задания `before`, если ещё идут, тоже. Программа с
-/// `replace = "stop-first"` могла работать с прежнего поколения.
-async fn stop(generation: u32, gentle: bool, kept: &[String]) {
-    let Some(m) = apps::of(generation) else { return };
+/// `replace = "stop-first"` могла работать с прежнего поколения. Ответ — кого
+/// останавливали: после `SIGKILL` они ещё выходят ([`gone`]).
+async fn stop(generation: u32, gentle: bool, kept: &[String]) -> Stopped {
+    let Some(m) = apps::of(generation) else { return Vec::new() };
     let now = crate::time::uptime_us;
     let start = now();
     let mut procs: Vec<(alloc::sync::Arc<user::Process>, Option<u16>, u64)> = Vec::new();
@@ -1234,7 +1276,7 @@ async fn stop(generation: u32, gentle: bool, kept: &[String]) {
     if !gentle {
         // Экземпляры, задания `before` и всё прочее поколения.
         user::kill_generation(generation, kept);
-        return;
+        return Vec::new();
     }
     loop {
         // Соединение, отпущенное после ответа, возвращается в свободные, пока
@@ -1270,6 +1312,7 @@ async fn stop(generation: u32, gentle: bool, kept: &[String]) {
         }
         crate::timer::sleep_ms(POLL_MS).await;
     }
+    procs.into_iter().map(|(p, _, _)| p).collect()
 }
 
 /// Прежнее поколение остановлено: память делят программы нынешнего.

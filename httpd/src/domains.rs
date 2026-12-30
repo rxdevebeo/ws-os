@@ -155,7 +155,7 @@ pub async fn decide(
             let _ = write!(location, ":{}", m.tls_port);
         }
         location.push_str(core::str::from_utf8(target).unwrap_or("/"));
-        return redirect(301, &location, &[], request, keep);
+        return redirect(308, &location, &[], request, keep);
     }
 
     // Закрытый сайт — только с ключом из его списка. Список сверяется на

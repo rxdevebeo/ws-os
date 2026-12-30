@@ -1721,6 +1721,7 @@ async fn confirm(out: &Out<'_, '_>) -> Result<String, Refusal> {
     let done = to_end(crate::boot::confirm_now()).await;
     let mut text = done.release.map_err(|e| Code::Failed.with(e))?.ok_or_else(no_trial)?;
     text.push('\n');
+    text.push_str(crate::release::lone_note());
     if let Err(e) = done.saved {
         let _ = writeln!(
             text,

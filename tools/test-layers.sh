@@ -242,6 +242,29 @@ grep -q "trial release $v3 in slot B dropped: the next boot runs slot A" <<<"$ou
 out=$(cat "$work/v3.img.sig" "$work/v3.img" | console release set) || fail "повторная запись без базы: $out"
 grep -q "already in the slot" <<<"$out" || fail "база переписана: $out"
 echo "ok   та же база в конце слота: записан только контейнер"
+# Отметка о базе осталась, а байты испорчены, пока машина стояла: проверка — до
+# записи выпуска, а не на пробной загрузке.
+out=$(ci release rollback </dev/null) || fail "rollback перед порчей базы: $out"
+log_settled
+kill $qemu
+wait $qemu 2>/dev/null || true
+python3 -I - "$work/releases.img" <<'EOF'
+import os, sys
+with open(sys.argv[1], "r+b") as f:
+    slot = (os.fstat(f.fileno()).st_size // 4096 - 1) // 2
+    at = 2 * slot * 4096  # последний блок слота B: им кончается база
+    f.seek(at)
+    byte = f.read(1)[0]
+    f.seek(at)
+    f.write(bytes([byte ^ 255]))
+EOF
+boot
+runs v2 || fail "после порчи базы в слоте B не работает v2"
+out=$(cat "$work/v3.img.sig" "$work/v3.img" | console release set) && fail "выпуск на испорченную базу принят: $out"
+grep -q "is not on the server" <<<"$out" || fail "испорченная база в слоте: $out"
+log_has "is not whole on the disk (bad checksum): it must be sent again" || fail "порча базы не названа: $(grep -a 'release' "$log")"
+out=$(cat "$work/v3.img.sig" "$work/v3.img" "$work/v3.img.base" | console release set) || fail "v3 с базой после порчи: $out"
+echo "ok   испорченная база в конце слота: выпуск без неё отклонён, с ней — записан"
 reboot
 wait_log "release: slot B: release $v3, trial boot 1 of 2" 60 || fail "v3 не загрузился: $(grep -a release "$log")"
 runs v3 || fail "программа v3 не запущена"

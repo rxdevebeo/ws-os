@@ -6,7 +6,13 @@
 #   - файл, у которого сбой пришёлся на любую запись или сброс фиксации, — и по
 #     имени, когда об ошибке закрытия программа не узнала (Bun.write), и когда
 #     по нему остался прежний файл;
-#   - записанный заново сохраняется и переживает сбой питания.
+#   - диск забыл каталог посреди фиксации, потому что не удалась запись чужого
+#     файла: перенос не подтверждается, пока он не сохранён;
+#   - записанный заново сохраняется и переживает сбой питания;
+#   - не записалась замена, а имя уже у другого файла: ошибка — не его;
+#   - files import после ошибки диска пишет файл заново, а не считает его
+#     готовым; каталог поверх файла и порча посреди архива — отказ со счётом
+#     файлов, которые уже на месте.
 #   FILES_BUS  blk (по умолчанию) или scsi
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,6 +24,10 @@ source tools/qemu-server.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 mkdir -p out
 work=$(mktemp -d out/test-files-faults.XXXXXX)
+keys=$(mktemp -d)
+for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
 nbd_port=$((HOST_PORT + 20))
 truncate -s 256M "$work/files.img"
 cat >"$work/m.toml" <<'TOML'
@@ -40,7 +50,7 @@ stop() {
 }
 cleanup() {
     stop
-    rm -rf "${work:?}"
+    rm -rf "${work:?}" "${keys:?}"
 }
 trap cleanup EXIT
 ctl() { python3 -I tools/nbd-power.py ctl $((nbd_port + 1)) "$@"; }
@@ -48,6 +58,10 @@ counter() { ctl stats | python3 -c 'import json, sys; print(json.load(sys.stdin)
 get() { curl --silent --show-error --max-time 120 "$app$1"; }
 put() { curl --silent --show-error --max-time 120 --upload-file "$1" "$app/up/$2"; }
 same() { [[ $(get "/sum/$1") == "$(sha256sum <"$2" | cut -d' ' -f1)" ]]; }
+import() { # import АРХИВ — files import
+    timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 files import <"$1" 2>&1
+}
 boot() {
     python3 -I tools/nbd-power.py "$work/files.img" "$nbd_port" $((nbd_port + 1)) >"$work/nbd.log" 2>&1 &
     nbd=$!
@@ -97,6 +111,66 @@ out=$(get "/ls")
 [[ $(put "$work/new" "other?way=sync") == ok ]] && same other "$work/new" || fail "запись после ошибки"
 echo "ok   $FILES_BUS: не удалась запись одного файла: недописанный рядом тоже не сохранён"
 
+# Замена не записалась, а под её именем уже другой файл: он сохранён, и чужая
+# ошибка ему не достаётся.
+[[ $(put "$work/old" "page?way=sync") == ok ]] || fail "запись page"
+[[ $(get "/hold?name=page") == ok ]] || fail "/hold page"
+was=-1
+for ((i = 0; i < 60; i++)); do
+    now=$(counter write)
+    ((now == was)) && break
+    was=$now
+    sleep 1
+done
+[[ $(put "$work/small" "next?way=sync") == ok ]] || fail "запись next"
+out=$(get "/moved?from=next&to=page")
+[[ $out == ok ]] || fail "перенос на место page: $out"
+ctl fail write 1 >/dev/null
+out=$(put "$work/new" "other?way=sync")
+hit "запись при замене"
+[[ $out == EIO ]] || fail "файл, который не записался при замене: $out"
+out=$(get /held)
+[[ $out == EIO ]] || fail "fsync замены, записанной до ошибки диска: $out"
+out=$(get /saved/page)
+[[ $out == ok ]] && same page "$work/small" || fail "файл, занявший имя, получил чужую ошибку: $out"
+echo "ok   $FILES_BUS: ошибка замены не достаётся файлу, который занял её имя"
+
+# files import.
+python3 -I - "$work" <<'PY'
+import io, sys, tarfile
+def tar(name, entries):
+    with tarfile.open(f"{sys.argv[1]}/{name}.tar", "w", format=tarfile.USTAR_FORMAT) as t:
+        for path, data in entries:
+            f = tarfile.TarInfo(path)
+            f.mtime = 1_000_000_000
+            if data is None:
+                f.type, f.mode = tarfile.DIRTYPE, 0o755
+                t.addfile(f)
+            else:
+                f.size = len(data)
+                t.addfile(f, io.BytesIO(data))
+small = open(f"{sys.argv[1]}/small", "rb").read()
+tar("again", [("app/again", small)])
+tar("over", [("app/first", small), ("app/again", None)])
+tar("bad", [("app/second", small), ("app/third", small)])
+with open(f"{sys.argv[1]}/bad.tar", "r+b") as f:
+    f.seek(512 + 5120)  # заголовок второго файла: имя не сходится с суммой
+    f.write(b"X")
+PY
+sleep 1
+ctl fail flush 1 >/dev/null
+out=$(import "$work/again.tar") && fail "files import при ошибке диска: $out"
+hit "сброс при files import"
+out=$(import "$work/again.tar") || fail "повтор files import: $out"
+out=$(get /saved/again)
+[[ $out == ok ]] && same again "$work/small" || fail "повтор files import не записал файл заново: $out"
+out=$(import "$work/over.tar") && fail "каталог поверх файла: $out"
+[[ $out == *"app/again: a directory in the archive, but a file here"*"1 files are in place"* ]] || fail "каталог поверх файла: $out"
+out=$(import "$work/bad.tar") && fail "испорченный архив: $out"
+[[ $out == *"bad archive"*"1 files are in place"* ]] || fail "испорченный архив: $out"
+same first "$work/small" && same second "$work/small" || fail "файлы до отказа не на месте"
+echo "ok   $FILES_BUS: files import: повтор после ошибки диска пишет заново, отказ называет, сколько файлов на месте"
+
 # Отказ на каждом шаге сохранения; об ошибке закрытия Bun.write молчит.
 [[ $(put "$work/old" "doc?way=write") == ok ]] || fail "запись doc"
 steps=0
@@ -123,12 +197,29 @@ done
 same doc "$work/small" || fail "doc после повторов"
 echo "ok   $FILES_BUS: отказ на любой из $steps операций сохранения — EIO от fsync по имени, записанный заново сохранён"
 
+# Загрузка идёт порциями, а сброс кэша посреди фиксации переноса ждёт одну из
+# них, теряет вместе с ней блоки каталога и отвечает удачей.
+head -c 40000000 /dev/urandom >"$work/big"
+curl --silent --max-time 120 --limit-rate 4M --upload-file "$work/big" "$app/up/big?way=sync" >"$work/big.out" 2>&1 &
+load=$!
+sleep 2
+ctl lose-in-flush 65536 >/dev/null
+moved=$(get "/moved?from=doc&to=moved")
+hit "потеря посреди фиксации"
+(($(counter lost) > 0)) || fail "диск ничего не забыл: проверять нечего"
+# Ошибка — имя ещё не сохранено: программа повторяет.
+[[ $moved != EIO ]] || moved=$(get "/saved/moved")
+[[ $moved == ok ]] || fail "перенос: $moved"
+# Питание пропадает сразу после подтверждения.
 ctl cut 1 >/dev/null
+kill "$load" 2>/dev/null || true
+wait "$load" 2>/dev/null || true
 stop
 boot
 errors=0
-same doc "$work/small" && same other "$work/new" || fail "сохранённое потеряно: $(get /ls)"
+[[ $(cat "$work/big.out") != ok* ]] || fail "файл с потерянной порцией сохранён"
+same moved "$work/small" && same other "$work/new" || fail "сохранённое потеряно: $(get /ls)"
 out=$(get /ls)
-[[ $out != *held* ]] || fail "потерянный файл виден: $out"
+[[ $out != *held* && $out != *big* && $out != *doc* ]] || fail "лишние имена: $out"
 ! grep -aq "damaged\|EXCEPTION\|panicked" "$log" || fail "хранилище: $(grep -a 'damaged\|EXCEPTION\|panicked' "$log" | head -3)"
-echo "ok   $FILES_BUS: после сбоя питания сохранённое цело"
+echo "ok   $FILES_BUS: каталог, забытый посреди фиксации, записан снова; после сбоя питания сохранённое цело"

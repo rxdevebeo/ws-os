@@ -5,7 +5,7 @@
 #   - сервер по Host: shop.test и blog.test — свои программы, неизвестное
 #     имя — 421; программы снаружи не слушают (только порт 80); по HTTPS
 #     Host другого сервера, чем SNI (PROXY v2 от терминатора), — 421;
-#   - ssl_redirect (HTTP → 301 https://…), return 308 с $request_uri у
+#   - ssl_redirect (HTTP → 308 https://…), return 308 с $request_uri у
 #     old.test и *.old.test, return 410 у точного location;
 #   - add_header от server и замена списка в location;
 #   - security_headers: HSTS только по HTTPS, свой заголовок не заменяется;
@@ -79,7 +79,7 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 ((i < 120)) || fail "blog не отвечает: $(grep -a 'apps:' "$log" | tail -4)"
-# У shop по HTTP только 301, а к закрытому порту входная точка отвечает 502.
+# У shop по HTTP только 308, а к закрытому порту входная точка отвечает 502.
 log_has "listening on port 3000 " || fail "shop не слушает порт: $(grep -a 'apps:' "$log" | tail -4)"
 log_has "gateway: port 80: .*servers shop, old, blog" || fail "входная точка не на порту 80"
 log_lacks "gateway: port 3000" || fail "порт программы открыт снаружи"
@@ -117,7 +117,9 @@ def check(what, cond):
         failed.append(what)
 
 st, h, _ = get("/a?b=1")
-check("http shop.test → 301 https", st == 301 and h.get("location") == ["https://shop.test/a?b=1"])
+check("http shop.test → 308 https", st == 308 and h.get("location") == ["https://shop.test/a?b=1"])
+st, h, _ = raw(b"POST /form HTTP/1.1\r\nHost: shop.test\r\nContent-Length: 3\r\nConnection: close\r\n\r\na=1")
+check("POST на http shop.test → 308: метод сохранится", st == 308 and h.get("location") == ["https://shop.test/form"])
 st, h, body = get("/whoami", tls=True)
 check("https shop.test → shop, X-Site", st == 200 and json.loads(body)["app"] == "shop" and h.get("x-site") == ["shop"])
 check("security_headers по https", h.get("strict-transport-security") == ["max-age=31536000"]

@@ -40,7 +40,7 @@ class Backups(unittest.TestCase):
         db.close()
         return path.read_bytes()
 
-    def archive(self, files, links=()):
+    def archive(self, files, links=(), hard=()):
         with tarfile.open(self.source, "w", format=tarfile.GNU_FORMAT) as tar:
             for name, data in files.items():
                 entry = tarfile.TarInfo(name)
@@ -49,6 +49,10 @@ class Backups(unittest.TestCase):
             for name, target in links:
                 entry = tarfile.TarInfo(name)
                 entry.type, entry.linkname = tarfile.SYMTYPE, target
+                tar.addfile(entry)
+            for name, target in hard:
+                entry = tarfile.TarInfo(name)
+                entry.type, entry.linkname = tarfile.LNKTYPE, target
                 tar.addfile(entry)
 
     def run_tool(self, *args):
@@ -349,6 +353,126 @@ class Backups(unittest.TestCase):
         r = self.pull("--db-seconds", "0")
         self.assertEqual(r.returncode, 1)
         self.assertIn("takes too long", r.stderr)
+
+
+    def test_an_early_end_is_not_a_whole_copy(self):
+        """Два нулевых блока посреди архива прячут остальные файлы."""
+        self.archive({".apps/app/one": b"1" * 512, ".apps/app/two": b"2" * 512, ".apps/app/three": b"3"})
+        data = bytearray(self.source.read_bytes())
+        data[1024:2048] = bytes(1024)
+        self.source.write_bytes(data)
+        r = self.pull()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("after the end of the archive", r.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает всё")
+    def test_an_unreadable_description_is_not_replaced(self):
+        self.archive({".apps/app/note": b"one"})
+        for name in ("20200101T000000Z", "20200102T000000Z"):
+            self.assertEqual(self.pull("--last", "9").returncode, 0)
+            self.age(next(n for n in self.names() if not n.startswith("2020")), name)
+        about = self.store / "20200102T000000Z.json"
+        text = about.read_text()
+        path = self.store / "20200102T000000Z.tar"
+        path.chmod(0o600)
+        self.archive({".apps/app/note": b"two"})
+        path.write_bytes(self.source.read_bytes())
+        about.chmod(0)
+        r = self.run_tool("verify", self.store)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot be read and is left as it is", r.stderr)
+        self.assertIn("20200101T000000Z: good", r.stdout)
+        about.chmod(0o600)
+        self.assertEqual(about.read_text(), text)
+        self.assertIn("has changed", self.run_tool("verify", self.store).stderr)
+
+    def test_a_restored_description_does_not_hide_the_server(self):
+        self.archive({".apps/app/note": b"one"})
+        for name in ("20200101T000000Z", "20200102T000000Z"):
+            self.assertEqual(self.pull("--last", "9").returncode, 0)
+            self.age(next(n for n in self.names() if not n.startswith("2020")), name)
+        (self.store / "20200102T000000Z.json").unlink()
+        self.assertEqual(self.run_tool("verify", self.store).returncode, 0)
+        r = self.run_tool("pull", "other", self.store)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keeps copies of box", r.stderr)
+        self.assertEqual(len(self.names()), 2)
+        self.assertEqual(self.run_tool("pull", "other", self.store, "--moved").returncode, 0)
+
+    def test_a_journal_under_a_second_name_is_read(self):
+        path = self.root / "new.db"
+        self.database(10)
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
+        db.execute("DELETE FROM t WHERE k < 7")
+        files = {
+            ".apps/app/a-saved": (self.root / "new.db-wal").read_bytes(),
+            ".apps/app/app.db": path.read_bytes(),
+        }
+        db.close()
+        self.archive(files, hard=[(".apps/app/app.db-wal", ".apps/app/a-saved")])
+        self.assertEqual(self.pull().returncode, 0)
+        [name] = self.names()
+        about = json.loads((self.store / f"{name}.json").read_text())
+        self.assertEqual(about["files"][".apps/app/app.db"]["rows"], {"t": 3})
+
+    def test_diff_tells_links_apart_and_names_a_bad_copy(self):
+        self.archive({".apps/app/a": b"one"}, links=[(".apps/app/l", ".apps/app/a")])
+        self.assertEqual(self.pull().returncode, 0)
+        self.age(self.names()[0], "20200101T000000Z")
+        self.archive({".apps/app/a": b"one"}, hard=[(".apps/app/l", ".apps/app/a")])
+        self.assertEqual(self.pull().returncode, 0)
+        pair = self.names()
+        r = self.run_tool("diff", self.store, *pair)
+        self.assertEqual((r.returncode, r.stdout), (0, "changed  .apps/app/l\n"), r.stderr)
+        # Описание прежней версии вида ссылки не знает.
+        about = self.store / f"{pair[0]}.json"
+        whole = json.loads(about.read_text())
+        del whole["files"][".apps/app/l"]["hard"]
+        about.write_text(json.dumps(whole))
+        self.assertEqual(self.run_tool("diff", self.store, *pair).stdout, "")
+        # Файл подменили: сравнение по прежней описи не выдаётся за проверенное.
+        path = self.store / f"{pair[1]}.tar"
+        path.chmod(0o600)
+        self.archive({".apps/app/a": b"two"})
+        path.write_bytes(self.source.read_bytes())
+        self.assertEqual(self.run_tool("verify", self.store, pair[1]).returncode, 1)
+        r = self.run_tool("diff", self.store, *pair)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{pair[1]} did not pass its check", r.stderr)
+        self.assertIn("before the failed check", self.run_tool("list", self.store, "--area", "app").stdout)
+        # Описание без списка файлов — не пустая копия.
+        del whole["files"]
+        about.write_text(json.dumps(whole))
+        self.assertIn("no description", self.run_tool("diff", self.store, *pair).stderr)
+        size = path.with_name(f"{pair[0]}.tar").stat().st_size // 1024
+        self.assertIn(f"{pair[0]}  UNKNOWN  {size} KiB", self.run_tool("list", self.store).stdout)
+
+    def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
+        """`wsos backup`: диск отказал при сбросе."""
+        code, shim = self.root / "shim.c", self.root / "shim.so"
+        code.write_text("#include <errno.h>\nint fsync(int fd) { errno = EIO; return -1; }\n")
+        try:
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", shim, code], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("no C compiler")
+        self.archive({".apps/app/note": b"one"})
+        out = self.root / "copy.tar"
+        env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"}
+        run = lambda **more: subprocess.run(
+            [os.environ["WSOS"], "backup", "box", out], capture_output=True, text=True, env={**env, **more}
+        )
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        old = out.read_bytes()
+        self.archive({".apps/app/note": b"two"})
+        r = run(LD_PRELOAD=str(shim))
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(out.read_bytes(), old)
+        self.assertEqual(list(self.root.glob("copy.tar.*")), [])
+        self.assertEqual(run().returncode, 0)
+        self.assertEqual(out.read_bytes(), self.source.read_bytes())
 
 
 if __name__ == "__main__":

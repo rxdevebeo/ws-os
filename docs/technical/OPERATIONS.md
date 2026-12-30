@@ -332,8 +332,11 @@ An edit survives reboots and belongs to the file it was made from. When a new
 release brings another version of that file, the deployment stops before anything
 is stored and names the file. Copy the edit to the repository and deploy again,
 or choose: `tools/wsos deploy … --config release` takes the file of the release,
-`--config keep` keeps the edit (an admin key only). The same check repeats when a
-stored release is applied with `release live`. A rollback brings back the old file
+`--config keep` keeps the edit (an admin key only). The choice is about the edit of
+that moment: if the edit changes while the release is being uploaded, the release is
+refused, and you repeat the command. The same check repeats when a
+stored release is applied with `release live`; its answer names the choice and says
+if it was not saved on the volume. A rollback brings back the old file
 together with its edit. `status` reminds you of edits that are not in the release.
 
 `state export` holds only the hash of an edited file, not its text: move the

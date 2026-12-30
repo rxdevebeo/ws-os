@@ -49,7 +49,7 @@ pub struct View {
 }
 
 impl View {
-    fn new(snapshot: &Snapshot) -> View {
+    pub(crate) fn new(snapshot: &Snapshot) -> View {
         let mut tables = [Table::new(TABLE), Table::new(NAMES)];
         for (t, i) in tables.iter_mut().zip(&snapshot.inner) {
             t.root = (i.root, i.height);
@@ -424,8 +424,13 @@ impl Store {
     // --- чтение снимка
 
     /// Открывает снимок: звать [`Store::view_next`], пока не вернёт пусто.
+    /// Удаляемый — [`Error::NotFound`]: его блоки уйдут посреди чтения.
     pub fn view(&self, name: &str) -> Result<View, Error> {
-        Ok(View::new(&self.snapshots[self.find(name)?]))
+        let s = &self.snapshots[self.find(name)?];
+        if self.doomed.as_ref().is_some_and(|d| d.generation == s.generation) {
+            return Err(Error::NotFound);
+        }
+        Ok(View::new(s))
     }
 
     /// Что ещё прочитать и отдать в [`Store::view_feed`]; пусто — снимок
@@ -457,7 +462,11 @@ impl Store {
 
     /// Открывает снимок сразу.
     pub fn open_view<D: Disk + ?Sized>(&mut self, disk: &mut D, name: &str) -> Result<View, Error> {
-        let mut v = self.view(name)?;
+        let v = self.view(name)?;
+        self.load_view(disk, v)
+    }
+
+    pub(crate) fn load_view<D: Disk + ?Sized>(&mut self, disk: &mut D, mut v: View) -> Result<View, Error> {
         loop {
             let list = self.view_next(&mut v, 64)?;
             if list.is_empty() {
@@ -539,9 +548,11 @@ impl Store {
         self.snapshots.iter().filter(|s| s.parent == of.generation)
     }
 
-    /// Бросает начатое удаление: снимок остаётся.
+    /// Бросает начатое удаление: снимок остаётся. Поздно, если всё найдено и
+    /// фиксация уже идёт: его закончит она или следующая контрольная точка.
     pub fn drop_cancel(&mut self) {
-        if !self.pending {
+        let late = self.pending && self.doomed.as_ref().is_some_and(|d| d.ready);
+        if !late {
             self.doomed = None;
         }
     }

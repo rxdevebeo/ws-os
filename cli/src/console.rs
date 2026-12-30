@@ -1037,6 +1037,9 @@ pub fn tar_names(path: &Path) -> Result<u64, String> {
         let n = f
             .read(&mut buf)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 && reader.finished() {
+            return Ok(names);
+        }
         if n == 0 {
             return Err(format!("{}: tar archive is truncated", path.display()));
         }
@@ -1045,8 +1048,7 @@ pub fn tar_names(path: &Path) -> Result<u64, String> {
             match reader.next(&mut input) {
                 Ok(wsos_tar::Event::Entry(_)) => names += 1,
                 Ok(wsos_tar::Event::Data(_)) => {}
-                Ok(wsos_tar::Event::More) => break,
-                Ok(wsos_tar::Event::End) => return Ok(names),
+                Ok(wsos_tar::Event::More | wsos_tar::Event::End) => break,
                 Err(e) => return Err(format!("{} is not a tar archive: {}", path.display(), e.0)),
             }
         }
@@ -1082,6 +1084,7 @@ pub fn backup(
     let part = crate::safefs::beside(file, "part");
     // В архиве секреты: читать может только владелец.
     let out = crate::safefs::fresh(&part, true).map_err(|e| format!("{}: {e}", part.display()))?;
+    let written = out.try_clone().map_err(|e| format!("{}: {e}", part.display()))?;
     let drop_part = |e: String| {
         let _ = fs::remove_file(&part);
         e
@@ -1099,7 +1102,17 @@ pub fn backup(
         return Err(format!("export failed: {why} (wsos logs {host} 20)"));
     }
     let names = tar_names(&part).map_err(drop_part)?;
+    // Прежняя копия заменяется, только когда новая на диске: об ошибке записи
+    // система может сказать лишь при сбросе.
+    written.sync_all().map_err(|e| drop_part(format!("{}: {e}", file.display())))?;
+    drop(written);
     fs::rename(&part, file).map_err(|e| format!("{}: {e}", file.display()))?;
+    #[cfg(unix)]
+    {
+        let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let synced = fs::File::open(dir).and_then(|d| d.sync_all());
+        synced.map_err(|e| format!("{}: the copy is written, but its name may not survive a crash: {e}", file.display()))?;
+    }
     note!("{}: {names} names, {} KiB", file.display(), kib(file));
     Ok(())
 }

@@ -197,6 +197,8 @@ async fn rewind(st: &mut State, name: &str, before: &str) -> Result<(), Error> {
 }
 
 async fn drop_step(st: &mut State) -> Result<Option<Reply>, Error> {
+    // Суперблок обычной фиксации мог не записаться: сначала он.
+    commit::finish(st).await?;
     match st.store.drop_next(STEP)? {
         Progress::Blocks(_) => Ok(None),
         Progress::Read(list) => {

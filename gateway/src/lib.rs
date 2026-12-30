@@ -1770,7 +1770,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     upload,
                     room: &mut room,
                 },
-                cache.take(),
+                &mut cache,
                 &site,
                 trace,
             )
@@ -1786,6 +1786,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             }
             break (upstream, result);
         };
+        // Повтора не будет: ждущие этот ответ идут сами.
+        drop(cache.take());
         if let Some(end) = buffered {
             buf.drain(..end);
         }
@@ -2113,7 +2115,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
     added: &wsos_http1::Upstream<'_>,
     up: &E::Up,
     flow: &mut Flow<'_, '_, E>,
-    mut cache: Option<E::Fill>,
+    fill: &mut Option<E::Fill>,
     site: &Site,
     active: Option<&E::Trace>,
 ) -> Result<(bool, u16), Stop> {
@@ -2240,6 +2242,9 @@ async fn exchange<E: Env, R: Read, W: Write>(
         mark(Phase::Answered);
         break (response, end);
     };
+    // До ответа право заполнить кэш остаётся у запроса: он ещё может
+    // повториться на другом соединении.
+    let mut cache = fill.take();
     env.count(Metric::Responses);
     if response.status >= 500 {
         env.count(Metric::Responses5xx);

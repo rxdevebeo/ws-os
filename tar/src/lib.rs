@@ -221,10 +221,17 @@ impl Reader {
         matches!(self.state, State::End)
     }
 
-    /// Takes the next event from `input`, which is advanced past it.
+    /// Takes the next event from `input`, which is advanced past it. After the
+    /// end only zeros may follow: entries behind an early end, as in a damaged
+    /// archive, are an error and not silently left out. So read to the end of
+    /// the input.
     pub fn next<'a>(&mut self, input: &mut &'a [u8]) -> Result<Event<'a>, Error> {
         loop {
             if matches!(self.state, State::End) {
+                if input.iter().any(|&x| x != 0) {
+                    return Err(Error("data after the end of the archive"));
+                }
+                *input = &[];
                 return Ok(Event::End);
             }
             match self.state {
@@ -284,7 +291,7 @@ impl Reader {
                 return Err(Error("one zero block instead of two"));
             }
             self.state = State::End;
-            return Ok(Some(Event::End));
+            return Ok(None);
         }
         if zero {
             if self.path.is_some() || self.link.is_some() || self.size.is_some() {

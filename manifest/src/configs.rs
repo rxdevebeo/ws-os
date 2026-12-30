@@ -339,6 +339,23 @@ pub fn outlook(
     out
 }
 
+/// Файлы `now` (как у [`outlook`]) с отпечатком действующей правки.
+pub type Seen = Vec<(String, String, Option<Sha>)>;
+
+pub fn seen(entries: &[Edit], now: &[(String, String, Sha)]) -> Seen {
+    let sha = |(program, path, base): &(String, String, Sha)| {
+        (program.clone(), path.clone(), active(entries, program, path, base).map(|t| t.sha))
+    };
+    now.iter().map(sha).collect()
+}
+
+/// Файл, правка которого с тех пор, как решали по `was`, другая. Выбор
+/// относился к прежней.
+pub fn moved<'a>(was: &'a Seen, is: &Seen) -> Option<(&'a str, &'a str)> {
+    let same = |w: &&(String, String, Option<Sha>)| !is.contains(w);
+    was.iter().find(same).map(|(program, path, _)| (program.as_str(), path.as_str()))
+}
+
 /// Чему верить, когда разошлись правка и новый выпуск (`--config`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {

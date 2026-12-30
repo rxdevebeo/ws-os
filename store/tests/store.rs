@@ -6,7 +6,7 @@
 mod model;
 
 use model::{Content, GUARDS, Mem, Rng, check, guard, mount, page, step};
-use wsos_store::{BLOCK, Block, Disk, Error, GROUP, Kind, MIN_BLOCKS, Need, ROOT, Store, Sum};
+use wsos_store::{BLOCK, Block, Disk, Error, GROUP, Kind, MIN_BLOCKS, Need, Plan, ROOT, Store, Sum};
 
 #[test]
 fn random_calls_match_a_model() {
@@ -126,6 +126,80 @@ fn the_previous_state_survives_until_the_next_commit() {
             }
         }
     }
+}
+
+/// То же после перезапуска: первая фиксация оборвалась, не дойдя до
+/// суперблока, а новейшее состояние не читается.
+#[test]
+fn a_mount_keeps_the_previous_state() {
+    for id in GUARDS {
+        for seed in 0..6 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(900 + seed), Content::new());
+            for round in 0..60 {
+                let before = want.clone();
+                for _ in 0..4 {
+                    step(&mut s, &mut d, &mut want, &mut r, 400);
+                }
+                d.log = Some(Vec::new());
+                s.commit(&mut d, r.below(2) == 0).unwrap();
+                let log = d.log.take().unwrap();
+                let at = log.iter().position(Option::is_none).unwrap() - 1;
+                let head = log[at].as_ref().unwrap().0;
+                s = mount(&mut d);
+                // Следующая фиксация: всё, кроме суперблока.
+                let (mut c, mut m, mut next) = (d.clone(), mount(&mut d), want.clone());
+                for _ in 0..4 {
+                    step(&mut m, &mut c, &mut next, &mut r, 400);
+                }
+                let plan: Plan = m.prepare(&mut c, r.below(2) == 0).unwrap();
+                plan.writes.iter().for_each(|(b, buf)| c.write(*b, buf).unwrap());
+                c.data.get_mut(&head).unwrap()[100] ^= 1;
+                let mut m = mount(&mut c);
+                assert!(m.rolled_back());
+                m.verify(&mut c)
+                    .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+                check(&mut m, &mut c, &before);
+            }
+            // Удержанное возвращается следующей фиксацией.
+            let free = s.free();
+            s.commit(&mut d, true).unwrap();
+            s.commit(&mut d, true).unwrap();
+            assert!(s.free() + 8 > free);
+            s.verify(&mut d).unwrap();
+        }
+    }
+}
+
+/// Файл заменяет другой, а тот остаётся под скрытым именем: оба имени
+/// меняются вместе.
+#[test]
+fn a_displaced_file_keeps_its_content() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let aside = s.create(ROOT, "aside", Kind::Dir, 0).unwrap();
+    let new = s.create(ROOT, "new", Kind::File, 0).unwrap();
+    let old = s.create(ROOT, "old", Kind::File, 0).unwrap();
+    s.commit(&mut d, false).unwrap();
+    let refused = [
+        s.displace((ROOT, "none"), (ROOT, "old"), (aside, "1")),
+        s.displace((ROOT, "new"), (ROOT, "none"), (aside, "1")),
+        s.displace((aside, "none"), (ROOT, "old"), (aside, "1")),
+    ];
+    assert_eq!(refused, [Err(Error::NotFound); 3]);
+    s.displace((ROOT, "new"), (ROOT, "old"), (aside, "1")).unwrap();
+    assert_eq!((s.resolve("old"), s.resolve("aside/1")), (Ok(new), Ok(old)));
+    // Второй шаг невозможен, каталог не перенести в него самого: возвращается
+    // и первый.
+    let r = s.displace((ROOT, "aside"), (aside, "1"), (ROOT, "x"));
+    assert!(matches!(r, Err(Error::Invalid(_))));
+    assert_eq!((s.resolve("aside/1"), s.resolve("x")), (Ok(old), Err(Error::NotFound)));
+    s.displace((ROOT, "old"), (aside, "1"), (aside, "2")).unwrap();
+    s.commit(&mut d, false).unwrap();
+    let s = mount(&mut d);
+    assert_eq!((s.resolve("aside/1"), s.resolve("aside/2")), (Ok(new), Ok(old)));
+    assert_eq!(s.resolve("old"), Err(Error::NotFound));
 }
 
 #[test]

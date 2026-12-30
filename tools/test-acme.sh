@@ -135,10 +135,10 @@ code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10
     "http://127.0.0.1:$http_port/.well-known/acme-challenge/nosuchtoken")
 [[ $code == 404 ]] || fail "чужой токен у shop: $code (ждали 404 клиента ACME)"
 code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 -H "Host: shop.test" "http://127.0.0.1:$http_port/x")
-[[ $code == 301 ]] || fail "shop по HTTP: $code (ждали 301)"
+[[ $code == 308 ]] || fail "shop по HTTP: $code (ждали 308)"
 out=$(curl --silent --max-time 10 -H "Host: blog.test" "http://127.0.0.1:$http_port/.well-known/acme-challenge/nosuchtoken")
 [[ $out == "ok #"* ]] || fail "путь проверки у blog (без ACME): $out (ждали ответ программы blog)"
-ok "путь проверки: чужой токен — 404 клиента, остальное у shop — 301, сервер без ACME — своей программе"
+ok "путь проверки: чужой токен — 404 клиента, остальное у shop — 308, сервер без ACME — своей программе"
 
 out=$(console tls)
 grep -q "shop (shop.test www.shop.test), ssl_certificate acme" <<<"$out" || fail "tls: $out"

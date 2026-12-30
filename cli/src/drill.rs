@@ -132,6 +132,9 @@ fn contents(mut file: impl Read, store: Store) -> Result<Contents, String> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 && reader.finished() {
+            return Ok(out);
+        }
         if n == 0 {
             return Err("the archive is cut short".into());
         }
@@ -152,8 +155,7 @@ fn contents(mut file: impl Read, store: Store) -> Result<Contents, String> {
                     }
                 }
                 Ok(wsos_tar::Event::Data(_)) => {}
-                Ok(wsos_tar::Event::More) => break,
-                Ok(wsos_tar::Event::End) => return Ok(out),
+                Ok(wsos_tar::Event::More | wsos_tar::Event::End) => break,
                 Err(e) => return Err(format!("not a tar archive: {}", e.0)),
             }
         }

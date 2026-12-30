@@ -277,14 +277,23 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
             }
             match reader
                 .next(&mut piece)
-                .map_err(|e| format!("bad archive: {}", e.0))?
+                .map_err(|e| format!("bad archive: {}: {files} files are in place", e.0))?
             {
                 tar::Event::Entry(entry) => {
                     let path = entry.path;
                     match entry.kind {
                         tar::Kind::Dir if !path.contains('/') => {}
                         tar::Kind::Dir => match mkdir(&path) {
-                            Ok(()) | Err(-17) => {}
+                            Ok(()) => {}
+                            Err(-17) => match super::lookup(&path) {
+                                Ok(super::Found::Dir(_)) => {}
+                                _ => {
+                                    return Err(format!(
+                                        "{}: a directory in the archive, but a file here: remove or rename it first; {files} files are in place",
+                                        path.escape_debug()
+                                    ));
+                                }
+                            },
                             Err(e) => return Err(explain(&path, e)),
                         },
                         // Тот же файл уже на месте (как у rsync, по длине и
@@ -333,7 +342,8 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
 
 fn same(path: &str, size: u64, mtime: u64) -> bool {
     match super::lookup(path) {
-        Ok(super::Found::File(f)) => f.size == size && seconds(&f) == mtime,
+        // Данные под сомнением — принять заново.
+        Ok(super::Found::File(f)) => f.size == size && seconds(&f) == mtime && super::sure(&f),
         _ => false,
     }
 }

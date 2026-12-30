@@ -18,7 +18,7 @@ use crate::sqlite::{self, Bytes, Db};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +89,9 @@ fn time_of(name: &str) -> Option<i64> {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Item {
     link: Option<String>,
+    /// Вид ссылки: жёсткая или символическая; в описаниях прежних версий его
+    /// нет.
+    hard: Option<bool>,
     size: u64,
     sha256: String,
     /// Таблицы базы и сколько в них строк.
@@ -137,9 +140,18 @@ struct About {
 }
 
 impl About {
-    /// `None` — описания нет или оно не читается: о копии ничего не известно.
-    fn read(path: &Path) -> Option<About> {
-        let v = Value::parse(&fs::read_to_string(path).ok()?).ok()?;
+    /// `None` — описания нет или оно испорчено: о копии ничего не известно.
+    /// Ошибка — файл есть, но его не прочитать: в нём может быть целая сумма.
+    fn read(path: &Path) -> Result<Option<About>, String> {
+        match fs::read(path) {
+            Ok(text) => Ok(std::str::from_utf8(&text).ok().and_then(About::parse)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at(path, e)),
+        }
+    }
+
+    fn parse(text: &str) -> Option<About> {
+        let v = Value::parse(text).ok()?;
         let Value::Bool(ok) = *v.get("ok") else { return None };
         let number = |v: &Value| match v {
             Value::Num(n) => n.parse().unwrap_or(0),
@@ -147,7 +159,9 @@ impl About {
         };
         let text = |v: &Value| v.str().unwrap_or_default().to_string();
         let mut files = BTreeMap::new();
-        if let Value::Obj(all) = v.get("files") {
+        // Без списка файлов копия выглядела бы пустой.
+        let Value::Obj(all) = v.get("files") else { return None };
+        {
             for (path, f) in all {
                 let rows = match f.get("rows") {
                     Value::Obj(rows) => rows.iter().map(|(t, n)| (t.clone(), number(n))).collect(),
@@ -155,6 +169,10 @@ impl About {
                 };
                 let item = Item {
                     link: f.get("link").str().map(String::from),
+                    hard: match f.get("hard") {
+                        Value::Bool(hard) => Some(*hard),
+                        _ => None,
+                    },
                     size: number(f.get("size")),
                     sha256: text(f.get("sha256")),
                     rows,
@@ -196,6 +214,9 @@ impl About {
                 j.key(path).obj(|j| {
                     if let Some(link) = &f.link {
                         j.key("link").str(link);
+                        if let Some(hard) = f.hard {
+                            j.key("hard").bool(hard);
+                        }
                         return;
                     }
                     j.key("size").num(f.size).key("sha256").str(&f.sha256);
@@ -277,19 +298,24 @@ fn inspect(path: &Path, seconds: u64) -> Result<Checked, String> {
         return Err("the archive is cut short: it has no end".into());
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let (mut files, places) = entries(&mut file)?;
+    let (mut files, places, aliases) = entries(&mut file)?;
     let mut bad = Vec::new();
     let mut databases = 0;
-    for (path, place) in &places {
+    for (path, place) in places.iter().filter(|(p, _)| !aliases.contains_key(*p)) {
         let part = |p: Option<&Place>| match p {
             Some(p) => Bytes::Part { file: &file, at: p.at, len: p.len },
             None => Bytes::NONE,
         };
-        let near = |tail: &str| part(places.get(&format!("{path}{tail}")));
         if !is_database(&file, *place)? {
             continue;
         }
         databases += 1;
+        // Журнал лежит рядом с тем именем, под которым базу открывает
+        // программа, а у жёсткой ссылки их несколько.
+        let journal = |name: &str| ["-wal", "-journal"].iter().any(|t| places.contains_key(&format!("{name}{t}")));
+        let more = aliases.iter().filter(|(_, to)| *to == path).map(|(name, _)| name);
+        let name = std::iter::once(path).chain(more).find(|n| journal(n)).unwrap_or(path);
+        let near = |tail: &str| part(places.get(&format!("{name}{tail}")));
         let until = Instant::now() + Duration::from_secs(seconds);
         // Без журнала копия базы, снятая посреди записи, неполна.
         let checked = Db::open_until(part(Some(place)), near("-wal"), near("-journal"), Some(until))
@@ -315,7 +341,8 @@ fn is_database(file: &File, place: Place) -> Result<bool, String> {
     Ok(head.is_some_and(|h| h == sqlite::MAGIC))
 }
 
-type Found = (BTreeMap<String, Item>, BTreeMap<String, Place>);
+/// Файлы, места данных и имена, под которыми те же данные лежат ещё раз.
+type Found = (BTreeMap<String, Item>, BTreeMap<String, Place>, BTreeMap<String, String>);
 
 /// Файлы архива с суммами и местами данных.
 fn entries(file: &mut File) -> Result<Found, String> {
@@ -332,8 +359,11 @@ fn entries(file: &mut File) -> Result<Found, String> {
     let mut links = Vec::new();
     let mut buf = vec![0u8; CHUNK];
     let mut before = 0u64;
-    'all: loop {
+    loop {
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 && reader.finished() {
+            break;
+        }
         if n == 0 {
             return Err("the archive is cut short".into());
         }
@@ -348,7 +378,8 @@ fn entries(file: &mut File) -> Result<Found, String> {
                     }
                     match e.kind {
                         wsos_tar::Kind::File(size) => open = Some((e.path, size, Sha256::new())),
-                        wsos_tar::Kind::Symlink(to) | wsos_tar::Kind::Link(to) => links.push((e.path, to)),
+                        wsos_tar::Kind::Symlink(to) => links.push((e.path, to, false)),
+                        wsos_tar::Kind::Link(to) => links.push((e.path, to, true)),
                         wsos_tar::Kind::Dir => {}
                     }
                 }
@@ -360,17 +391,21 @@ fn entries(file: &mut File) -> Result<Found, String> {
                         sum.update(data);
                     }
                 }
-                wsos_tar::Event::More => break,
-                wsos_tar::Event::End => break 'all,
+                wsos_tar::Event::More | wsos_tar::Event::End => break,
             }
         }
         before += n as u64;
     }
     close(&mut open);
-    for (path, to) in links {
-        files.insert(path, Item { link: Some(to), ..Item::default() });
+    let mut aliases = BTreeMap::new();
+    for (path, to, hard) in links {
+        if hard && let Some(place) = places.get(&to).copied() {
+            places.insert(path.clone(), place);
+            aliases.insert(path.clone(), to.clone());
+        }
+        files.insert(path, Item { link: Some(to), hard: Some(hard), ..Item::default() });
     }
-    Ok((files, places))
+    Ok((files, places, aliases))
 }
 
 fn digest(path: &Path) -> Result<String, String> {
@@ -402,6 +437,8 @@ struct Kept {
     time: i64,
     /// `None` — о копии ничего не известно ([`About::read`]).
     about: Option<About>,
+    /// Описание есть, но не читается: почему.
+    unread: Option<String>,
 }
 
 impl Kept {
@@ -437,8 +474,11 @@ fn copies(root: &Path) -> Result<Vec<Kept>, String> {
         if path.extension().is_some_and(|x| x == "tar")
             && let Some(time) = time_of(name)
         {
-            let about = About::read(&path.with_extension("json"));
-            out.push(Kept { name: name.into(), time, about });
+            let (about, unread) = match About::read(&path.with_extension("json")) {
+                Ok(about) => (about, None),
+                Err(e) => (None, Some(e)),
+            };
+            out.push(Kept { name: name.into(), time, about, unread });
         }
     }
     out.sort_by_key(|k| k.time);
@@ -448,6 +488,9 @@ fn copies(root: &Path) -> Result<Vec<Kept>, String> {
 fn one(root: &Path, name: &str) -> Result<About, String> {
     let found = copies(root)?.into_iter().find(|k| k.name == name);
     let found = found.ok_or_else(|| format!("no copy {}", clean(name)))?;
+    if let Some(e) = found.unread {
+        return Err(e);
+    }
     found.about.ok_or_else(|| format!("{name} has no description: run wsos backups verify"))
 }
 
@@ -510,6 +553,10 @@ fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
     if all.is_empty() {
         return Ok(());
     }
+    // У копии с восстановленным описанием имени сервера нет: его помнят
+    // прежние.
+    let known = all.iter().rev().filter_map(|k| k.about.as_ref()).find(|a| !a.host.is_empty());
+    let from = known.map(|a| a.host.clone()).unwrap_or_default();
     let Some(last) = all.into_iter().rev().filter(|k| k.store() != Store::Unknown).find_map(|k| k.about) else {
         return Err(format!(
             "{}: the descriptions of the copies are lost, and it is not known which store and server they are of: use another directory",
@@ -526,11 +573,11 @@ fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
         ));
     }
     let host = machine(o.host);
-    if !o.moved && !last.host.is_empty() && last.host != host {
+    if !o.moved && !from.is_empty() && from != host {
         return Err(format!(
             "{} keeps copies of {}: use another directory for {host}, or add --moved if it took the place of that server",
             root.display(),
-            clean(&last.host)
+            clean(&from)
         ));
     }
     Ok(())
@@ -729,6 +776,12 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
     let store = all.iter().rev().map(Kept::store).find(|s| *s != Store::Unknown);
     let mut good = true;
     for k in chosen {
+        // Новое описание стёрло бы сумму, с которой копию сверяют.
+        if let Some(e) = &k.unread {
+            eprintln!("{}: BAD: its description cannot be read and is left as it is: {}", k.name, clean(e));
+            good = false;
+            continue;
+        }
         let path = root.join(format!("{}.tar", k.name));
         let before = k.about.as_ref();
         let store = match k.store() {
@@ -763,8 +816,16 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
 pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
     for k in copies(root)? {
         let about = k.about.clone().unwrap_or_default();
-        println!("{}  {}  {} KiB", k.name, k.state(), about.size / 1024);
+        // Без описания размер — у самого файла.
+        let size = match k.about {
+            Some(_) => about.size,
+            None => fs::metadata(root.join(format!("{}.tar", k.name))).map_or(0, |m| m.len()),
+        };
+        println!("{}  {}  {} KiB", k.name, k.state(), size / 1024);
         let Some(area) = area else { continue };
+        if k.bad() && !about.files.is_empty() {
+            println!("    (the files as they were before the failed check)");
+        }
         for (path, f) in &about.files {
             if f.link.is_some() || area_of(path, about.store) != area {
                 continue;
@@ -778,13 +839,26 @@ pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(), String> {
+/// Чем копии отличаются. `Ok(false)` — одна из них не прошла проверку, и
+/// сравнение — по тому, что о ней известно.
+pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<bool, String> {
+    let names = [old, new];
     let (old, new) = (one(root, old)?, one(root, new)?);
+    for (name, about) in names.into_iter().zip([&old, &new]).filter(|(_, a)| !a.ok) {
+        eprintln!(
+            "WARNING: {name} did not pass its check ({}): it is compared by the description, the file may differ",
+            about.why.join("; ")
+        );
+    }
     let paths: BTreeSet<&String> = old.files.keys().chain(new.files.keys()).collect();
     for path in paths {
         let (a, b) = (old.files.get(path), new.files.get(path));
         // Описание прежней версии свободных страниц не знает: это не изменение.
-        let same = |a: &Item, b: &Item| *a == Item { free: a.free, ..b.clone() };
+        // Как и вида ссылки.
+        let same = |a: &Item, b: &Item| {
+            let hard = if a.hard.is_none() || b.hard.is_none() { a.hard } else { b.hard };
+            *a == Item { free: a.free, hard, ..b.clone() }
+        };
         if a.zip(b).is_some_and(|(a, b)| same(a, b)) || area.is_some_and(|x| area_of(path, old.store) != x) {
             continue;
         }
@@ -804,7 +878,7 @@ pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(),
             .collect();
         println!("{}", format!("{what:<8} {}  {}", clean(path), changed.join(", ")).trim_end());
     }
-    Ok(())
+    Ok(old.ok && new.ok)
 }
 
 #[cfg(test)]
