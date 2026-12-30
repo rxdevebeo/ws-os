@@ -125,9 +125,32 @@ print(f"short {dict(codes)} slow {dict(slow)} done {done}")
 EOF
 }
 
+# Выпуск сменился между допуском запроса и каналом к программе
+# (/test/stale-release, тестовая сборка): запрос числится за тем, к которому
+# ведёт канал, и канал достаётся следующему запросу.
+changed_release() {
+    local before line
+    sleep 5 # свободные каналы прежних запросов закрыты
+    before=$(metric gw_upstream_reused)
+    python3 -I - "$((HOST_PORT + 2))" <<'EOF' || fail "запрос при смене выпуска"
+import http.client, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
+for path in ("/test/stale-release", "/"):
+    c.request("GET", path)
+    c.getresponse().read()
+EOF
+    log_has "test: the request counts with release" || fail "запрос при смене выпуска: нет строки в логе"
+    line=$(grep -a "test: the request counts with release" "$log" | tr -d '\r' | tail -1)
+    [[ $line =~ release\ ([0-9]+),\ its\ channel\ leads\ to\ ([0-9]+) && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] ||
+        fail "запрос числится не за тем выпуском: $line"
+    (($(metric gw_upstream_reused) == before + 1)) || fail "канал не достался следующему запросу"
+    echo "ok   выпуск сменился после допуска: запрос и канал — у нынешнего"
+}
+
 for n in 2 1; do
     rm -f out/test-stop.log.kernel out/test-stop.log.full
     boot "$n"
+    [[ $n != 1 ]] || changed_release
     old=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
     out=$(load_during_restart) || fail "instances=$n: нагрузка: $out"
     grep -q "done True" <<<"$out" || fail "instances=$n: restart не закончился: $out $(grep -a 'apps:' "$log" | tail -3)"

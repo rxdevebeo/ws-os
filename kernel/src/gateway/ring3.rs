@@ -399,6 +399,9 @@ struct State {
     loading: Option<Wanted>,
     /// Тестовая сборка: о допуске этого запроса процесс не узнает.
     lose: bool,
+    /// Тестовая сборка: между допуском этого запроса и каналом «сменился»
+    /// выпуск.
+    stale: bool,
 }
 
 /// Файл и байты, которые нужны клиенту.
@@ -1033,7 +1036,11 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             // И запрос, который он забывает: событие о допуске не приходит.
             if config::TEST_ROUTES {
                 let ask = Begin::get(&buf[..buf.len().min(a as usize)]);
-                client.state.lock().lose = ask.is_some_and(|b| b.target == b"/test/lose-http");
+                let asks = |target: &[u8]| ask.as_ref().is_some_and(|b| b.target == target);
+                let mut state = client.state.lock();
+                state.lose = asks(b"/test/lose-http");
+                // И запрос, допущенный, пока работал другой выпуск.
+                state.stale = asks(b"/test/stale-release");
             }
             let Some(begun) = buf.get(..a as usize).and_then(Begin::get).map(|b| begin(&client, &b)) else {
                 return (-EINVAL, 0);
@@ -1305,6 +1312,11 @@ fn settle(
     result: Result<(InFlight, Instance), Stop>,
     turn: Option<&Arc<Cancel>>,
 ) -> Option<Admitted> {
+    let stale = config::TEST_ROUTES && client.state.lock().stale;
+    let result = result.map(|(flight, now)| match stale {
+        true => (flight, Instance::of(now.port, now.generation ^ 1)),
+        false => (flight, now),
+    });
     let mut state = client.state.lock();
     if let Some(turn) = turn {
         if !state.waiting.as_ref().is_some_and(|w| Arc::ptr_eq(w, turn)) {
@@ -1404,6 +1416,15 @@ fn connect_to(proc: &Process, client: &Client, buf: &mut [u8]) -> (i64, usize) {
     };
     let generation = end.generation;
     account(client, port, generation);
+    if config::TEST_ROUTES {
+        let state = client.state.lock();
+        let admitted = state.request.as_ref().and_then(|r| r.admitted.as_ref());
+        let counted = admitted.map(|(_, i)| i.generation).filter(|_| state.stale);
+        drop(state);
+        if let Some(counted) = counted {
+            log!("gateway", "test: the request counts with release {counted}, its channel leads to {generation}");
+        }
+    }
     let tight = !pipe::has_room(port, generation);
     let area = crate::apps::files_area(port, generation);
     let socket = Socket::from_pipe(end).linked(proc.http_slot());
