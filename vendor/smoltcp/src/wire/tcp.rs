@@ -1084,7 +1084,17 @@ impl<'a> Repr<'a> {
             }
         }
         packet.set_urgent_at(0);
-        packet.payload_mut()[..self.payload.len()].copy_from_slice(self.payload);
+        let payload = &mut packet.payload_mut()[..self.payload.len()];
+        // WSOS: a frame to ourselves and one summed below are read back at
+        // once by this core, so they stay in its cache.
+        if self.payload.len() >= super::stream::STREAM_FROM
+            && src_addr != dst_addr
+            && !checksum_caps.tcp.tx()
+        {
+            super::stream::copy(payload, self.payload);
+        } else {
+            payload.copy_from_slice(self.payload);
+        }
 
         if checksum_caps.tcp.tx() {
             packet.fill_checksum(src_addr, dst_addr)

@@ -126,6 +126,7 @@ mod ndiscoption;
 mod rpl;
 #[cfg(all(feature = "proto-sixlowpan", feature = "medium-ieee802154"))]
 mod sixlowpan;
+mod stream;
 mod tcp;
 mod udp;
 
@@ -139,6 +140,7 @@ use core::fmt;
 
 use crate::phy::Medium;
 
+pub use self::stream::copy_uncached;
 pub use self::pretty_print::PrettyPrinter;
 
 #[cfg(feature = "medium-ethernet")]
