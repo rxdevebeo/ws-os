@@ -126,7 +126,7 @@ fn plan_of_131k_names() {
         }
     }
     let mut disk = Sink(1 << 22);
-    let mut s = Store::format(&mut disk).unwrap();
+    let mut s = Store::format(&mut disk, None).unwrap();
     for i in 0..131_072 {
         s.mkdir(&format!("directory-number-{i:08}-with-a-name-of-usual-length")).unwrap();
     }

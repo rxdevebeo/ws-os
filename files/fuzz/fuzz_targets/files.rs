@@ -59,10 +59,11 @@ fuzz_target!(|data: &[u8]| {
         block: FIRST,
         birth: 5,
         seal,
+        ..Head::default()
     };
     disk.0.insert(PLACES[1][0], *head.encode());
 
-    let Ok(Some(mut s)) = Store::mount(&mut disk) else {
+    let Ok(Some(mut s)) = Store::mount(&mut disk, |_, _| None) else {
         return;
     };
     let first = s.iter().next().map(|(p, n)| (p, *n == Node::Dir));
@@ -72,12 +73,13 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut draft = Draft::default();
     if s.extend(&mut draft, 3).is_ok() {
-        let (_, sums) = sum_table(&[1]);
+        let (_, sums) = sum_table(0, &[1], None);
         let file = File {
             id: s.new_id(),
             size: 10,
             mtime: 0,
             sums,
+            wide: false,
             extents: Vec::new(),
         };
         if s.finish(&mut draft, "fuzz", file, true).is_err() {
@@ -94,7 +96,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if done {
-        let again = Store::mount(&mut disk).unwrap().unwrap();
+        let again = Store::mount(&mut disk, |_, _| None).unwrap().unwrap();
         assert_eq!(names(&again), names(&s));
         assert_eq!(again.free(), s.free());
     }

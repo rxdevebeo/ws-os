@@ -116,14 +116,14 @@ fn names(s: &Store) -> Vec<String> {
 }
 
 fn check(d: &mut Mem, s: &Store) {
-    let again = until_done(|| done(Store::mount(d))).0.unwrap();
+    let again = until_done(|| done(Store::mount(d, |_, _| None))).0.unwrap();
     assert_eq!(names(&again), names(s));
 }
 
 const DIRS: usize = 3000;
 
 fn filled(d: &mut Mem) -> Store {
-    let mut s = Store::format(d).unwrap();
+    let mut s = Store::format(d, None).unwrap();
     s.mkdir("top").unwrap();
     for i in 0..DIRS {
         let path = format!("top/{i}-{}", "n".repeat(200));

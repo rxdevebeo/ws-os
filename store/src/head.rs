@@ -14,8 +14,12 @@ pub const PLACES: [[u64; 2]; 2] = SUPERS;
 pub const FIRST: u64 = 256;
 
 /// Суперблок: назначение, поколение, размер и ссылка на содержимое.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Head {
+    /// Вид печати, закрытый ключ диска и метка под ним, как у хранилища.
+    pub guard: u8,
+    pub keys: Vec<u8>,
+    pub stamp: [u8; 16],
     pub role: u8,
     pub generation: u64,
     pub blocks: u64,
@@ -46,9 +50,9 @@ impl Head {
             seal: self.seal,
         };
         Super {
-            guard: 0,
-            keys: Vec::new(),
-            stamp: [0; 16],
+            guard: self.guard,
+            keys: self.keys.clone(),
+            stamp: self.stamp,
             role: self.role,
             unfinished: false,
             generation: self.generation,
@@ -62,8 +66,18 @@ impl Head {
         .encode()
     }
 
+    /// Метка: от всего блока, где на её месте нули.
+    pub fn stamped(mut self, stamp: impl FnOnce(&Block) -> [u8; 16]) -> Self {
+        self.stamp = [0; 16];
+        self.stamp = stamp(&self.encode());
+        self
+    }
+
     fn from(s: &Super) -> Self {
         Self {
+            guard: s.guard,
+            keys: s.keys.clone(),
+            stamp: s.stamp,
             role: s.role,
             generation: s.generation,
             blocks: s.blocks,

@@ -35,9 +35,9 @@ fn matches_openssl() {
         for (len, sum, tag) in known {
             let plain: Vec<u8> = (0..len).map(|i: usize| (i * 31 + (i >> 8)) as u8).collect();
             let mut data = plain.clone();
-            let t = k.seal(cpu, &nonce, &aad, &mut data);
+            let t = k.seal(cpu, &nonce, &aad, &mut [&mut data]);
             assert_eq!((hex(&Sha256::digest(&data)), hex(&t)), (sum.into(), tag.into()), "{len} fast {}", cpu.is_fast());
-            assert!(k.open(cpu, &nonce, &aad, &mut data, &t).is_ok());
+            assert!(k.open(cpu, &nonce, &aad, &mut [&mut data], &t).is_ok());
             assert_eq!(data, plain);
         }
     }
@@ -58,9 +58,17 @@ fn both_ways_agree_and_every_change_is_seen() {
         let plain: Vec<u8> = (0..round % 7 * 128).map(|_| byte()).collect();
         let sealed = cpus.iter().map(|&cpu| {
             let mut d = plain.clone();
-            let t = Key::new(cpu, &key).seal(cpu, &nonce, &aad, &mut d);
+            let t = Key::new(cpu, &key).seal(cpu, &nonce, &aad, &mut [&mut d]);
             (d, t)
         });
+        // То же сообщение частями.
+        let parts = cpus.iter().map(|&cpu| {
+            let mut d = plain.clone();
+            let mut parts: Vec<&mut [u8]> = d.chunks_mut(128 * (1 + round % 3)).collect();
+            let t = Key::new(cpu, &key).seal(cpu, &nonce, &aad, &mut parts);
+            (d, t)
+        });
+        let sealed = sealed.chain(parts);
         let sealed: Vec<_> = sealed.collect();
         assert!(sealed.windows(2).all(|w| w[0] == w[1]));
         let (data, tag) = &sealed[0];
@@ -69,7 +77,7 @@ fn both_ways_agree_and_every_change_is_seen() {
             let bit = 1 << (byte() % 8);
             let refused = |n: &[u8; 12], a: &[u8], d: &[u8], t: &[u8; 16]| {
                 let mut copy = d.to_vec();
-                assert!(k.open(cpu, n, a, &mut copy, t).is_err());
+                assert!(k.open(cpu, n, a, &mut [&mut copy], t).is_err());
                 assert_eq!(copy, d, "a refused block stays as it was");
             };
             let (mut n, mut a, mut d, mut t) = (nonce, aad.clone(), data.clone(), *tag);
@@ -104,7 +112,7 @@ fn price() {
                 for j in 0..16u8 {
                     let mut n = [j; 12];
                     n[0] = i as u8;
-                    std::hint::black_box(k.seal(cpu, &n, &[0; 32], &mut d));
+                    std::hint::black_box(k.seal(cpu, &n, &[0; 32], &mut [&mut d]));
                 }
                 t.elapsed().as_nanos() / 16
             })

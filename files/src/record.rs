@@ -14,6 +14,8 @@ use wsos_store::names::Walk;
 pub const MAX_RECORD: usize = 256 * 1024;
 /// Ссылка на диске: `start` u64, `len` u32, `hash` u64.
 const LINK: usize = 20;
+/// Перед шифрованной записью — её печать и нули: остальное кратно 128 байтам.
+pub const SEALED: usize = 128;
 /// Кусок изменения, за которым есть ещё, и последний.
 const MORE: u8 = 5;
 const LAST: u8 = 6;
@@ -206,20 +208,22 @@ impl Rest {
 /// сколько входит в `max` байт; `None` — нет и блока. Изменение больше `max` —
 /// кусками, остаток — в `rest`. `left` — байт во всех оставшихся изменениях:
 /// куча берётся сразу, с местом до целого блока; не хватило её — ошибка: в ядре
-/// отказ растущего `Vec` — паника. Проход один: каталог кодируется под замком
+/// отказ растущего `Vec` — паника. `head` — байт перед ссылкой. Проход один: каталог кодируется под замком
 /// хранилища.
 pub fn next(
     items: &mut impl Items,
     rest: &mut Rest,
     left: &mut u64,
     max: usize,
+    head: usize,
 ) -> Result<Option<Vec<u8>>, Error> {
+    let link = head + LINK;
     if max < BLOCK {
         return Ok(None);
     }
     let max = max.min(MAX_RECORD);
     if rest.is_empty()
-        && let Some(len) = items.item().map(Item::len).filter(|n| LINK + n > max)
+        && let Some(len) = items.item().map(Item::len).filter(|n| link + n > max)
     {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
@@ -228,16 +232,16 @@ pub fn next(
         *rest = Rest { bytes, at: 0 };
     }
     let first = match rest.len() {
-        0 => LINK,
-        n => LINK + PIECE + n,
+        0 => link,
+        n => link + PIECE + n,
     };
     let size = max.min(first.saturating_add(*left as usize));
     let mut cur = Vec::new();
     cur.try_reserve_exact(size.next_multiple_of(BLOCK))
         .map_err(|_| Error::NoMemory)?;
-    cur.resize(LINK, 0);
+    cur.resize(link, 0);
     if !rest.is_empty() {
-        let n = rest.len().min(size - LINK - PIECE);
+        let n = rest.len().min(size - link - PIECE);
         cur.push(if n < rest.len() { MORE } else { LAST });
         cur.extend_from_slice(&(n as u16).to_le_bytes());
         cur.extend_from_slice(&rest.bytes[rest.at..rest.at + n]);
@@ -322,6 +326,7 @@ impl<'a> Reader<'a> {
             size,
             mtime,
             sums,
+            wide: false,
             extents,
         })
     }

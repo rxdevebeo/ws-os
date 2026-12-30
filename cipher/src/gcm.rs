@@ -1,5 +1,5 @@
 //! AES-256-GCM (NIST SP 800-38D) для блоков диска: 96-битное число, метка 16
-//! байт, данные кратны 128 байтам, дополнительные — 16.
+//! байт, данные и каждая их часть кратны 128 байтам, дополнительные — 16.
 
 use crate::Cpu;
 use crate::hard::{Regs, Rounds};
@@ -65,12 +65,19 @@ impl Key {
         Key { aes, powers }
     }
 
-    fn tag(&self, regs: Option<&Regs>, nonce: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    fn tag(
+        &self,
+        regs: Option<&Regs>,
+        nonce: &[u8; 16],
+        aad: &[u8],
+        data: &[&mut [u8]],
+    ) -> [u8; 16] {
         let mut sizes = [0; 16];
         sizes[..8].copy_from_slice(&(aad.len() as u64 * 8).to_be_bytes());
-        sizes[8..].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+        sizes[8..].copy_from_slice(&(total(data) as u64 * 8).to_be_bytes());
         let mut acc = [0; 16];
-        for part in [aad, data, &sizes] {
+        let parts = data.iter().map(|p| &**p);
+        for part in [aad].into_iter().chain(parts).chain([&sizes[..]]) {
             match regs {
                 Some(r) => r.ghash(&self.powers, &mut acc, part),
                 None => soft::ghash(u128::from_le_bytes(self.powers[7]), &mut acc, part),
@@ -87,18 +94,28 @@ impl Key {
         acc
     }
 
-    fn ctr(&self, regs: Option<&Regs>, nonce: &[u8; 16], data: &mut [u8]) {
-        let mut first = *nonce;
-        first[15] = 2;
-        match (&self.aes, regs) {
-            (Aes::Hard(k), Some(r)) => r.ctr(k, data, &first),
-            (Aes::Soft(k), _) => soft::ctr(k, data, &first),
-            (Aes::Hard(_), None) => unreachable!("the processor lost AES"),
+    fn ctr(&self, regs: Option<&Regs>, nonce: &[u8; 16], data: &mut [&mut [u8]]) {
+        let (mut first, mut n) = (*nonce, 2u32);
+        for part in data {
+            first[12..].copy_from_slice(&n.to_be_bytes());
+            n += (part.len() / 16) as u32;
+            match (&self.aes, regs) {
+                (Aes::Hard(k), Some(r)) => r.ctr(k, part, &first),
+                (Aes::Soft(k), _) => soft::ctr(k, part, &first),
+                (Aes::Hard(_), None) => unreachable!("the processor lost AES"),
+            }
         }
     }
 
-    /// Шифрует на месте. Число `nonce` под одним ключом — один раз.
-    pub fn seal(&self, cpu: Cpu, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+    /// Шифрует на месте; `data` — части одного сообщения. Число `nonce` под одним
+    /// ключом — один раз.
+    pub fn seal(
+        &self,
+        cpu: Cpu,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        data: &mut [&mut [u8]],
+    ) -> [u8; 16] {
         check(aad, data);
         cpu.with(|regs| {
             let n = initial(nonce);
@@ -113,7 +130,7 @@ impl Key {
         cpu: Cpu,
         nonce: &[u8; 12],
         aad: &[u8],
-        data: &mut [u8],
+        data: &mut [&mut [u8]],
         tag: &[u8; 16],
     ) -> Result<(), Wrong> {
         check(aad, data);
@@ -130,8 +147,13 @@ impl Key {
     }
 }
 
-fn check(aad: &[u8], data: &[u8]) {
-    assert!(aad.len().is_multiple_of(16) && data.len().is_multiple_of(128) && data.len() <= MAX);
+fn total(data: &[&mut [u8]]) -> usize {
+    data.iter().map(|p| p.len()).sum()
+}
+
+fn check(aad: &[u8], data: &[&mut [u8]]) {
+    let whole = data.iter().all(|p| p.len().is_multiple_of(128));
+    assert!(aad.len().is_multiple_of(16) && whole && total(data) <= MAX);
 }
 
 fn initial(nonce: &[u8; 12]) -> [u8; 16] {

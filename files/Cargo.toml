@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 wsos-store = { path = "../store" }
+
+[dev-dependencies]
+wsos-cipher = { path = "../cipher" }

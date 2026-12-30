@@ -28,6 +28,11 @@
 //! свободно, когда это так и закрыты все его дескрипторы ([`File`] живёт,
 //! пока есть хоть одна ссылка `Arc`).
 //!
+//! Шифр ([`Bulk`]): порция данных — одно сообщение, её печать (32 байта) — в
+//! таблице сумм, а подпись таблицы — на месте её хеша в каталоге; запись
+//! журнала шифруется целиком, печать — перед ней; суперблок несёт закрытый ключ
+//! диска и метку под ним.
+//!
 //! Диск крейт сам пишет только при разметке; в работе он даёт план
 //! ([`Store::prepare`]), а пишет его ядро, асинхронно. Изменения каталога во
 //! время записи плана разрешены и входят в следующую фиксацию. Разбор диска не
@@ -46,14 +51,67 @@ use alloc::vec::Vec;
 use record::Items;
 pub use record::{Link, Op};
 use space::Space;
-pub use wsos_store::{BLOCK, Disk, Error, MIN_BLOCKS};
+pub use wsos_store::{At, BLOCK, Block, Disk, Error, MIN_BLOCKS, NO_KEY, Seal};
 use wsos_store::head::{self, FIRST, Head, PLACES, Rest};
 pub use wsos_store::names::{Gone, Size};
 use wsos_store::names::{Names, Walk};
 
+const BAD_RECORD: Error = Error::Corrupt("journal record");
+
 /// Сумма данных и метаданных.
 pub fn hash(data: &[u8]) -> u64 {
     wsos_store::hash(0, data)
+}
+
+/// Шифр диска: одно сообщение — из частей, кратных 128 байтам.
+pub trait Bulk: Send + Sync {
+    /// Вид печати в суперблоке, не 0.
+    fn id(&self) -> u8;
+    fn keys(&self) -> Vec<u8>;
+    fn stamp(&self, superblock: &Block) -> [u8; 16];
+    fn seal(&self, at: &At, data: &mut [&mut [u8]]) -> Seal;
+    /// `false` — печать не сошлась.
+    fn open(&self, at: &At, seal: &Seal, data: &mut [&mut [u8]]) -> bool;
+    /// Подпись данных, которые лежат открыто.
+    fn mac(&self, at: &At, data: &[u8]) -> u64;
+}
+
+pub type Cipher = Arc<dyn Bulk>;
+
+/// Что под печатью: порция файла, запись журнала, таблица сумм.
+const CHUNK_AT: u8 = 1;
+const RECORD_AT: u8 = 2;
+const TABLE_AT: u8 = 3;
+
+/// Место порции `index` файла `id`.
+pub fn chunk_at(id: u64, index: u64) -> At {
+    At { block: id, birth: index, file: 0, page: 0, level: CHUNK_AT }
+}
+
+fn record_at(link: Link) -> At {
+    At { block: link.start, birth: link.len.into(), file: 0, page: 0, level: RECORD_AT }
+}
+
+/// Чисел в таблице сумм на порцию.
+pub fn words(wide: bool) -> usize {
+    if wide { size_of::<Seal>() / 8 } else { 1 }
+}
+
+/// Печать порции числами таблицы и обратно.
+pub fn to_words(seal: &Seal) -> [u64; 4] {
+    let mut out = [0; 4];
+    for (w, b) in out.iter_mut().zip(seal.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(*b);
+    }
+    out
+}
+
+pub fn from_words(words: &[u64]) -> Option<Seal> {
+    let mut out = [0; 32];
+    for (b, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *b = w.to_le_bytes();
+    }
+    (words.len() == 4).then_some(out)
 }
 
 /// Порция данных со своей суммой: ею ядро и читает файлы.
@@ -94,8 +152,10 @@ pub struct File {
     pub size: u64,
     /// Наносекунды Unix.
     pub mtime: i64,
-    /// Хеш таблицы сумм.
+    /// Хеш таблицы сумм или её подпись.
     pub sums: u64,
+    /// Хранилище шифровано: в таблице печати, а не суммы. На диске этого нет.
+    pub wide: bool,
     pub extents: Vec<Extent>,
 }
 
@@ -110,17 +170,22 @@ pub fn chunks(size: u64) -> u64 {
 }
 
 /// Блоков под таблицу сумм.
-pub fn sum_blocks(size: u64) -> u64 {
-    (chunks(size) * 8).div_ceil(BLOCK as u64)
+pub fn sum_blocks(size: u64, wide: bool) -> u64 {
+    (chunks(size) * 8 * words(wide) as u64).div_ceil(BLOCK as u64)
 }
 
-/// Таблица сумм в том виде, в каком лежит на диске, и её хеш.
-pub fn sum_table(sums: &[u64]) -> (Vec<u8>, u64) {
+fn table_hash(id: u64, table: &[u8], by: Option<&Cipher>) -> u64 {
+    let at = At { block: id, birth: 0, file: 0, page: 0, level: TABLE_AT };
+    by.map_or_else(|| hash(table), |c| c.mac(&at, table))
+}
+
+/// Таблица сумм файла `id` в том виде, в каком лежит на диске, и её хеш.
+pub fn sum_table(id: u64, sums: &[u64], by: Option<&Cipher>) -> (Vec<u8>, u64) {
     let mut out = Vec::with_capacity((sums.len() * 8).next_multiple_of(BLOCK));
     for s in sums {
         out.extend_from_slice(&s.to_le_bytes());
     }
-    let h = hash(&out);
+    let h = table_hash(id, &out, by);
     out.resize(out.len().next_multiple_of(BLOCK), 0);
     (out, h)
 }
@@ -128,7 +193,7 @@ pub fn sum_table(sums: &[u64]) -> (Vec<u8>, u64) {
 impl File {
     /// Блоков всего: данные и суммы.
     pub fn blocks(&self) -> u64 {
-        data_blocks(self.size) + sum_blocks(self.size)
+        data_blocks(self.size) + sum_blocks(self.size, self.wide)
     }
 
     /// Где лежит блок файла `index`: блок диска и сколько блоков файла идут
@@ -143,10 +208,10 @@ impl File {
     }
 
     /// Разбирает таблицу сумм, прочитанную с диска.
-    pub fn parse_sums(&self, table: &[u8]) -> Result<Vec<u64>, Error> {
-        let want = usize::try_from(chunks(self.size) * 8).map_err(|_| Error::NoMemory)?;
+    pub fn parse_sums(&self, table: &[u8], by: Option<&Cipher>) -> Result<Vec<u64>, Error> {
+        let want = usize::try_from(chunks(self.size) * 8 * words(self.wide) as u64).map_err(|_| Error::NoMemory)?;
         let table = table.get(..want).ok_or(Error::Corrupt("sum table"))?;
-        if hash(table) != self.sums {
+        if by.is_some() != self.wide || table_hash(self.id, table, by) != self.sums {
             return Err(Error::Corrupt("sum table"));
         }
         let mut sums = Vec::new();
@@ -244,18 +309,32 @@ pub struct Unsealed {
     blocks: u64,
     slot: usize,
     next_id: u64,
+    cipher: Option<Cipher>,
 }
 
 impl Unsealed {
     pub fn seal(mut self) -> Plan {
-        let mut prev = self.prev;
+        let (mut prev, by) = (self.prev, self.cipher.as_ref());
         for ((_, data), link) in self.writes.iter_mut().zip(&mut self.links) {
-            record::seal(data, prev);
-            link.hash = hash(&data[..link.len as usize]);
+            match by {
+                None => {
+                    record::seal(data, prev);
+                    link.hash = hash(&data[..link.len as usize]);
+                }
+                Some(c) => {
+                    let (head, body) = data.split_at_mut(record::SEALED);
+                    record::seal(body, prev);
+                    let seal = c.seal(&record_at(*link), &mut [body]);
+                    head[..seal.len()].copy_from_slice(&seal);
+                    // Старую запись с этого же места вместо новой не подложить:
+                    // ссылка держит часть её метки.
+                    link.hash = to_words(&seal)[0];
+                }
+            }
             prev = Some(*link);
         }
         Plan {
-            superblock: superblock(self.blocks, self.generation, prev, self.next_id).into(),
+            superblock: superblock(self.blocks, self.generation, prev, self.next_id, by).into(),
             writes: self.writes,
             places: PLACES[self.slot],
             links: self.links,
@@ -278,11 +357,12 @@ impl Placed {
         space: &mut Space,
         mut items: impl Items,
         mut left: u64,
+        head: usize,
     ) -> Result<bool, Error> {
         let mut rest = record::Rest::default();
         loop {
             let max = (space.largest() as usize).saturating_mul(BLOCK);
-            let Some(mut data) = record::next(&mut items, &mut rest, &mut left, max)? else {
+            let Some(mut data) = record::next(&mut items, &mut rest, &mut left, max, head)? else {
                 return Ok(false);
             };
             let mut link = Link {
@@ -344,6 +424,7 @@ pub struct Store {
     stale: Vec<Link>,
     /// Байт записи каталога целиком.
     live: u64,
+    cipher: Option<Cipher>,
 }
 
 /// Путь внутри хранилища: части через `/`, без пустых, `.`, `..` и NUL.
@@ -362,7 +443,10 @@ fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
             check_new(&s.names, &path).map_err(bad)?;
             insert(&mut s.names, &mut s.live, &path, Node::Dir);
         }
-        Op::File(path, file) => {
+        Op::File(path, mut file) => {
+            if let Some(f) = Arc::get_mut(&mut file) {
+                f.wide = s.cipher.is_some();
+            }
             check_new(&s.names, &path).map_err(bad)?;
             if file.id > MAX_ID || file.size > MAX_FILE {
                 return Err(Error::Corrupt("file"));
@@ -475,20 +559,27 @@ fn rename(names: &mut Names<Node>, live: &mut u64, from: &str, to: &str) {
 }
 
 impl Store {
-    /// Размечает диск: пустое хранилище. Прежнее содержимое теряется.
-    pub fn format(disk: &mut impl Disk) -> Result<Self, Error> {
+    /// Размечает диск: пустое хранилище, с `cipher` — шифрованное. Прежнее
+    /// содержимое теряется.
+    pub fn format(disk: &mut impl Disk, cipher: Option<Cipher>) -> Result<Self, Error> {
         let blocks = disk.blocks().min(MAX_BLOCKS);
         if blocks < MIN_BLOCKS {
             return Err(Error::Invalid("the disk is too small"));
         }
-        let store = Self::empty(blocks);
+        let store = Self::empty(blocks, cipher);
         // Сначала стереть все места: прежний суперблок с большим поколением
         // не должен пережить новый.
         for at in PLACES.into_iter().flatten() {
             disk.write(at, &[0u8; BLOCK])?;
         }
         disk.flush()?;
-        let buf = superblock(store.blocks, store.generation, None, store.next_id);
+        let buf = superblock(
+            store.blocks,
+            store.generation,
+            None,
+            store.next_id,
+            store.cipher.as_ref(),
+        );
         for at in PLACES[store.slot] {
             disk.write(at, &buf)?;
         }
@@ -496,7 +587,7 @@ impl Store {
         Ok(store)
     }
 
-    fn empty(blocks: u64) -> Self {
+    fn empty(blocks: u64, cipher: Option<Cipher>) -> Self {
         let mut space = Space::new(FIRST, blocks);
         // Вторая пара суперблоков — посреди места данных.
         let _ = space.take(PLACES[0][1], 2);
@@ -518,7 +609,13 @@ impl Store {
             rewrite: false,
             stale: Vec::new(),
             live: 0,
+            cipher,
         }
+    }
+
+    /// Чем шифрован диск.
+    pub fn cipher(&self) -> Option<&Cipher> {
+        self.cipher.as_ref()
     }
 
     /// Последняя запись журнала из суперблока.
@@ -540,8 +637,12 @@ impl Store {
     /// другого назначения). Метка без целого суперблока — порча, а не чужой
     /// диск. Журнал новейшего состояния не читается — берётся прежнее
     /// ([`Store::rolled_back`]); ошибка чтения или нехватка памяти — ошибка,
-    /// а не повод откатиться.
-    pub fn mount(disk: &mut impl Disk) -> Result<Option<Self>, Error> {
+    /// а не повод откатиться. `cipher` открывает диск по виду печати и закрытому
+    /// ключу; `None` — [`NO_KEY`].
+    pub fn mount(
+        disk: &mut impl Disk,
+        cipher: impl Fn(u8, &[u8]) -> Option<Cipher>,
+    ) -> Result<Option<Self>, Error> {
         if disk.blocks() < MIN_BLOCKS {
             return Ok(None);
         }
@@ -556,7 +657,15 @@ impl Store {
             Rest::Damaged => return Err(Error::Corrupt("no valid superblock")),
         };
         for (i, (slot, h)) in heads.iter().enumerate() {
-            match Self::load(disk, h) {
+            let by = match h.guard {
+                0 => None,
+                id => Some(cipher(id, &h.keys).ok_or(NO_KEY)?),
+            };
+            if by.as_ref().is_some_and(|c| h.clone().stamped(|b| c.stamp(b)) != *h) {
+                last = Error::Corrupt("superblock stamp");
+                continue;
+            }
+            match Self::load(disk, h, by) {
                 Ok(mut s) => {
                     // Следующая фиксация — новее и испорченного.
                     s.generation = top.unwrap_or(h.generation);
@@ -570,12 +679,12 @@ impl Store {
         Err(last)
     }
 
-    fn load(disk: &mut impl Disk, h: &Head) -> Result<Self, Error> {
+    fn load(disk: &mut impl Disk, h: &Head, by: Option<Cipher>) -> Result<Self, Error> {
         let (generation, blocks) = (h.generation, h.blocks);
         if generation > MAX_ID || !(MIN_BLOCKS..=disk.blocks().min(MAX_BLOCKS)).contains(&blocks) {
             return Err(Error::Corrupt("superblock"));
         }
-        let mut s = Self::empty(blocks);
+        let mut s = Self::empty(blocks, by);
         s.generation = generation;
         // Цепочка — от новой записи к старой, изменения — в обратном порядке.
         // Записи не пересекаются, поэтому их сумма не больше диска: испорченная
@@ -587,7 +696,7 @@ impl Store {
             if total > blocks {
                 return Err(Error::Corrupt("journal chain"));
             }
-            let data = read_record(disk, blocks, link)?;
+            let data = read_record(disk, blocks, link, s.cipher.as_ref())?;
             next = record::previous(&data)?;
             s.chain.try_reserve(1).map_err(|_| Error::NoMemory)?;
             s.chain.push(link);
@@ -595,7 +704,7 @@ impl Store {
         s.chain.reverse();
         let mut part = Vec::new();
         for link in s.chain.clone() {
-            let data = read_record(disk, blocks, link)?;
+            let data = read_record(disk, blocks, link, s.cipher.as_ref())?;
             for op in record::ops(&data, &mut part)? {
                 replay(&mut s, op?)?;
             }
@@ -782,6 +891,7 @@ impl Store {
         mut file: File,
         replace: bool,
     ) -> Result<Arc<File>, Refused> {
+        file.wide = self.cipher.is_some();
         if file.size > MAX_FILE || draft.blocks() < file.blocks() {
             return Err(Refused::Path);
         }
@@ -903,14 +1013,15 @@ impl Store {
     /// записями мельче — под замком — дорого.
     fn place(&mut self, whole: bool) -> Result<Option<Placed>, Error> {
         let Self { names, ops, space, live, .. } = self;
+        let head = if self.cipher.is_some() { record::SEALED } else { 0 };
         let mut placed = Placed::default();
         let done = if whole {
             let mut walk = names.walk("", "").map_err(|_| Error::NoMemory)?;
             Walk::step(&mut walk);
-            placed.fill(space, walk, *live)
+            placed.fill(space, walk, *live, head)
         } else {
             let bytes = ops.iter().map(|o| o.item().len() as u64).sum();
-            placed.fill(space, ops.as_slice(), bytes)
+            placed.fill(space, ops.as_slice(), bytes, head)
         };
         // Неудачный план оставит здесь свои записи ([`Store::failed`]).
         let n = placed.links.len();
@@ -978,6 +1089,7 @@ impl Store {
             blocks: self.blocks,
             slot: 1 - self.slot,
             next_id: self.next_id,
+            cipher: self.cipher.clone(),
         }))
     }
 
@@ -1053,21 +1165,36 @@ impl Store {
     }
 }
 
-fn superblock(blocks: u64, generation: u64, last: Option<Link>, next_id: u64) -> [u8; BLOCK] {
-    let last = last.unwrap_or_default();
+fn superblock(
+    blocks: u64,
+    generation: u64,
+    last: Option<Link>,
+    next_id: u64,
+    by: Option<&Cipher>,
+) -> [u8; BLOCK] {
+    // Журнала ещё нет — и печати нет: ссылка в никуда читается без неё.
     let mut seal = [0u8; 32];
-    seal[..8].copy_from_slice(&last.hash.to_le_bytes());
-    seal[8..12].copy_from_slice(&last.len.to_le_bytes());
-    seal[NEXT_ID].copy_from_slice(&next_id.to_le_bytes());
+    if let Some(last) = last {
+        seal[..8].copy_from_slice(&last.hash.to_le_bytes());
+        seal[8..12].copy_from_slice(&last.len.to_le_bytes());
+        seal[NEXT_ID].copy_from_slice(&next_id.to_le_bytes());
+    }
+    let last = last.unwrap_or_default();
     let head = Head {
         role: ROLE,
         generation,
         blocks,
         block: last.start,
-        birth: generation,
+        birth: if last.len == 0 { 0 } else { generation },
         seal,
+        guard: by.map_or(0, |c| c.id()),
+        keys: by.map_or(Vec::new(), |c| c.keys()),
+        stamp: [0; 16],
     };
-    *head.encode()
+    match by {
+        Some(c) => *head.stamped(|b| c.stamp(b)).encode(),
+        None => *head.encode(),
+    }
 }
 
 fn write_plan(disk: &mut impl Disk, plan: &Plan) -> Result<(), Error> {
@@ -1086,7 +1213,12 @@ fn write_plan(disk: &mut impl Disk, plan: &Plan) -> Result<(), Error> {
     disk.flush()
 }
 
-fn read_record(disk: &mut impl Disk, blocks: u64, link: Link) -> Result<Vec<u8>, Error> {
+fn read_record(
+    disk: &mut impl Disk,
+    blocks: u64,
+    link: Link,
+    by: Option<&Cipher>,
+) -> Result<Vec<u8>, Error> {
     let end = link.start.checked_add(link.blocks());
     if link.len as usize > record::MAX_RECORD
         || link.start < FIRST
@@ -1103,9 +1235,21 @@ fn read_record(disk: &mut impl Disk, blocks: u64, link: Link) -> Result<Vec<u8>,
         disk.read(link.start + i as u64, &mut buf)?;
         b.copy_from_slice(&buf);
     }
+    if let Some(c) = by {
+        let (head, body) = data.split_at_mut_checked(record::SEALED).ok_or(BAD_RECORD)?;
+        let mut seal = Seal::default();
+        seal.copy_from_slice(&head[..size_of::<Seal>()]);
+        let blank = head[size_of::<Seal>()..].iter().all(|b| *b == 0);
+        if !blank || to_words(&seal)[0] != link.hash || !c.open(&record_at(link), &seal, &mut [body]) {
+            return Err(BAD_RECORD);
+        }
+        data.truncate(link.len as usize);
+        data.drain(..record::SEALED.min(data.len()));
+        return Ok(data);
+    }
     data.truncate(link.len as usize);
     if hash(&data) != link.hash {
-        return Err(Error::Corrupt("journal record"));
+        return Err(BAD_RECORD);
     }
     Ok(data)
 }
@@ -1133,7 +1277,7 @@ mod tests {
         let free = space.free();
         let mut placed = Placed::default();
         let items = || names.as_slice();
-        assert!(placed.fill(&mut space, items(), bytes).unwrap());
+        assert!(placed.fill(&mut space, items(), bytes, 0).unwrap());
         let used: u64 = placed.links.iter().map(Link::blocks).sum();
         assert_eq!(space.free() + used, free);
         let (mut back, mut part) = (Vec::new(), Vec::new());
@@ -1145,7 +1289,7 @@ mod tests {
         }
         assert!(back.into_iter().map(Result::unwrap).eq(names.iter().cloned()));
         let mut placed = Placed::default();
-        assert!(!placed.fill(&mut holes(3), items(), bytes).unwrap());
+        assert!(!placed.fill(&mut holes(3), items(), bytes, 0).unwrap());
     }
 
     /// Изменения в несколько блоков ложатся кусками в дыры по одному блоку.
@@ -1158,6 +1302,7 @@ mod tests {
             size: 1,
             mtime: 2,
             sums: 3,
+            wide: false,
             extents: extents.collect(),
         };
         let ops = [
@@ -1174,7 +1319,7 @@ mod tests {
             space.take(i * 2, 1).unwrap();
         }
         let mut placed = Placed::default();
-        assert!(placed.fill(&mut space, ops.as_slice(), bytes).unwrap());
+        assert!(placed.fill(&mut space, ops.as_slice(), bytes, 0).unwrap());
         let (mut back, mut part) = (Vec::new(), Vec::new());
         for ((_, data), link) in placed.writes.iter().zip(&placed.links) {
             assert_eq!(link.blocks(), 1);
@@ -1217,7 +1362,7 @@ mod tests {
     #[test]
     fn single_holes_do_not_stop_commits() {
         let mut d = Map(BTreeMap::new());
-        let mut s = Store::format(&mut d).unwrap();
+        let mut s = Store::format(&mut d, None).unwrap();
         for at in (FIRST..MIN_BLOCKS).step_by(2) {
             let _ = s.space.take(at, 1);
         }
@@ -1231,13 +1376,14 @@ mod tests {
                 size: 1400 * BLOCK as u64,
                 mtime: 1,
                 sums: 0,
+                wide: false,
                 extents: Vec::new(),
             };
             let name = alloc::format!("file-{i}");
             s.finish(&mut draft, &name, file, false).unwrap();
             s.rewrite = rewrite;
             assert!(s.commit(&mut d).unwrap());
-            let back = Store::mount(&mut d).unwrap().unwrap();
+            let back = Store::mount(&mut d, |_, _| None).unwrap().unwrap();
             assert!(!back.rolled_back());
             assert!(back.iter().eq(s.iter()));
         }

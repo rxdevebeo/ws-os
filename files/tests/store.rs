@@ -3,11 +3,14 @@
 //! открытые удалённые файлы, порча.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use wsos_cipher::{Cpu, Random, Secret};
+use wsos_store::Guard;
 use wsos_store::head::PLACES;
 use wsos_files::{
-    BLOCK, CHUNK, Disk, Draft, Error, File, MAX_PATH, MIN_BLOCKS, Node, Refused, Size, Store, chunks, data_blocks,
-    hash, sum_table,
+    At, BLOCK, Bulk, CHUNK, Cipher, Disk, Draft, Error, File, MAX_PATH, MIN_BLOCKS, NO_KEY, Node, ROLE, Refused, Seal,
+    Size, Store, chunk_at, chunks, data_blocks, from_words, hash, sum_table, to_words, words,
 };
 
 /// Сколько имён обходит перенос.
@@ -95,6 +98,75 @@ impl Disk for Mem {
     }
 }
 
+/// Те же проверки под шифром — набор `encrypted`, который включает этот файл.
+fn encrypted() -> bool {
+    module_path!().starts_with("encrypted")
+}
+
+struct Locked(Mutex<wsos_cipher::Cipher>);
+
+impl Bulk for Locked {
+    fn id(&self) -> u8 {
+        wsos_cipher::ID
+    }
+    fn keys(&self) -> Vec<u8> {
+        self.0.lock().unwrap().keys().to_vec()
+    }
+    fn stamp(&self, superblock: &[u8; BLOCK]) -> [u8; 16] {
+        self.0.lock().unwrap().stamp(superblock)
+    }
+    fn seal(&self, at: &At, data: &mut [&mut [u8]]) -> Seal {
+        self.0.lock().unwrap().seal_parts(at, data)
+    }
+    fn open(&self, at: &At, seal: &Seal, data: &mut [&mut [u8]]) -> bool {
+        self.0.lock().unwrap().open_parts(at, seal, data)
+    }
+    fn mac(&self, at: &At, data: &[u8]) -> u64 {
+        self.0.lock().unwrap().mac(at, data)
+    }
+}
+
+fn fill(out: &mut [u8]) -> Result<(), ()> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    for part in out.chunks_mut(8) {
+        part.copy_from_slice(&NEXT.fetch_add(1, Relaxed).to_le_bytes()[..part.len()]);
+    }
+    Ok(())
+}
+
+fn cpu() -> Cpu {
+    // SAFETY: в процессе xmm при вызове функции ничьи.
+    unsafe { Cpu::detect(|| {}) }
+}
+
+fn cipher(disk: Secret, keys: &[u8]) -> Option<Cipher> {
+    let random = Random { fill, copy_of: || 0 };
+    Some(Arc::new(Locked(Mutex::new(wsos_cipher::Cipher::new(cpu(), random, disk, keys)?))))
+}
+
+fn format_with(d: &mut Mem, encrypted: bool) -> Result<Store, Error> {
+    let disk = Secret::new([7; 32]);
+    let keys = wsos_cipher::wrap(cpu(), &MACHINE, ROLE, &disk, [1; 12]);
+    Store::format(d, encrypted.then(|| cipher(disk, &keys).unwrap()))
+}
+
+const MACHINE: [u8; 32] = [5; 32];
+
+fn format_disk(d: &mut Mem) -> Result<Store, Error> {
+    format_with(d, encrypted())
+}
+
+fn open_with(d: &mut Mem, machine: [u8; 32]) -> Result<Option<Store>, Error> {
+    Store::mount(d, |id, keys| {
+        assert_eq!(id, wsos_cipher::ID);
+        cipher(wsos_cipher::unwrap(cpu(), &machine, ROLE, keys)?, keys)
+    })
+}
+
+fn open_disk(d: &mut Mem) -> Result<Option<Store>, Error> {
+    open_with(d, MACHINE)
+}
+
 fn pattern(seed: u64, size: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..size)
@@ -110,10 +182,20 @@ fn pattern(seed: u64, size: usize) -> Vec<u8> {
 /// Пишет файл так, как это делает ядро: порциями, место — по ходу.
 fn store_file(s: &mut Store, d: &mut Mem, path: &str, data: &[u8]) -> Result<Arc<File>, String> {
     let mut draft = Draft::default();
-    let sums: Vec<u64> = data.chunks(CHUNK).map(hash).collect();
-    let (table, sums_hash) = sum_table(&sums);
+    let (id, by) = (s.new_id(), s.cipher().cloned());
     let mut body = data.to_vec();
     body.resize(data_blocks(data.len() as u64) as usize * BLOCK, 0);
+    let sums: Vec<u64> = match &by {
+        None => data.chunks(CHUNK).map(hash).collect(),
+        Some(c) => {
+            let seal = |(i, part): (usize, &mut [u8])| {
+                let mut pages: Vec<&mut [u8]> = part.chunks_mut(BLOCK).collect();
+                to_words(&c.seal(&chunk_at(id, i as u64), &mut pages))
+            };
+            body.chunks_mut(CHUNK).enumerate().flat_map(seal).collect()
+        }
+    };
+    let (table, sums_hash) = sum_table(id, &sums, by.as_ref());
     body.extend_from_slice(&table);
     for (i, b) in body.chunks(BLOCK).enumerate() {
         if draft.blocks() <= i as u64
@@ -129,10 +211,11 @@ fn store_file(s: &mut Store, d: &mut Mem, path: &str, data: &[u8]) -> Result<Arc
         }
     }
     let file = File {
-        id: s.new_id(),
+        id,
         size: data.len() as u64,
         mtime: 7,
         sums: sums_hash,
+        wide: by.is_some(),
         extents: Vec::new(),
     };
     s.finish(&mut draft, path, file, true).map_err(|e| {
@@ -141,16 +224,28 @@ fn store_file(s: &mut Store, d: &mut Mem, path: &str, data: &[u8]) -> Result<Arc
     })
 }
 
-fn read_file(d: &mut Mem, f: &File) -> Result<Vec<u8>, Error> {
+fn read_file(d: &mut Mem, f: &File, by: Option<&Cipher>) -> Result<Vec<u8>, Error> {
     let mut all = Vec::new();
     let mut buf = [0u8; BLOCK];
     for i in 0..f.blocks() {
         d.read(f.locate(i).unwrap().0, &mut buf)?;
         all.extend_from_slice(&buf);
     }
-    let sums = f.parse_sums(&all[f.sums_at() as usize * BLOCK..])?;
+    let sums = f.parse_sums(&all[f.sums_at() as usize * BLOCK..], by)?;
+    assert_eq!(sums.len(), chunks(f.size) as usize * words(f.wide));
+    if let Some(c) = by {
+        all.truncate(f.sums_at() as usize * BLOCK);
+        for (i, (part, seal)) in all.chunks_mut(CHUNK).zip(sums.chunks(4)).enumerate() {
+            let mut pages: Vec<&mut [u8]> = part.chunks_mut(BLOCK).collect();
+            if !c.open(&chunk_at(f.id, i as u64), &from_words(seal).unwrap(), &mut pages) {
+                return Err(Error::Corrupt("data"));
+            }
+        }
+        assert!(all[f.size as usize..].iter().all(|b| *b == 0));
+        all.truncate(f.size as usize);
+        return Ok(all);
+    }
     all.truncate(f.size as usize);
-    assert_eq!(sums.len() as u64, chunks(f.size));
     for (c, want) in all.chunks(CHUNK).zip(&sums) {
         if hash(c) != *want {
             return Err(Error::Corrupt("data"));
@@ -166,7 +261,7 @@ fn contents(s: &Store, d: &mut Mem) -> Model {
         .map(|(p, n)| {
             let v = match n {
                 Node::Dir => None,
-                Node::File(f) => Some(read_file(d, f).unwrap()),
+                Node::File(f) => Some(read_file(d, f, s.cipher()).unwrap()),
             };
             (p.to_string(), v)
         })
@@ -174,14 +269,14 @@ fn contents(s: &Store, d: &mut Mem) -> Model {
 }
 
 fn mount(d: &mut Mem) -> Store {
-    Store::mount(d).unwrap().expect("no store")
+    open_disk(d).unwrap().expect("no store")
 }
 
 #[test]
 fn files_survive_a_remount() {
     let mut d = Mem::new(MIN_BLOCKS + 4096);
-    let mut s = Store::format(&mut d).unwrap();
-    assert!(Store::mount(&mut Mem::new(MIN_BLOCKS)).unwrap().is_none());
+    let mut s = format_disk(&mut d).unwrap();
+    assert!(open_disk(&mut Mem::new(MIN_BLOCKS)).unwrap().is_none());
     s.mkdir("up").unwrap();
     s.mkdir("up/2026").unwrap();
     let sizes = [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, CHUNK, CHUNK + 1, 5 * CHUNK + 17];
@@ -212,7 +307,7 @@ fn files_survive_a_remount() {
 #[test]
 fn names_follow_the_rules() {
     let mut d = Mem::new(MIN_BLOCKS + 1024);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     for bad in ["", "/a", "a/", "a//b", ".", "a/..", "a\0b"] {
         assert_eq!(s.mkdir(bad), Err(Refused::Path), "{bad:?}");
     }
@@ -252,7 +347,7 @@ fn names_follow_the_rules() {
 #[test]
 fn queued_names_are_counted_until_planned() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("app").unwrap();
     s.mkdir("app/dir").unwrap();
     s.mkdir("app/dir/one").unwrap();
@@ -273,7 +368,7 @@ fn queued_names_are_counted_until_planned() {
 #[test]
 fn a_large_directory_moves_at_once() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     for p in ["app", "app/old", "app/in", "app/old/sub"] {
         s.mkdir(p).unwrap();
     }
@@ -309,7 +404,7 @@ fn a_large_directory_moves_at_once() {
 #[test]
 fn replaced_name_keeps_the_rules() {
     let mut d = Mem::new(MIN_BLOCKS + 1024);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     for dir in ["a", "b", "b/in"] {
         s.mkdir(dir).unwrap();
     }
@@ -336,7 +431,7 @@ fn replaced_name_keeps_the_rules() {
 #[test]
 fn listing_skips_what_is_deeper() {
     let mut d = Mem::new(MIN_BLOCKS + 1024);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     for dir in ["r", "r/a", "r/a/x", "r/a/x/y", "r/a-b", "r/a.txt", "r/a0", "r-2", "r/z"] {
         s.mkdir(dir).unwrap();
     }
@@ -356,7 +451,7 @@ fn listing_skips_what_is_deeper() {
 #[test]
 fn removed_file_keeps_its_blocks_until_closed_and_committed() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     // Двум таким файлам места не хватит.
     let data = pattern(1, (s.free() as usize * 3 / 5) * BLOCK);
     let empty = s.free();
@@ -368,7 +463,7 @@ fn removed_file_keeps_its_blocks_until_closed_and_committed() {
     s.commit(&mut d).unwrap();
     // Зафиксировано, но файл ещё читают.
     assert!(store_file(&mut s, &mut d, "g", &data).is_err());
-    assert_eq!(read_file(&mut d, &open).unwrap(), data);
+    assert_eq!(read_file(&mut d, &open, s.cipher()).unwrap(), data);
     drop(open);
     s.reap();
     // Не читают, но на состояние до удаления можно откатиться: место
@@ -394,7 +489,7 @@ fn removed_file_keeps_its_blocks_until_closed_and_committed() {
 #[test]
 fn full_disk_refuses_and_still_deletes() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     let mut n = 0;
     while store_file(&mut s, &mut d, &format!("f{n}"), &pattern(n, 9 * BLOCK)).is_ok() {
         n += 1;
@@ -413,7 +508,7 @@ fn full_disk_refuses_and_still_deletes() {
 #[test]
 fn full_disk_survives_any_number_of_commits() {
     let mut d = Mem::new(MIN_BLOCKS + 2048);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("a").unwrap();
     store_file(&mut s, &mut d, "last", &pattern(1, 100)).unwrap();
     s.commit(&mut d).unwrap();
@@ -447,7 +542,7 @@ fn full_disk_survives_any_number_of_commits() {
 #[test]
 fn journal_is_rewritten_and_does_not_grow() {
     let mut d = Mem::new(MIN_BLOCKS + 2048);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("keep").unwrap();
     store_file(&mut s, &mut d, "keep/me", &pattern(3, 2 * CHUNK)).unwrap();
     s.commit(&mut d).unwrap();
@@ -468,7 +563,7 @@ fn journal_is_rewritten_and_does_not_grow() {
 #[test]
 fn large_catalogue_takes_several_records() {
     let mut d = Mem::new(MIN_BLOCKS + 8192);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     for i in 0..6000 {
         s.mkdir(&format!("{i}-{}", "x".repeat(100))).unwrap();
     }
@@ -479,7 +574,7 @@ fn large_catalogue_takes_several_records() {
 #[test]
 fn disk_growth() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     let size = s.free() as usize * 3 / 5;
     store_file(&mut s, &mut d, "a", &pattern(1, size * BLOCK)).unwrap();
     s.commit(&mut d).unwrap();
@@ -530,7 +625,7 @@ const STEPS: u64 = 9;
 #[test]
 fn crash_at_every_write() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     let mut before = contents(&s, &mut d);
     let mut checked = 0;
     for step in 0..STEPS {
@@ -572,7 +667,7 @@ fn crash_at_every_write() {
 #[test]
 fn changes_while_a_plan_is_written() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     let size = s.free() as usize / 2 * BLOCK;
     store_file(&mut s, &mut d, "a", &pattern(1, size)).unwrap();
     s.commit(&mut d).unwrap();
@@ -598,7 +693,7 @@ fn changes_while_a_plan_is_written() {
 #[test]
 fn corruption_is_noticed() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     let mut before = Model::new();
     for step in 0..STEPS {
         before = contents(&s, &mut d);
@@ -610,7 +705,7 @@ fn corruption_is_noticed() {
     for &block in &written {
         let mut bad = d.clone();
         bad.stable.get_mut(&block).unwrap()[33] ^= 0x40;
-        let Ok(Some(m)) = Store::mount(&mut bad) else {
+        let Ok(Some(m)) = open_disk(&mut bad) else {
             refused += 1;
             continue;
         };
@@ -623,7 +718,7 @@ fn corruption_is_noticed() {
         );
         for (p, n) in m.iter() {
             if let Node::File(f) = n {
-                match read_file(&mut bad, f) {
+                match read_file(&mut bad, f, m.cipher()) {
                     Ok(data) => assert_eq!(Some(&data), want[&p].as_ref(), "{p}"),
                     Err(_) => unread += 1,
                 }
@@ -638,7 +733,7 @@ fn corruption_is_noticed() {
 #[test]
 fn file_numbers_are_never_repeated() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     store_file(&mut s, &mut d, "old", &pattern(1, 100)).unwrap();
     let last = store_file(&mut s, &mut d, "last", &pattern(2, 100)).unwrap().id;
     s.commit(&mut d).unwrap();
@@ -656,7 +751,7 @@ fn file_numbers_are_never_repeated() {
 #[test]
 fn an_unread_superblock_has_a_copy() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("a").unwrap();
     s.commit(&mut d).unwrap();
     for at in PLACES.into_iter().flatten() {
@@ -665,7 +760,7 @@ fn an_unread_superblock_has_a_copy() {
     }
     for slot in PLACES {
         d.unread = slot.into();
-        assert_eq!(Store::mount(&mut d).err(), Some(Error::Io));
+        assert_eq!(open_disk(&mut d).err(), Some(Error::Io));
     }
 }
 
@@ -674,18 +769,18 @@ fn an_unread_superblock_has_a_copy() {
 #[test]
 fn damaged_superblocks_are_not_a_foreign_disk() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("a").unwrap();
     s.commit(&mut d).unwrap();
     for at in PLACES.into_iter().flatten() {
         d.stable.get_mut(&at).unwrap()[20] ^= 1;
     }
-    let r = Store::mount(&mut d).map(|s| s.is_some());
+    let r = open_disk(&mut d).map(|s| s.is_some());
     assert_eq!(r, Err(Error::Corrupt("no valid superblock")));
     for at in PLACES.into_iter().flatten() {
         d.stable.insert(at, [7; BLOCK]);
     }
-    assert!(Store::mount(&mut d).unwrap().is_none());
+    assert!(open_disk(&mut d).unwrap().is_none());
 }
 
 /// Журнал новейшего состояния испорчен: монтируется прежнее, его файлы целы,
@@ -693,7 +788,7 @@ fn damaged_superblocks_are_not_a_foreign_disk() {
 #[test]
 fn damaged_newest_state_rolls_back() {
     let mut d = Mem::new(MIN_BLOCKS);
-    let mut s = Store::format(&mut d).unwrap();
+    let mut s = format_disk(&mut d).unwrap();
     s.mkdir("a").unwrap();
     store_file(&mut s, &mut d, "a/old", &pattern(1, 3 * CHUNK)).unwrap();
     s.commit(&mut d).unwrap();
@@ -718,4 +813,43 @@ fn damaged_newest_state_rolls_back() {
     assert!(!again.rolled_back());
     assert_eq!(contents(&again, &mut d), contents(&m, &mut d));
     assert_eq!(contents(&again, &mut d)["a/old"], old["a/old"]);
+}
+
+/// На шифрованном диске нет ни имён, ни содержимого, чужой ключ его не
+/// открывает, а подмена любого блока видна.
+#[test]
+fn a_taken_disk_says_nothing() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = format_with(&mut d, true).unwrap();
+    s.mkdir("customers-of-the-shop").unwrap();
+    let data = b"card holder: a very secret line ".repeat(5000);
+    store_file(&mut s, &mut d, "customers-of-the-shop/list", &data).unwrap();
+    s.commit(&mut d).unwrap();
+    let old = d.clone();
+    store_file(&mut s, &mut d, "customers-of-the-shop/list", &pattern(3, 100)).unwrap();
+    s.commit(&mut d).unwrap();
+    for text in [&b"customers-of"[..], b"secret line"] {
+        assert!(!d.stable.values().any(|b| b.windows(text.len()).any(|w| w == text)));
+    }
+    assert_eq!(open_with(&mut d, [6; 32]).err(), Some(NO_KEY));
+    let want = contents(&s, &mut d);
+    for (&at, block) in &d.stable {
+        let mut changed = vec![*block; 2];
+        changed[0][200] ^= 1;
+        // Прежнее содержимое того же места.
+        changed[1] = old.stable.get(&at).copied().unwrap_or([0; BLOCK]);
+        for b in changed.into_iter().filter(|b| b != block) {
+            let mut bad = d.clone();
+            bad.stable.insert(at, b);
+            let Ok(Some(m)) = open_disk(&mut bad) else { continue };
+            // Свежее состояние или честный откат; чтение — правда или ошибка.
+            for (path, node) in m.iter() {
+                let Node::File(f) = node else { continue };
+                if let Ok(got) = read_file(&mut bad, f, m.cipher()) {
+                    let same = want[&path].as_ref() == Some(&got);
+                    assert!(same && !m.rolled_back() || got == data && m.rolled_back(), "block {at}");
+                }
+            }
+        }
+    }
 }

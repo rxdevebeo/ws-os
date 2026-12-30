@@ -89,7 +89,7 @@ fn outer(cpu: Cpu, machine: &[u8; 32], role: u8) -> Key {
 pub fn wrap(cpu: Cpu, machine: &[u8; 32], role: u8, disk: &Secret, nonce: [u8; 12]) -> Vec<u8> {
     let mut body = Zeroizing::new([0u8; 128]);
     body[..32].copy_from_slice(&disk[..]);
-    let tag = outer(cpu, machine, role).seal(cpu, &nonce, &[], &mut body[..]);
+    let tag = outer(cpu, machine, role).seal(cpu, &nonce, &[], &mut [&mut body[..]]);
     let mut out = Vec::with_capacity(WRAP);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&body[..]);
@@ -103,7 +103,7 @@ pub fn unwrap(cpu: Cpu, machine: &[u8; 32], role: u8, wrapped: &[u8]) -> Option<
     let (body, tag) = rest.split_last_chunk::<16>()?;
     let mut open = Zeroizing::new([0u8; 128]);
     open.copy_from_slice(body);
-    outer(cpu, machine, role).open(cpu, nonce, &[], &mut open[..], tag).ok()?;
+    outer(cpu, machine, role).open(cpu, nonce, &[], &mut [&mut open[..]], tag).ok()?;
     let mut key = Secret::default();
     key.copy_from_slice(&open[..32]);
     Some(key)
@@ -214,6 +214,35 @@ impl Guard for Cipher {
     }
 
     fn seal(&mut self, at: &At, data: &mut Block) -> Seal {
+        self.seal_parts(at, &mut [data])
+    }
+
+    fn open(&self, at: &At, seal: &Seal, data: &mut Block) -> bool {
+        self.open_parts(at, seal, &mut [data])
+    }
+
+    fn keys(&self) -> &[u8] {
+        &self.keys
+    }
+
+    fn stamp(&self, superblock: &Block) -> [u8; 16] {
+        let mut out = [0; 16];
+        out.copy_from_slice(&derive(&self.stamp, &[superblock])[..16]);
+        out
+    }
+}
+
+impl Cipher {
+    /// Печать без шифра: 64 бита. Подбирать их можно только перезагрузками.
+    pub fn mac(&self, at: &At, data: &[u8]) -> u64 {
+        let all = derive(&self.stamp, &[b"wsos-disk-mac", &place(at), data]);
+        let mut w = [0; 8];
+        w.copy_from_slice(&all[..8]);
+        u64::from_le_bytes(w)
+    }
+
+    /// Шифрует одно сообщение из частей, кратных 128 байтам.
+    pub fn seal_parts(&mut self, at: &At, data: &mut [&mut [u8]]) -> Seal {
         let copy_of = (self.random.copy_of)();
         if copy_of != self.copy_of || self.count >= EPOCH_WRITES {
             self.renew(copy_of);
@@ -228,7 +257,8 @@ impl Guard for Cipher {
         s
     }
 
-    fn open(&self, at: &At, seal: &Seal, data: &mut Block) -> bool {
+    /// Обратно; `false` — печать не сошлась, данные не тронуты.
+    pub fn open_parts(&self, at: &At, seal: &Seal, data: &mut [&mut [u8]]) -> bool {
         let part = |i: usize| {
             let mut b = [0; 8];
             b.copy_from_slice(&seal[i..i + 8]);
@@ -253,15 +283,5 @@ impl Guard for Cipher {
             keep(&mut before, e);
         }
         ok
-    }
-
-    fn keys(&self) -> &[u8] {
-        &self.keys
-    }
-
-    fn stamp(&self, superblock: &Block) -> [u8; 16] {
-        let mut out = [0; 16];
-        out.copy_from_slice(&derive(&self.stamp, &[superblock])[..16]);
-        out
     }
 }
