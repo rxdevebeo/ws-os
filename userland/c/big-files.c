@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,41 @@ static void same(int fd, long from, long to, int seed) {
         CHECK(pread(fd, buf, PIECE, at) == PIECE);
         for (long i = 0; i < PIECE; i += 512) CHECK(*(long *)(buf + i) == (seed < 0 ? 0 : at + i + seed));
     }
+}
+
+/* Отображение появляется и уходит посреди усечения, а фиксация идёт: ни один
+   кадр не теряется (tmpfs_bytes сверяет tools/test-big-files.sh). */
+#define LEAF (2L << 20)
+#define LEAVES 64
+
+static void *mapper(void *arg) {
+    int fd = *(int *)arg;
+    while (!stop) {
+        char *map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(map != MAP_FAILED && !munmap(map, 4096));
+        sched_yield();
+    }
+    return 0;
+}
+
+static void *committer(void *arg) {
+    while (!stop) CHECK(!fsync(*(int *)arg));
+    return 0;
+}
+
+static void race(int fd, int seconds) {
+    pthread_t one, two;
+    stop = 0;
+    CHECK(!pthread_create(&one, 0, mapper, &fd) && !pthread_create(&two, 0, committer, &fd));
+    long until = now_us() + seconds * 1000000L, n = 0;
+    for (; now_us() < until; n++) {
+        for (long at = 0; at < LEAVES * LEAF; at += LEAF) CHECK(pwrite(fd, buf, 8 * 4096, at) == 8 * 4096);
+        CHECK(!ftruncate(fd, 0));
+    }
+    stop = 1;
+    CHECK(!pthread_join(one, 0) && !pthread_join(two, 0));
+    CHECK(!fsync(fd));
+    printf("race: %ld truncations\n", n);
 }
 
 static void timed(const char *what, int r, long t) {
@@ -155,6 +191,8 @@ int main(int argc, char **argv) {
     }
     stop = 1;
     CHECK(!pthread_join(one, 0) && !pthread_join(two, 0));
+    race(fd, 20);
+    CHECK(!close(fd) && !unlink(a));
     printf("done\n");
     return 0;
 }

@@ -487,12 +487,15 @@ impl Pages {
         self.tail = 0;
         if !mapped {
             // Кадры и дальше прежнего конца: их оставило отображение, снятое
-            // при снимке.
-            if self.past_end() && self.leaves.last().is_some_and(|&l| l != 0) {
+            // при снимке. Дыра в каталоге ничего не говорит о листьях до неё:
+            // отображение могло появиться и уйти посреди усечения.
+            let whole = from.div_ceil(LEAF_ENTRIES) as usize;
+            let mut past = self.leaves.iter().skip(whole);
+            if past.any(|&leaf| leaf != 0) {
                 self.tail = self.leaves.len() as u64 * LEAF_ENTRIES;
                 return true;
             }
-            self.leaves.truncate(from.div_ceil(LEAF_ENTRIES) as usize);
+            self.leaves.truncate(whole);
             self.leaves.shrink_to_fit();
         }
         false

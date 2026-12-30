@@ -560,7 +560,8 @@ impl FdTable {
         }
     }
 
-    /// Готовит слот `i` под `file`: место в таблице и запись на кучу процесса.
+    /// Готовит слот `i` под `file`: место в таблице и запись на кучу процесса
+    /// вместо записи за прежний файл слота. После успеха слот занимают.
     fn reserve(&mut self, i: usize, file: &OpenFile) -> Result<(), i64> {
         if i >= self.fds.len() {
             let extra = i + 1 - self.fds.len();
@@ -571,6 +572,9 @@ impl FdTable {
         }
         let bytes = Self::cost(i, file);
         let Some(heap) = self.heap.as_ref().filter(|_| bytes > 0) else {
+            if let Some(c) = self.charges.get_mut(i) {
+                *c = None;
+            }
             return Ok(());
         };
         let charge = heap.charge(bytes as u64).ok_or(-ENOMEM)?;

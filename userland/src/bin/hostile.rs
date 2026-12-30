@@ -1603,7 +1603,49 @@ fn maps_memory() -> ! {
     }
     let fd = open();
     check(fd >= 0, b"the heap is returned after munmap");
+    close(fd as usize);
+    replaced_paths(&mut || until_error(fds.len(), |i| {
+        let fd = open();
+        if fd >= 0 {
+            fds[i] = fd as usize;
+        }
+        fd
+    }).0, opened);
     exit(0)
+}
+
+/// `dup2` поверх дескриптора с длинным путём возвращает кучу за этот путь.
+/// `fill` открывает файлы до предела кучи и говорит, сколько их вышло.
+fn replaced_paths(fill: &mut dyn FnMut() -> usize, before: usize) {
+    const SYS_DUP2: usize = 33;
+    const SYS_MKDIR: usize = 83;
+    const PART: usize = 250;
+    const SLOTS: core::ops::Range<usize> = 100..900;
+    // `/tmp`, каталоги по 250 букв и файл в последнем.
+    let mut name = [0u8; 4096];
+    name[..4].copy_from_slice(b"/tmp");
+    let mut n = 4;
+    for _ in 0..14 {
+        name[n] = b'/';
+        name[n + 1..n + 1 + PART].fill(b'd');
+        n += 1 + PART;
+        // SAFETY: путь — строка с нулём в конце.
+        let r = unsafe { syscall3(SYS_MKDIR, name.as_ptr() as usize, 0o700, 0) };
+        check(r == 0, b"mkdir of a long path");
+    }
+    name[n..n + 2].copy_from_slice(b"/f");
+    // SAFETY: как выше; O_RDWR | O_CREAT.
+    let long = unsafe { syscall3(SYS_OPEN, name.as_ptr() as usize, 0o102, 0o600) };
+    check(long >= 0, b"open a long path");
+    for from in [long as usize, 1] {
+        for slot in SLOTS {
+            // SAFETY: дескрипторы свои, памяти вызов не трогает.
+            let r = unsafe { syscall3(SYS_DUP2, from, slot, 0) };
+            check(r == slot as isize, b"dup2");
+        }
+    }
+    // 800 путей по 3,5 КиБ — почти 3 МиБ из 8: четыре текста из дюжины.
+    check(fill() + 1 >= before, b"the heap of replaced paths is returned");
 }
 
 /// Аудит 22 декабря 2026, В-2: `poll` с 1024 записями одного epoll обходил
