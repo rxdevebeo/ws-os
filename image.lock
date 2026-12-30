@@ -1,17 +1,17 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock 6d15b60fa1a423c6b07c6f9ccfb5eeecb3593758fc22e55b454fa4c82bcebd84 packages 188
+cargo-lock b5d87dd9ea6a83dfc7ef3c5048fce32ca306017dfa0d6973d551691784eb1d5c packages 188
 cargo-lock-tls-rs 06aabce72506ccabcbd700a4115c9970cdd8b754893c4e525507d1b3f3fd7563 packages 37
 vendor bootloader 0.11.17 f3ac75aed884d50e856825d5a58a2ff3e4a333d4f4460b8a022fb30f76047886
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
 vendor smoltcp 0.14.0 3cd01e8e5ab27e7a2fadccd2a79685b7eb67e603f62afbfbaf66b346f9461e5b
 vendor sunset-async 0.6.0 b134d6f19eaaffc2f5e110bf5cec35d9ba450537b0a6c409010cb4df21b18929
-vendor sunset 0.6.0 55954bc714bc842e9cde0c95ae29175f6156f90d3aaf0538516b2e32c4f6be77
+vendor sunset 0.6.0 ed62056ebc736cd53c3f254cd96992dba7eb3c3083bed9e00aec4523a41a3d9d
 vendor virtio-drivers 0.13.0 dc5f506d8196b2399031ee89503bf00aec2fc461b9c20c790dd07b2fbc690e9b
 bootloader 0.11.17
 bun 1.4.5 9b6bdba1fa0914b6adfe48e4438212e2c106d9199b77ba642a9b8a3968a49a59
-alpine-v3.24 musl 1.2.6-r3 e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da
+alpine-v3.24 musl 1.2.6-r5 68a66da8e260dfc2b9e9e79ca7dc27a86761f2ef37ce528691e4f703fd8b004a
 alpine-v3.24 libgcc 15.2.0-r5 393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637
 alpine-v3.24 libstdc++ 15.2.0-r5 14c987b556f5385a5db18376e788c75f37d85321b8dc1920d926ea7daac1d6f6
 bun-glibc 1.4.5 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
@@ -112,7 +112,7 @@ alpine-v3.24 sqlite-libs 3.54.1-r1 62a785ac27234323eff314f85dde8ab5f90b5a85874d7
 alpine-v3.24 xz-libs 5.8.5-r0 5cd1ac132a17db86562fa5858331739d54e07186981595dd7e878e25f9f7af2c
 alpine-v3.24 zlib 1.4-r0 7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb
 alpine-v3.24 zstd-libs 1.6.0-r1 69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab
-alpine-v3.24 musl-dev 1.2.6-r3 310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9
+alpine-v3.24 musl-dev 1.2.6-r5 4e328d5efa22ae7826d08fa7f81fb799c5c5c2a9e64c4a408c537552dbd563e6
 alpine-v3.24 tzdata 2026f-r0 f41a4a5913372a3694f157825f5133fe32743e679ed8476f258c984e13113602
 windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/glibc/libc6-dev_2.41-12%2Bdeb13u6_amd64.deb 42cd121817d11f30cf61dde1c7697a7e011264f41f349aef184b221e73190dd1
 windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628
@@ -133,7 +133,7 @@ app /app/dns-probe.js f871b51120ca87deae643957190f99be8f0a33e31f637326b6c3fdfab1
 app /app/doors.js 1878212ace4393db1051eff3ae98c1c6f9af821c005a66b023a0f4403942f238
 app /app/files-owner.js d6a6bfc09cbfe4033affbdef47d6ea2f5a6bbdaa4c5eaf4e07dab2ca6b1382fd
 app /app/files.js 776d7ce2ba4433b24f2906d8f974c7a363436092526264a1bb6742f69e475ab5
-app /app/filestore.js 99629b9bcf58ef5b6b4892f3e5233dae239a41124869ec4425caa6ec9fb01aad
+app /app/filestore.js b4a8f1571771487cedac85eccd62ffa01515b27fb7774bd5f94758e9d0a2d656
 app /app/gc-stress.js 8b0433d163f148465014116fa4d3855004d3bf7d094717777f9f6f2a3d61b043
 app /app/ipv6.js de9bb4a0c1d8032600817f92789df6e5482a96dd6f909953eb09d18705f2d6de
 app /app/isolation-victim.js 7cfb0cecdfedb2adfadeeb253354fd7f15397bcb77a2378446cb5ce6f74d5d56
@@ -181,10 +181,10 @@ app /app/volume.js fa18439d07f8357d0392fd4e798d4e251764a78f4f5e32ecba984cc8e476c
 app /app/wipe.js 982dda4d4c89c6bc29641eef9883776b90cb2a57147add67a545a4782d222f73
 pins tools/fetch-bun-glibc.sh 4080c5833e2ae0746f3259b44e35022d49f1b3d2524e74b4711013d27c7b1dbc archives 1
 pins tools/fetch-frankenphp.sh bf23f9530fbf0bbf5cbd85b221982d2435109eb16963b9739424c42496dbda1b archives 4
-pins tools/fetch-musl.sh f478ba8517d8f13aa91205be502089b29b9dce4be8e4359ca8446aae26bacbeb archives 4
+pins tools/fetch-musl.sh d65e7888821a31ca7395756eaddf93a97e42645068179799ef6a99346f0008f3 archives 4
 pins tools/fetch-native.sh de2e8752e5cfe4ccacf5ce21d6aa9922028dcc57c82d05725efab3a7e18977c4 archives 6
 pins tools/fetch-node.sh 1e22027633cd4aca87becc39e07ee3b45131fb5357b44aa2a84cfb9669a43157 archives 14
-pins tools/fetch-php.sh ff39fbee3ccb730037f08f98c80ead5a106aa219c146eabc46dc251f40077505 archives 84
+pins tools/fetch-php.sh e1b906171d4637e62dee3de448174faeb62c049db72f2cc0c78ccf1afaefb2f8 archives 84
 pins tools/go-rootfs.sh 52580fb2cbb798e54cb97292f14656190f407e70c4b579850f57e1fd90b26bff archives 3
 pins tools/mariadb-rootfs.sh a3bb39b109582b5a8c162305cc415012099d20fd19c7e03f062756306f55905f archives 1
 pins tools/php/bookstack.sh eea5519a33754c2ba45570df625bed827b31f3000a9159981ff6413bdb2fd764 archives 2

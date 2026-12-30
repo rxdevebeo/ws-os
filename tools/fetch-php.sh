@@ -100,7 +100,7 @@ PHP_LIBRARIES=(
 )
 # Заголовки для своего расширения (tools/php-ext.sh); в образ не попадают.
 PHP_HEADERS=("php84-dev 8.4.29-r0 e1f76c4c70974c55c3797e08766f2bc3fa771db593ed5e6992d84d66d9d72701")
-MUSL_HEADERS=("musl-dev 1.2.6-r3 310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9")
+MUSL_HEADERS=("musl-dev 1.2.6-r5 4e328d5efa22ae7826d08fa7f81fb799c5c5c2a9e64c4a408c537552dbd563e6")
 [[ ${1:-} == --print-pins ]] && {
     for p in "${PHP_PACKAGES[@]}" "${PHP_HEADERS[@]}"; do echo "alpine-$ALPINE-community $p"; done
     for p in "${PHP_LIBRARIES[@]}" "${MUSL_HEADERS[@]}"; do echo "alpine-$ALPINE $p"; done
