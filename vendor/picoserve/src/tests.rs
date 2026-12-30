@@ -829,6 +829,37 @@ async fn upgrade_with_request_body() {
     }
 }
 
+/// WSOS: the raw answer to `head`.
+async fn raw_answer(head: &str) -> String {
+    let app = Router::new().route("/", routing::get(async || "Hello"));
+    let (mut client, server) = TestSocket::pipe_pair();
+    let mut http_buffer = [0; 2048];
+    client.tx.write_all(head.as_bytes()).await.unwrap();
+    let server = Server::new_tokio(&app, &TEST_CONFIG, &mut http_buffer).serve(server);
+    drop(client.tx);
+    let _ = tokio::time::timeout(Duration::from_secs(1), server).await.unwrap();
+    String::from_utf8(client.rx.read_all().await).unwrap()
+}
+
+/// WSOS: a folded line and a name that is not a token are refused.
+#[tokio::test]
+async fn header_names_are_tokens() {
+    let good = raw_answer("GET / HTTP/1.1\r\nHost: a\r\nX_y.z:1\r\n\r\n").await;
+    assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+    for line in [
+        " Content-Length: 5",
+        "\tHost: b",
+        "Content-Length : 0",
+        ": 1",
+        "Ho st: b",
+        " ",
+        "\t",
+    ] {
+        let answer = raw_answer(&format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n\r\n")).await;
+        assert!(!answer.starts_with("HTTP/1.1 200"), "{line:?}: {answer}");
+    }
+}
+
 #[tokio::test]
 async fn huge_request() {
     struct ReadBody {

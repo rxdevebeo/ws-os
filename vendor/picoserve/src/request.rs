@@ -841,6 +841,14 @@ fn body_length<E>(headers: Headers<'_>) -> Result<usize, ReadError<E>> {
     Ok(length.unwrap_or(0))
 }
 
+/// WSOS: a field name (RFC 9110 §5.6.2).
+fn is_token(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
 pub(crate) struct RequestIsPending(());
 
 pub(crate) struct Reader<'a, R: Read> {
@@ -978,14 +986,20 @@ impl<'a, R: Read> Reader<'a, R> {
             let line = self.read_line().await?;
 
             // Then check that the line is not empty
-            if line.as_ref().iter().all(u8::is_ascii_whitespace) {
+            // WSOS: only an empty line ends the headers, a line of spaces does not.
+            if matches!(line.as_ref(), b"" | b"\r") {
                 break line.range.start;
             }
 
             // Then verify that the header is valid
-            // TODO - more thorough verification
-            if !line.as_ref().contains(&b':') {
-                return Err(ReadError::HeaderDoesNotContainColon);
+            // WSOS: the name is a token right before the colon (RFC 9112 §5.1). A line that
+            // starts with a space continues the previous one (§5.2) for some proxies, and here
+            // it was a field of its own: `Content-Length` or `Host` hidden from the proxy.
+            let line = line.as_ref();
+            match line.iter().position(|&b| b == b':').map(|at| &line[..at]) {
+                None => return Err(ReadError::HeaderDoesNotContainColon),
+                Some(name) if !is_token(name) => return Err(ReadError::BadHeaders),
+                Some(_) => {}
             }
         };
 
