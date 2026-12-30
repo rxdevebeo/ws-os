@@ -528,6 +528,7 @@ with a TPM run `ssh HOST vault recover < spare.txt`.
    the server restarts. It refuses when the program has files in `/db`, also when
    they appear during the upload; `--replace` deletes them. When the disk is too full
    to change all the names at once, the old files stay: delete some of them first.
+   An archive that has the same file twice is refused.
    Files keep their modification time, to the second.
    `files import` skips a file that has the same size and time as the one in the
    archive. To repair a damaged file, delete it before the import.

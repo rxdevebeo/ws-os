@@ -180,6 +180,24 @@ with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
 EOF
     out=$(restore --replace --area other <"$work/dots.tar" 2>&1) && fail "путь с .. загружен: $out"
     [[ $out == *"not a plain path"* ]] || fail "путь с ..: $out"
+    # Имя в архиве дважды: второй файл молча заменил бы первый.
+    python3 -I - "$work" <<'EOF'
+import io, sys, tarfile
+for name, second in (("files", "f"), ("over", "f/")):
+    with tarfile.open(f"{sys.argv[1]}/twice-{name}.tar", "w", format=tarfile.USTAR_FORMAT) as t:
+        for path in ("f", second):
+            e = tarfile.TarInfo("other/" + path.rstrip("/"))
+            if path.endswith("/"):
+                e.type, e.mode = tarfile.DIRTYPE, 0o755
+                t.addfile(e)
+            else:
+                e.size = 4
+                t.addfile(e, io.BytesIO(b"data"))
+EOF
+    for name in files over; do
+        out=$(restore --replace --area other <"$work/twice-$name.tar" 2>&1) && fail "имя дважды ($name) загружено: $out"
+        [[ $out == *"other/f: twice in the archive"* ]] || fail "имя дважды ($name): $out"
+    done
     out=$(near 1 "/fill?rounds=1")
     [[ $out == "24 ENOSPC" ]] || fail "фиксация после отвергнутого архива: $out"
     clean

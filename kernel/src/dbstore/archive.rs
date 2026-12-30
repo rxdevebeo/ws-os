@@ -527,10 +527,16 @@ async fn receive(
                     let place = format!("{NEW}/{path}");
                     match entry.kind {
                         tar::Kind::Dir => match mkdir(&place) {
-                            Ok(()) | Err(super::EEXIST) => {}
+                            Ok(()) => {}
+                            Err(super::EEXIST) if taken(&place)? == Some(true) => {}
+                            Err(super::EEXIST) => return Err(twice(&path)),
                             Err(e) => return Err(explain(&path, e)),
                         },
                         tar::Kind::File(_) => {
+                            // Второй файл молча заменил бы первый.
+                            if taken(&place)?.is_some() {
+                                return Err(twice(&path));
+                            }
                             let h = open(&place, true, true).map_err(|e| explain(&path, e))?;
                             current = Some((path, h, 0, entry.mtime));
                             files += 1;
@@ -566,6 +572,15 @@ async fn receive(
     commit(Scope::All).await.map_err(|e| explain("commit", e))?;
     let what = format!("import: {files} files, {} KiB", bytes / 1024);
     Ok((areas, what))
+}
+
+/// Есть ли уже такое имя и каталог ли это.
+fn taken(place: &str) -> Result<Option<bool>, String> {
+    with(|s| s.names.get(place).map(|n| *n == Node::Dir)).map_err(|e| explain(place, e))
+}
+
+fn twice(path: &str) -> String {
+    format!("{}: twice in the archive", path.escape_debug())
 }
 
 /// Первое имя области в архиве.
