@@ -1022,7 +1022,7 @@ fn backups_cmd(rest: &[String]) -> Result<(), Failure> {
         ("verify", [dir]) => good(backups::verify(Path::new(dir), None, seconds)?),
         ("verify", [dir, copy]) => good(backups::verify(Path::new(dir), Some(copy), seconds)?),
         ("list", [dir]) => Ok(backups::list(Path::new(dir), a.flag("area"))?),
-        ("diff", [dir, old, new]) => Ok(backups::diff(Path::new(dir), old, new, a.flag("area"))?),
+        ("diff", [dir, old, new]) => good(backups::diff(Path::new(dir), old, new, a.flag("area"))?),
         _ => Err(usage("backups pull HOST DIR | check DIR | verify DIR [COPY] | list DIR | diff DIR OLD NEW")),
     }
 }

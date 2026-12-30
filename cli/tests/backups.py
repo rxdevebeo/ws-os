@@ -417,6 +417,38 @@ class Backups(unittest.TestCase):
         about = json.loads((self.store / f"{name}.json").read_text())
         self.assertEqual(about["files"][".apps/app/app.db"]["rows"], {"t": 3})
 
+    def test_diff_tells_links_apart_and_names_a_bad_copy(self):
+        self.archive({".apps/app/a": b"one"}, links=[(".apps/app/l", ".apps/app/a")])
+        self.assertEqual(self.pull().returncode, 0)
+        self.age(self.names()[0], "20200101T000000Z")
+        self.archive({".apps/app/a": b"one"}, hard=[(".apps/app/l", ".apps/app/a")])
+        self.assertEqual(self.pull().returncode, 0)
+        pair = self.names()
+        r = self.run_tool("diff", self.store, *pair)
+        self.assertEqual((r.returncode, r.stdout), (0, "changed  .apps/app/l\n"), r.stderr)
+        # Описание прежней версии вида ссылки не знает.
+        about = self.store / f"{pair[0]}.json"
+        whole = json.loads(about.read_text())
+        del whole["files"][".apps/app/l"]["hard"]
+        about.write_text(json.dumps(whole))
+        self.assertEqual(self.run_tool("diff", self.store, *pair).stdout, "")
+        # Файл подменили: сравнение по прежней описи не выдаётся за проверенное.
+        path = self.store / f"{pair[1]}.tar"
+        path.chmod(0o600)
+        self.archive({".apps/app/a": b"two"})
+        path.write_bytes(self.source.read_bytes())
+        self.assertEqual(self.run_tool("verify", self.store, pair[1]).returncode, 1)
+        r = self.run_tool("diff", self.store, *pair)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{pair[1]} did not pass its check", r.stderr)
+        self.assertIn("before the failed check", self.run_tool("list", self.store, "--area", "app").stdout)
+        # Описание без списка файлов — не пустая копия.
+        del whole["files"]
+        about.write_text(json.dumps(whole))
+        self.assertIn("no description", self.run_tool("diff", self.store, *pair).stderr)
+        size = path.with_name(f"{pair[0]}.tar").stat().st_size // 1024
+        self.assertIn(f"{pair[0]}  UNKNOWN  {size} KiB", self.run_tool("list", self.store).stdout)
+
     def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
         """`wsos backup`: диск отказал при сбросе."""
         code, shim = self.root / "shim.c", self.root / "shim.so"

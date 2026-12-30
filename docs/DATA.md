@@ -480,6 +480,9 @@ customers. See [Operations](technical/OPERATIONS.md#data).
    wsos backups diff /srv/copies 20261201T030000Z 20261202T030000Z --area app
    ```
 
+   If one of the copies did not pass its check, `diff` compares what is known about it,
+   warns and ends with an error.
+
 3. Return only this program. The machine reboots:
 
    ```bash

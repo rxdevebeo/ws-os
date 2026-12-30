@@ -159,7 +159,9 @@ impl About {
         };
         let text = |v: &Value| v.str().unwrap_or_default().to_string();
         let mut files = BTreeMap::new();
-        if let Value::Obj(all) = v.get("files") {
+        // Без списка файлов копия выглядела бы пустой.
+        let Value::Obj(all) = v.get("files") else { return None };
+        {
             for (path, f) in all {
                 let rows = match f.get("rows") {
                     Value::Obj(rows) => rows.iter().map(|(t, n)| (t.clone(), number(n))).collect(),
@@ -814,8 +816,16 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
 pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
     for k in copies(root)? {
         let about = k.about.clone().unwrap_or_default();
-        println!("{}  {}  {} KiB", k.name, k.state(), about.size / 1024);
+        // Без описания размер — у самого файла.
+        let size = match k.about {
+            Some(_) => about.size,
+            None => fs::metadata(root.join(format!("{}.tar", k.name))).map_or(0, |m| m.len()),
+        };
+        println!("{}  {}  {} KiB", k.name, k.state(), size / 1024);
         let Some(area) = area else { continue };
+        if k.bad() && !about.files.is_empty() {
+            println!("    (the files as they were before the failed check)");
+        }
         for (path, f) in &about.files {
             if f.link.is_some() || area_of(path, about.store) != area {
                 continue;
@@ -829,8 +839,17 @@ pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(), String> {
+/// Чем копии отличаются. `Ok(false)` — одна из них не прошла проверку, и
+/// сравнение — по тому, что о ней известно.
+pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<bool, String> {
+    let names = [old, new];
     let (old, new) = (one(root, old)?, one(root, new)?);
+    for (name, about) in names.into_iter().zip([&old, &new]).filter(|(_, a)| !a.ok) {
+        eprintln!(
+            "WARNING: {name} did not pass its check ({}): it is compared by the description, the file may differ",
+            about.why.join("; ")
+        );
+    }
     let paths: BTreeSet<&String> = old.files.keys().chain(new.files.keys()).collect();
     for path in paths {
         let (a, b) = (old.files.get(path), new.files.get(path));
@@ -859,7 +878,7 @@ pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(),
             .collect();
         println!("{}", format!("{what:<8} {}  {}", clean(path), changed.join(", ")).trim_end());
     }
-    Ok(())
+    Ok(old.ok && new.ok)
 }
 
 #[cfg(test)]
