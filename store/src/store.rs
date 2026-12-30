@@ -2070,8 +2070,9 @@ impl Store {
             }
         }
         for i in (0..self.snapshots.len()).rev() {
-            let name = self.snapshots[i].name.clone();
-            let v = self.open_view(disk, &name)?;
+            // И удаляемый: до последней фиксации он цел.
+            let v = View::new(&self.snapshots[i]);
+            let v = self.load_view(disk, v)?;
             for (file, (ptr, height)) in v.roots().filter(|(_, r)| !r.0.is_hole()) {
                 let o = Orphan {
                     file,

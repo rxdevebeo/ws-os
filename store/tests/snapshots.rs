@@ -265,6 +265,8 @@ fn a_snapshot_goes_while_the_store_changes() {
             let name = names.next().expect("nothing can be removed").clone();
             assert_eq!(s.drop_begin(&name), Err(Error::Busy));
             assert_eq!(s.pin(), Err(Error::Busy));
+            // Новый читатель остался бы без блоков посреди чтения.
+            assert_eq!(s.view(&name).err(), Some(Error::NotFound));
             loop {
                 match s.drop_next(1 + r.below(40) as usize).unwrap() {
                     Progress::Done => break,
