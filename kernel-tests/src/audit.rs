@@ -1,3 +1,6 @@
+#[path = "../../kernel/src/audit/accesses.rs"]
+pub mod accesses;
+
 use core::net::IpAddr;
 use std::sync::Mutex;
 

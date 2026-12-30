@@ -43,7 +43,10 @@
 //! памяти весь срок работы, и захвативший машину вычислит из него ключ любой
 //! эпохи (аудит 21 декабря 2026, У-5).
 
+mod accesses;
+
 use crate::sync::IrqMutex;
+use accesses::{Accesses, Class};
 use alloc::string::String;
 use core::fmt::Write as _;
 use core::net::IpAddr;
@@ -55,20 +58,6 @@ pub const EPOCH_ENTRIES: u64 = 64;
 pub const EPOCH_S: u64 = 600;
 /// Период пульса, с.
 pub const HEARTBEAT_S: u64 = 60;
-/// Лимиты записей Vault одной программы за секунду для отказов, прочих ошибок
-/// и успешных операций: частый читатель своего секрета не вытесняет чужих
-/// записей (аудит 2026-12-21, У-7).
-const VAULT_LIMITS: [u8; 3] = [8, 4, 16];
-
-/// Доступ программы к секретам за одну секунду.
-#[derive(Default)]
-struct Accesses {
-    second: u64,
-    count: [u8; VAULT_LIMITS.len()],
-    /// Секреты, чтение которых уже записано.
-    read: alloc::vec::Vec<String>,
-}
-
 #[derive(Default)]
 struct State {
     key: [u8; 32],
@@ -85,7 +74,7 @@ struct State {
     keeper: Option<core::task::Waker>,
     seq: u64,
     prev: [u8; 32],
-    /// Записи Vault по программам: секунда и число по видам. Имён — не больше,
+    /// Записи Vault по программам ([`Accesses`]). Имён — не больше,
     /// чем программ в манифестах.
     vault: alloc::collections::BTreeMap<String, Accesses>,
 }
@@ -490,34 +479,19 @@ pub fn vault_access(proc: &crate::user::Process, op: &str, result: &str, secret:
         &proc.policy.name
     };
     let class = match result {
-        "denied" => 0,
-        "ok" => 2,
-        _ => 1,
+        "denied" => Class::Denied,
+        "ok" => Class::Done,
+        _ => Class::Failed,
     };
     if !s.vault.contains_key(program) {
         s.vault.insert(String::from(program), Accesses::default());
     }
     let seen = s.vault.get_mut(program).expect("inserted above");
-    if seen.second != second {
-        *seen = Accesses { second, ..Accesses::default() };
-    }
-    // Первое за секунду чтение каждого секрета записывается всегда: иначе
-    // программа исчерпала бы предел своими секретами и прочла бы приманку
-    // без следа. Секретов в манифесте — конечное число.
-    let first = matches!(op, "read" | "map")
-        && class == 2
-        && secret.is_some_and(|name| {
-            let is_new = !seen.read.iter().any(|n| n == name);
-            if is_new {
-                seen.read.push(String::from(name));
-            }
-            is_new
-        });
-    if !first && seen.count[class] >= VAULT_LIMITS[class] {
+    let read = secret.filter(|_| matches!(op, "read" | "map") && class == Class::Done);
+    if !seen.admit(second, class, read) {
         crate::metrics::VAULT_AUDIT_SUPPRESSED.inc();
         return;
     }
-    seen.count[class] = seen.count[class].saturating_add(1);
     record_locked(
         s,
         "vault-access",
