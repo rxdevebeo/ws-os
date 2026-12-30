@@ -4,6 +4,8 @@
 #     открытого файла, каталоги, коды ошибок;
 #   - случайные вызовы против образца в памяти, в несколько потоков;
 #   - области программ: у соседа свой каталог и предел, без права /db нет;
+#   - общая позиция и номер дескриптора меняются, пока передача ждёт сокет
+#     (userland/c/shared-position.c);
 #   - data_read_only: задание читает чужое /db, но не меняет и не
 #     блокирует;
 #   - файл больше памяти машины: подряд, вразброс, снова подряд;
@@ -51,11 +53,16 @@ work=$(mktemp -d out/test-db.XXXXXX)
 keys=$(mktemp -d)
 for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
 cp "$keys/client.pub" "$keys/authorized_keys"
+gcc -Wall -Wextra -Werror -static -O2 userland/c/shared-position.c -o "$rootfs/usr/bin/shared-position" -pthread
+{
+    cat manifests/db.toml
+    printf '\n[job.position]\ncommand = ["/usr/bin/shared-position", "/db"]\nprofile = "unrestricted"\nthreads = 4\ndata = "app"\ndb = true\nconsole = true\n'
+} >"$work/db.toml"
 disk=$work/db.img
 mib=$((big * 2 + 512))
 # Выгрузке нужны не мегабайты, а теснота: два таких файла и немного сверх.
 cut_file=256 cut_disk=768
-export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/db.toml MEMORY=${MEMORY:-$memory} CPU=max SMP=${SMP:-2} \
+export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=$work/db.toml MEMORY=${MEMORY:-$memory} CPU=max SMP=${SMP:-2} \
     TIMEOUT=$vm_s APP_PORT=3000 FILES_DISK=$disk MACHINE=q35
 if [[ ${FILES_BUS:-blk} == nvme ]]; then
     export SECRETS=$work/config
@@ -163,6 +170,10 @@ part_rules() {
     out=$(get "/trimmed?mib=100" 300) || fail "/trimmed: запись после усечения не кончилась: $out"
     [[ $out == ok ]] || fail "/trimmed: $out"
     echo "ok   запись после усечения и fsync не ждёт отрезанного"
+    out=$(console run position) || true
+    log_has "position: done" 300 || fail "position: $out; $(grep -a 'position:' "$log" | tail -3)"
+    log_has "position: /db: every call kept its file and place" 1 || fail "position: $(grep -ao 'position: .*' "$log" | sort | uniq -c)"
+    echo "ok   lseek, dup2 и второй sendfile, пока первый ждёт сокет, не портят данные и позицию"
     for seed in 1 2 3; do
         out=$(get "/model?seed=$seed&n=${STEPS:-2500}") || fail "/model: $out"
         [[ $out == ok ]] || fail "случайные вызовы: $out"
@@ -559,8 +570,8 @@ for part in "${parts[@]}"; do
         sed '0,/^db_mib = 1600$/s//&\nmemory_mib = 1500/' manifests/db.toml >"$work/cache.toml"
         export MEMORY=2G MANIFEST=$work/cache.toml
         rm -f "$work/built"
-    elif [[ $MANIFEST != manifests/db.toml ]]; then
-        export MEMORY=$given MANIFEST=manifests/db.toml
+    elif [[ $MANIFEST != "$work/db.toml" ]]; then
+        export MEMORY=$given MANIFEST=$work/db.toml
         rm -f "$work/built"
     fi
     fresh "$([[ $part != cut ]] || echo "$cut_disk")"

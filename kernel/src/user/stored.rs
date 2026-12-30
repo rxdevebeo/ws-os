@@ -46,6 +46,8 @@ pub const FILE_MODE: u32 = 0o100644;
 
 /// Порция не в кэше: её не держали. Наружу не выходит ([`reading`]).
 pub const NOT_HELD: i64 = i64::MIN + 1;
+/// Общую позицию файла ведёт другой вызов: начать сначала. Наружу не выходит.
+pub const MOVING: i64 = i64::MIN + 2;
 
 /// Больше этого за раз в кэше не держится: длинное чтение идёт порциями.
 const MAX_CALL: u64 = 1 << 20;
@@ -463,27 +465,39 @@ pub fn transfer_step(t: &Thread, fd: u64) -> u64 {
     if readable(t, fd) { COPY } else { u64::MAX }
 }
 
-/// [`hold`] для источника sendfile, splice и copy_file_range: место — по
-/// указателю `ptr` или позиция файла.
-pub async fn hold_source(
-    t: &mut Thread,
-    fd: u64,
-    ptr: u64,
-    len: u64,
-) -> Result<Option<Held>, i64> {
-    if !readable(t, fd) {
-        return Ok(None);
-    }
-    let at = files::read_offset(t, ptr)?;
-    hold(t, fd, at, len).await
+/// Источник sendfile, splice и copy_file_range, прочитанный с диска.
+pub struct Source {
+    /// Место в файле и данные с него; `None` — источник не из хранилища.
+    held: Result<Option<(u64, Held)>, i64>,
+    /// Файл, чья общая позиция ведёт вызов.
+    cursor: Option<Arc<OpenFile>>,
 }
 
-/// Ответ вызова, перед которым читали источник: ошибка диска важнее.
-pub fn checked(held: Result<Option<Held>, i64>, r: i64) -> i64 {
-    match held {
-        Err(e) if r == NOT_HELD => e,
-        _ if r == NOT_HELD => -EIO,
-        _ => r,
+/// [`hold`] для источника sendfile, splice и copy_file_range: место — по
+/// указателю `ptr` или позиция файла.
+pub async fn hold_source(t: &mut Thread, fd: u64, ptr: u64, len: u64) -> Source {
+    let Some(f) = reader(t, fd) else {
+        return Source { held: Ok(None), cursor: None };
+    };
+    let held = async {
+        let at = files::read_offset(t, ptr)?.unwrap_or_else(|| *f.pos.lock());
+        Ok(hold(t, fd, Some(at), len).await?.map(|h| (at, h)))
+    };
+    let held = held.await;
+    Source { held, cursor: (ptr == 0).then_some(f) }
+}
+
+impl Source {
+    /// Ответ вызова `r`: ошибка диска важнее. `None` — пока источник читали
+    /// или ждали выхода, общую позицию сдвинули: начать сначала с новой.
+    pub fn checked(self, r: i64) -> Option<i64> {
+        match (r, self.held) {
+            (MOVING, _) => None,
+            (NOT_HELD, Err(e)) => Some(e),
+            (NOT_HELD, Ok(Some((at, _)))) if self.cursor.is_some_and(|f| *f.pos.lock() != at) => None,
+            (NOT_HELD, _) => Some(-EIO),
+            _ => Some(r),
+        }
     }
 }
 
@@ -669,6 +683,12 @@ pub async fn copy(
         files::transfer_source(&source)?;
         let in_off = files::read_offset(t, in_ptr)?;
         let out_off = files::read_offset(t, out_ptr)?;
+        // Общая позиция источника — за вызовом от чтения до сдвига. Файл,
+        // который пишется, источником не бывает: взаимного ожидания нет.
+        let _cursor = match in_off {
+            None => Some(source.turn.lock().await),
+            Some(_) => None,
+        };
         let from = in_off.unwrap_or_else(|| *source.pos.lock());
         let len = len.min(COPY);
         let _held = hold(t, input, Some(from), len).await?;
@@ -731,7 +751,7 @@ async fn finish(t: &Thread, f: Arc<OpenFile>) -> i64 {
 /// close: у файла, который пишется, — с ожиданием фиксации. Ожидание диска
 /// в счёт давления входит: его видит программа.
 pub async fn close(t: &mut Thread, fd: u64) -> i64 {
-    let open = if t.pinned.is_none() {
+    let open = if t.pinned.is_empty() {
         draft(t, fd)
     } else {
         None

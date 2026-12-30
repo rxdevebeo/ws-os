@@ -4,6 +4,8 @@
 #   - области программ: у соседа свой каталог и предел, без права /files нет;
 #   - закрытие без close и во время записи, размер и время недописанного файла
 #     (userland/c/stored-close.c);
+#   - общая позиция и номер дескриптора меняются, пока чтение или передача
+#     ждёт диск или сокет (userland/c/shared-position.c);
 #   - загрузка через Bun больше, чем памяти под файлы, всеми способами записи,
 #     чтение потоком и отдача (sendfile) десятков файлов сразу;
 #   - сброс машины посреди записи: закрытые файлы целы, незакрытых нет.
@@ -27,9 +29,13 @@ keys=$(mktemp -d)
 for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
 cp "$keys/client.pub" "$keys/authorized_keys"
 gcc -Wall -Wextra -Werror -static -O2 userland/c/stored-close.c -o "$rootfs/bin/stored-close" -pthread
+gcc -Wall -Wextra -Werror -static -O2 userland/c/shared-position.c -o "$rootfs/bin/shared-position" -pthread
 {
     cat manifests/files.toml
     printf '\n[job.closes]\ncommand = ["/bin/stored-close"]\nprofile = "unrestricted"\nthreads = 4\ndata = "app"\nfiles = true\nconsole = true\n'
+    for where in files tmp; do
+        printf '\n[job.position-%s]\ncommand = ["/bin/shared-position", "/%s"]\nprofile = "unrestricted"\nthreads = 4\ndata = "app"\nfiles = true\nconsole = true\n' $where $where
+    done
 } >"$work/files.toml"
 truncate -s 160M "$work/data.img"
 truncate -s $((total * 2 + 256))M "$work/files.img"
@@ -115,7 +121,7 @@ echo "ok   $FILES_BUS: data_read_only: задание читает чужой ф
 
 # Медленный диск: запись ждёт его, и close успевает прийти посреди неё.
 throttle() {
-    qmp block_set_io_throttle "{\"device\": \"files\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
+    qmp block_set_io_throttle "{\"device\": \"files\", \"bps\": 0, \"bps_rd\": ${2:-0}, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
         fail "block_set_io_throttle"
 }
 throttle $((32 << 20))
@@ -124,6 +130,16 @@ log_has "stored: done" 200 || fail "closes: $out; $(grep -a 'stored:' "$log" | t
 throttle 0
 log_has "stored: every close kept its file" 1 || fail "closes: $(grep -ao 'stored: .*' "$log" | sort | uniq -c)"
 echo "ok   $FILES_BUS: close_range, dup2 и close во время записи сохраняют файл или сообщают об отказе"
+
+for where in files tmp; do
+    throttle $((32 << 20)) $((2 << 20))
+    out=$(console run position-$where) || true
+    log_has "position: done" 300 || fail "position-$where: $out; $(grep -a 'position:' "$log" | tail -3)"
+    throttle 0
+    log_has "position: /$where: every call kept its file and place" 1 || fail "position-$where: $(grep -ao 'position: .*' "$log" | sort | uniq -c)"
+done
+[[ $(grep -ao 'position: /files read: [0-9]* of 8 met' "$log") != *" 0 of"* ]] || fail "position: ни одно чтение не ждало диск"
+echo "ok   $FILES_BUS: lseek, dup2 и второй вызов посреди чтения и передачи не портят данные и позицию"
 
 # Загрузки: всеми способами, файлы разной длины; сверка — по sha256.
 ways=(write writer stream sync copy temp)

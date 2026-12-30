@@ -1578,9 +1578,9 @@ pub struct Thread {
     pub saved_mask: Option<u64>,
     /// Номер вызова, ожидание в котором прервал сигнал (для перезапуска).
     pub interrupted: Option<u64>,
-    /// Дескриптор и файл ждущего вызова: повтор операции после ожидания
-    /// берёт этот файл, а не то, что теперь под номером.
-    pub pinned: Option<(u64, Arc<files::OpenFile>)>,
+    /// Дескрипторы и файлы ждущего вызова: повтор операции после ожидания
+    /// берёт эти файлы, а не то, что теперь под номерами.
+    pub pinned: files::Pinned,
     /// Срок вызова, который уже ждал на другом ядре ([`fast::Wait`]), мкс от
     /// старта: на CPU 0 он не начинается заново.
     pub deadline: Option<u64>,
@@ -1906,7 +1906,7 @@ fn spawn_process(
         altstack: signal::AltStack::none(),
         saved_mask: None,
         interrupted: None,
-        pinned: None,
+        pinned: files::Pinned::default(),
         deadline: None,
         written: 0,
         durable: core::sync::atomic::AtomicBool::new(false),
@@ -1960,7 +1960,7 @@ pub fn prepare_thread(
         altstack: signal::AltStack::none(),
         saved_mask: None,
         interrupted: None,
-        pinned: None,
+        pinned: files::Pinned::default(),
         deadline: None,
         written: 0,
         durable: core::sync::atomic::AtomicBool::new(false),
@@ -2380,7 +2380,9 @@ async fn run_thread(mut t: Thread) {
                 let waited = core::cell::Cell::new(false);
                 if let Some((file, deadline)) = carried.take() {
                     // Дескриптор у вызовов с ожиданием — первый аргумент.
-                    t.pinned = file.map(|f| (t.ctx.gprs.rdi, f));
+                    if let Some(f) = file {
+                        t.pinned.add(t.ctx.gprs.rdi, &f);
+                    }
                     t.deadline = deadline;
                 }
                 sig.calling(Some(nr), call_start);
@@ -2409,7 +2411,7 @@ async fn run_thread(mut t: Thread) {
                     });
                     embassy_futures::select::select(timed, signal::interrupt(&sig, &proc)).await
                 };
-                t.pinned = None;
+                t.pinned.clear();
                 t.deadline = None;
                 t.sig.shield(false);
                 let shared = proc.space.lock().take_wrote_shared();

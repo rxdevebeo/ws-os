@@ -320,7 +320,7 @@ async fn transfer(
     let append = write && flags & O_APPEND != 0;
     // С общей позицией — по одному; в конец файла — по одному на файл.
     let _turn = match at {
-        None => Some(h.turn.lock().await),
+        None => Some(f.turn.lock().await),
         Some(_) => None,
     };
     let _tail = if append {
@@ -462,6 +462,11 @@ pub struct Portion {
 pub async fn portion(t: &mut Thread, f: &OpenFile, ptr: u64, len: u64) -> Result<Portion, i64> {
     f.check_access(false, ptr != 0)?;
     let named = files::read_offset(t, ptr)?;
+    // Общая позиция — за вызовом, пока он ждёт диск.
+    let _cursor = match named {
+        None => Some(f.turn.lock().await),
+        Some(_) => None,
+    };
     let at = named.unwrap_or_else(|| *f.pos.lock());
     let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
     let held = handle(f)?.read(at, len.min(STEP)).await?;
@@ -470,12 +475,20 @@ pub async fn portion(t: &mut Thread, f: &OpenFile, ptr: u64, len: u64) -> Result
 }
 
 impl Portion {
-    /// Сокету — сколько возьмёт.
-    pub fn send(&self, to: &OpenFile) -> Result<usize, i64> {
+    /// Сокету `to` — сколько возьмёт; настолько же сдвигается место в `f`.
+    /// [`stored::MOVING`] — общая позиция уже не у этой порции.
+    pub fn send(&self, t: &Thread, f: &OpenFile, to: &OpenFile, ptr: u64) -> Result<i64, i64> {
         let FileKind::Socket(socket) = &to.kind else {
             return Err(-EINVAL);
         };
-        socket.send_from((self.held.end - self.held.at) as usize, |out, done| {
+        let _cursor = match self.named {
+            None => Some(f.turn.try_lock().ok_or(stored::MOVING)?),
+            Some(_) => None,
+        };
+        if self.named.is_none() && *f.pos.lock() != self.held.at {
+            return Err(stored::MOVING);
+        }
+        let n = socket.send_from((self.held.end - self.held.at) as usize, |out, done| {
             let (mut skip, mut n) = (done, 0);
             for part in self.held.parts() {
                 let rest = part.get(skip..).unwrap_or(&[]);
@@ -485,10 +498,8 @@ impl Portion {
                 n += k;
             }
             Ok(n)
-        })
-    }
-
-    pub fn advance(&self, t: &Thread, f: &OpenFile, ptr: u64, n: u64) -> Result<(), i64> {
-        files::advance(t, f, ptr, self.named, n)
+        })?;
+        files::advance(t, f, ptr, self.named, n as u64)?;
+        Ok(n as i64)
     }
 }

@@ -284,6 +284,19 @@ pub fn connects(nr: u64) -> bool {
 pub async fn dispatch(t: &mut Thread) {
     let g = &t.ctx.gprs;
     let (nr, a0, a1, a2, a3, a4, a5) = (g.rax, g.rdi, g.rsi, g.rdx, g.r10, g.r8, g.r9);
+    // Передача между файлами ждёт диск и сокет, а номера за это время могут
+    // перейти к другим файлам.
+    match nr {
+        SYS_SENDFILE => {
+            files::pin(t, a0);
+            files::pin(t, a1);
+        }
+        SYS_COPY_FILE_RANGE | SYS_SPLICE => {
+            files::pin(t, a0);
+            files::pin(t, a2);
+        }
+        _ => {}
+    }
     // Вызовы с именем файла: недописанный файл `/files` — сначала дождаться.
     const CWD: u64 = -100i64 as u64;
     match nr {
@@ -386,9 +399,9 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_SENDFILE if let Some(f) = stored::draft(t, a0) => {
             stored::copy(t, a1, a2, &f, 0, a3).await
         }
-        SYS_SENDFILE => {
+        SYS_SENDFILE => loop {
             let cap = admit(t, a0).await.min(stored::transfer_step(t, a1));
-            let held = stored::hold_source(t, a1, a2, a3.min(cap)).await;
+            let source = stored::hold_source(t, a1, a2, a3.min(cap)).await;
             let mut asked = false;
             let r = loop {
                 settled(t, Some(a1), Some(a0)).await;
@@ -400,14 +413,16 @@ pub async fn dispatch(t: &mut Thread) {
                     break r;
                 }
             };
-            stored::checked(held, r)
-        }
+            if let Some(r) = source.checked(r) {
+                break r;
+            }
+        },
         SYS_COPY_FILE_RANGE if a5 == 0 && let Some(f) = stored::draft(t, a2) => {
             stored::copy(t, a0, a1, &f, a3, a4).await
         }
-        SYS_COPY_FILE_RANGE => {
+        SYS_COPY_FILE_RANGE => loop {
             let cap = admit(t, a2).await.min(stored::transfer_step(t, a0));
-            let held = stored::hold_source(t, a0, a1, a4.min(cap)).await;
+            let source = stored::hold_source(t, a0, a1, a4.min(cap)).await;
             let mut asked = false;
             let r = loop {
                 settled(t, Some(a0), Some(a2)).await;
@@ -416,14 +431,18 @@ pub async fn dispatch(t: &mut Thread) {
                     break r;
                 }
             };
-            stored::checked(held, r)
-        }
-        SYS_SPLICE => {
+            if let Some(r) = source.checked(r) {
+                break r;
+            }
+        },
+        SYS_SPLICE => loop {
             let len = a4.min(stored::transfer_step(t, a0));
-            let held = stored::hold_source(t, a0, a1, len).await;
+            let source = stored::hold_source(t, a0, a1, len).await;
             let r = splice(t, a0, a1, a2, a3, len, a5).await;
-            stored::checked(held, r)
-        }
+            if let Some(r) = source.checked(r) {
+                break r;
+            }
+        },
         SYS_CLOSE if t.proc.policy.files.is_some() => stored::close(t, a0).await,
         SYS_CLOSE => files::close(t, a0),
         SYS_CLOSE_RANGE => match files::close_range(t, a0, a1, a2) {
@@ -886,9 +905,7 @@ async fn admit(t: &mut Thread, fd: u64) -> u64 {
     let Some(owner) = files::data_owner(t, fd) else {
         return u64::MAX;
     };
-    if t.pinned.is_none() {
-        t.pinned = files::get(t, fd).map(|f| (fd, f));
-    }
+    files::pin(t, fd);
     {
         let _wait = super::pressure::Wait::new(&t.proc.cpu.pressure.disk);
         crate::volume::admit(&owner).await;
@@ -922,6 +939,15 @@ async fn stored_read(t: &mut Thread, nr: u64, fd: u64, buf: u64, n: u64, at: u64
         _ => Some(at),
     };
     let len = if whole { n } else { stored::iov_total(t, buf, n) };
+    files::pin(t, fd);
+    let Some(f) = files::get(t, fd) else {
+        return -files::EBADF;
+    };
+    // Общая позиция — за вызовом, пока он ждёт диск.
+    let _cursor = match at {
+        None => Some(f.turn.lock().await),
+        Some(_) => None,
+    };
     stored::reading(t, fd, at, len, |t| {
         if whole {
             files::read(t, fd, buf, n, at)
@@ -935,19 +961,23 @@ async fn stored_read(t: &mut Thread, nr: u64, fd: u64, buf: u64, n: u64, at: u64
 /// sendfile из файла `/db` в сокет: порция страниц в памяти, пока сокет берёт
 /// её. Ждать диск нельзя прервать, ждать клиента — можно.
 async fn send_db(t: &mut Thread, out: u64, from: Arc<files::OpenFile>, ptr: u64, len: u64) -> i64 {
-    let r = async {
-        let portion = super::dbfile::portion(t, &from, ptr, len).await?;
-        let to = files::get(t, out).ok_or(-files::EBADF)?;
-        let n = blocking(t, out, poll::EPOLLOUT, |_| {
-            portion.send(&to).map_or_else(|e| e, |n| n as i64)
+    let Some(to) = files::get(t, out) else {
+        return -files::EBADF;
+    };
+    loop {
+        let portion = match super::dbfile::portion(t, &from, ptr, len).await {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let r = blocking(t, out, poll::EPOLLOUT, |t| {
+            portion.send(t, &from, &to, ptr).unwrap_or_else(|e| e)
         })
         .await;
-        if n > 0 {
-            portion.advance(t, &from, ptr, n as u64)?;
+        // Пока ждали клиента, позицию сдвинул другой вызов.
+        if r != stored::MOVING {
+            return r;
         }
-        Ok(n)
-    };
-    r.await.unwrap_or_else(|e: i64| e)
+    }
 }
 
 /// Вызов над файлом `/db` (`dbfile.rs`); `None` — файл не оттуда.
@@ -1147,9 +1177,7 @@ async fn settled(t: &mut Thread, cursor: Option<u64>, target: Option<u64>) {
                 _ => continue,
             };
             // Пока вызов ждёт, дескриптор могут закрыть: дальше — тот же файл.
-            if t.pinned.is_none() {
-                t.pinned = Some((fd, f.clone()));
-            }
+            t.pinned.add(fd, &f);
             drop(lock.lock().await);
             waited = true;
         }
@@ -1171,9 +1199,7 @@ async fn settled(t: &mut Thread, cursor: Option<u64>, target: Option<u64>) {
 
 /// Вызов идёт порциями: до его конца — с тем же файлом и без сигналов.
 fn hold_file(t: &mut Thread, fd: u64) {
-    if t.pinned.is_none() {
-        t.pinned = files::get(t, fd).map(|f| (fd, f));
-    }
+    files::pin(t, fd);
     t.sig.shield(true);
 }
 
@@ -1265,9 +1291,11 @@ async fn blocking_with(
     let Some(file) = files::get(t, fd) else {
         return r;
     };
-    t.pinned = Some((fd, file.clone()));
+    let added = t.pinned.add(fd, &file);
     let r = wait_and_retry(t, &file, write, op).await;
-    t.pinned = None;
+    if added {
+        t.pinned.remove(fd);
+    }
     r
 }
 

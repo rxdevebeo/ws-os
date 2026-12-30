@@ -15,7 +15,7 @@ use super::socket::Fifo;
 use super::{Stream, Thread, changes, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::memory::try_zeroed as buffer;
-use crate::sync::{AsyncLock, IrqMutex};
+use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -1424,6 +1424,59 @@ pub fn path_of(t: &Thread, fd: u64) -> Option<String> {
     file(t, fd).ok().map(|f| f.path.clone())
 }
 
+/// Файлы, с которыми начат вызов ([`Thread::pinned`]): у передачи между
+/// дескрипторами их два.
+#[derive(Default)]
+pub struct Pinned([Option<(u64, Arc<OpenFile>)>; 2]);
+
+impl Pinned {
+    fn get(&self, fd: u64) -> Option<&Arc<OpenFile>> {
+        self.0.iter().flatten().find(|p| p.0 == fd).map(|p| &p.1)
+    }
+
+    /// `true` — добавлен сейчас, а не раньше.
+    pub fn add(&mut self, fd: u64, file: &Arc<OpenFile>) -> bool {
+        if self.get(fd).is_some() {
+            return false;
+        }
+        let Some(free) = self.0.iter_mut().find(|p| p.is_none()) else {
+            return false;
+        };
+        *free = Some((fd, file.clone()));
+        true
+    }
+
+    pub fn remove(&mut self, fd: u64) {
+        for p in self.0.iter_mut().filter(|p| p.as_ref().is_some_and(|p| p.0 == fd)) {
+            *p = None;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = [None, None];
+    }
+}
+
+/// До конца вызова под номером `fd` — тот файл, что под ним сейчас.
+pub fn pin(t: &mut Thread, fd: u64) {
+    if let Some(f) = get(t, fd) {
+        t.pinned.add(fd, &f);
+    }
+}
+
+/// Общая позиция файла `f`, если смещение не задано: прочесть её и сдвинуть
+/// надо одним шагом. [`stored::MOVING`] — её ведёт другой вызов.
+fn cursor(f: &OpenFile, offset: Option<u64>) -> Result<Option<AsyncGuard<'_>>, i64> {
+    match offset {
+        Some(_) => Ok(None),
+        None => f.turn.try_lock().map(Some).ok_or(stored::MOVING),
+    }
+}
+
 fn file(t: &Thread, fd: u64) -> Result<Arc<OpenFile>, i64> {
     get(t, fd).ok_or(-EBADF)
 }
@@ -1542,9 +1595,17 @@ pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64
         return -ENOMEM;
     };
     let mut data = copied(&f, data);
+    // Программе не досталось ни байта — и позиция прежняя. Очередь занята —
+    // её держит этот же вызов: он из нескольких порций.
+    let place = at.is_none() && transfer_source(&f).is_ok();
+    let _cursor = place.then(|| f.turn.try_lock());
+    let before = place.then(|| *f.pos.lock());
     match read_into(&f, &mut data, at) {
         Ok(n) => {
             if t.proc.space.lock().write(buf, &data[..n]).is_err() {
+                if let Some(before) = before {
+                    *f.pos.lock() = before;
+                }
                 return -EFAULT;
             }
             f.audit_secret_read(&t.proc, n);
@@ -1773,12 +1834,18 @@ pub fn transfer_source(f: &OpenFile) -> Result<(), i64> {
     Ok(())
 }
 
+/// Смещение по указателю `ptr`; `None` — его нет. Новое запишется туда же,
+/// поэтому место проверяется и на запись: после передачи отказывать поздно.
 pub fn read_offset(t: &Thread, ptr: u64) -> Result<Option<u64>, i64> {
     if ptr == 0 {
         return Ok(None);
     }
     let mut b = [0u8; 8];
-    t.proc.space.lock().read(ptr, &mut b).map_err(|_| -EFAULT)?;
+    {
+        let mut space = t.proc.space.lock();
+        space.read(ptr, &mut b).map_err(|_| -EFAULT)?;
+        space.check_write(ptr, b.len()).map_err(|_| -EFAULT)?;
+    }
     let v = i64::from_le_bytes(b);
     if v < 0 {
         Err(-EINVAL)
@@ -1813,6 +1880,7 @@ pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u6
         let input = file(t, in_fd)?;
         transfer_source(&input)?;
         let offset = read_offset(t, off_ptr)?;
+        let _cursor = cursor(&input, offset)?;
         let start = offset.unwrap_or_else(|| *input.pos.lock());
         let count = (count as usize).min(MAX_TRANSFER);
         let n = match &out.kind {
@@ -1894,6 +1962,7 @@ pub fn splice(
                 return Err(-EINVAL);
             };
             let offset = read_offset(t, in_ptr)?;
+            let _cursor = cursor(&input, offset)?;
             let start = offset.unwrap_or_else(|| *input.pos.lock());
             let n = s.send_from(count, |buf, done| {
                 read_into(&input, buf, Some(start + done as u64))
@@ -1971,6 +2040,12 @@ pub fn copy_file_range(
         }
         let in_off = read_offset(t, in_ptr)?;
         let out_off = read_offset(t, out_ptr)?;
+        let _from = cursor(&input, in_off)?;
+        // Один открытый файл с обеих сторон: позиция у них общая.
+        let _to = match in_off {
+            None if Arc::ptr_eq(&input, &out) => None,
+            _ => cursor(&out, out_off)?,
+        };
         let from = in_off.unwrap_or_else(|| *input.pos.lock());
         let to = out_off.unwrap_or_else(|| *out.pos.lock());
         let len = (len as usize).min(MAX_TRANSFER);
@@ -2002,9 +2077,7 @@ pub fn copy_file_range(
 /// Для дескриптора вызова, который уже ждал, — файл, с которым он начат
 /// ([`Thread::pinned`]).
 pub fn get(t: &Thread, fd: u64) -> Option<Arc<OpenFile>> {
-    if let Some((n, file)) = &t.pinned
-        && *n == fd
-    {
+    if let Some(file) = t.pinned.get(fd) {
         return Some(file.clone());
     }
     t.proc.files.lock().get(fd)
@@ -2702,11 +2775,19 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
     if out.is_empty() && more {
         return -EINVAL;
     }
-    *pos = next;
+    let before = core::mem::replace(&mut *pos, next);
+    let name = seen.at(before);
     seen.set(next, last);
     // Место ждут и потоки на других ядрах: на время копии оно свободно.
     drop(pos);
     if t.proc.space.lock().write(buf, &out).is_err() {
+        // Имён программа не получила: следующий вызов начнёт с них же, если
+        // место никто не сдвинул.
+        let mut pos = f.pos.lock();
+        if *pos == next {
+            *pos = before;
+            seen.set(before, name);
+        }
         return -EFAULT;
     }
     out.len() as i64

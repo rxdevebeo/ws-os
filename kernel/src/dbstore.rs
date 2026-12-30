@@ -1294,8 +1294,6 @@ pub async fn grow() -> Result<String, String> {
 /// Открытый файл: пока жив, содержимое не исчезнет и без имени.
 pub struct Handle {
     pub ino: u64,
-    /// Вызовы с общей позицией — по очереди.
-    pub turn: AsyncLock,
     /// Записи в конец файла — по очереди, у всех открывших его.
     pub tail: Arc<AsyncLock>,
 }
@@ -1372,7 +1370,6 @@ pub fn open(path: &str, create: bool, truncate: bool) -> Result<Handle, i64> {
         i.opens += 1;
         Ok(Handle {
             ino,
-            turn: AsyncLock::new("db position"),
             tail: i.tail.clone(),
         })
     })?
