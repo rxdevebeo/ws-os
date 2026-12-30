@@ -274,7 +274,8 @@ Each procedure is recorded in the signed journal.
 | Hetzner Cloud | Works: virtio |
 | AWS Nitro | Works: ENA, NVMe |
 | Google Cloud | Works: virtio or gVNIC, NVMe or virtio-scsi. gVNIC only on machine types whose card offers the DQO format (tested on C3); on others, such as N2, set `nic-type=VIRTIO_NET` |
-| Azure, Hyper-V | Drivers tested in OpenVMM only, not on Azure itself |
+| Azure | Boots on a generation 2 machine (`Standard_B2ts_v2`); no load tests yet |
+| Hyper-V outside Azure | Drivers tested in OpenVMM only |
 
 **Network addresses.** IPv4 comes from DHCP or from a static address in the
 manifest or in a deployment secret. IPv6 comes from router advertisements

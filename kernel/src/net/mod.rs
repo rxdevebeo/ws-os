@@ -160,6 +160,10 @@ static NTP: IrqMutex<alloc::vec::Vec<IpAddr>> =
 const DHCP_NTP: u8 = 42;
 /// Что спросить у DHCP: маска, шлюз, DNS и серверы времени.
 const DHCP_REQUEST: &[u8] = &[1, 3, 6, DHCP_NTP];
+/// Повтор первого запроса DHCP. У smoltcp — 10 с, а в Azure хост при загрузке на
+/// две секунды гасит связь, первый запрос теряется, и машина ждала бы сеть все
+/// десять, уже на запасном статическом адресе.
+const DHCP_DISCOVER_RETRY: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(2);
 
 pub fn dhcp_ntp() -> alloc::vec::Vec<IpAddr> {
     NTP.lock().clone()
@@ -927,6 +931,9 @@ pub fn init(
     let dhcp = network.dhcp.then(|| {
         let mut socket = dhcpv4::Socket::new();
         socket.set_parameter_request_list(DHCP_REQUEST);
+        let mut retry = socket.get_retry_config();
+        retry.discover_timeout = DHCP_DISCOVER_RETRY;
+        socket.set_retry_config(retry);
         // Пакет целиком — ради опции 42: сам smoltcp её не разбирает.
         socket.set_receive_packet_buffer(alloc::vec![0; 1500].leak());
         sockets.add(socket)

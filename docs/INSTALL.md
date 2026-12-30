@@ -16,7 +16,7 @@ their messages in Russian.
 | Hetzner Cloud | [`tools/hetzner.sh`](#hetzner-cloud) through the rescue system | Works |
 | Any provider with ordinary Linux and SSH | [`tools/vps-deploy.sh`](#another-provider) over the running Linux | Tested in QEMU; needs virtio, DHCP or a static IPv4 |
 | AWS (Nitro), Google Cloud | [An own image](#aws-and-google-cloud) | Works |
-| Azure | An own image | Drivers tested in an emulator only |
+| Azure | An own image | Boots on `Standard_B2ts_v2`; no load tests yet |
 | VMware Workstation, VirtualBox | [`tools/vm-image.sh`](#a-virtual-machine-on-your-computer) | Works |
 | Kubernetes | [A virtual machine of KubeVirt](KUBERNETES.md) | Works on one node; moving between nodes not tested |
 
@@ -180,6 +180,12 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
   C3), and `VIRTIO_NET` on the others, such as N2.
 - **AWS:** Nitro instances. Import the image as a snapshot and register it. All
   disks there are NVMe: [name them](#nvme-disks) before you build the image.
+- **Azure:** make a fixed-size VHD with
+  `python3 -I tools/vhd.py out/wsos.vhd --image out/wsos-azure.img`, upload it as a page
+  blob and create an image of generation 2 from it. Create the machine with the security
+  type `Standard` (the loader is not signed for Trusted Launch), without the Azure agent
+  and without accelerated networking: the kernel has no driver for its card. Disks must
+  be SCSI, not NVMe.
 - Do not put login keys into an image that several people can use. With
   `ssh_keys = ["metadata", "disk"]` in the manifest the machine takes them from the
   cloud on the first boot and makes its own host key: see

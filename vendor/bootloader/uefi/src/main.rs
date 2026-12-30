@@ -374,9 +374,13 @@ fn init_framebuffer(config: &BootConfig) -> Option<RawFrameBufferInfo> {
         PixelFormat::Bitmask | PixelFormat::BltOnly => return None,
     };
     let mut framebuffer = gop.frame_buffer();
-    let slice = unsafe { slice::from_raw_parts_mut(framebuffer.as_mut_ptr(), framebuffer.size()) };
+    // WSOS: only the visible part. Azure reports 8 MiB for a screen of 3 MiB,
+    // and a write to the end of them hangs the machine.
+    let visible = mode_info.stride() * mode_info.resolution().1 * 4;
+    let byte_len = framebuffer.size().min(visible);
+    let slice = unsafe { slice::from_raw_parts_mut(framebuffer.as_mut_ptr(), byte_len) };
     let info = FrameBufferInfo {
-        byte_len: framebuffer.size(),
+        byte_len,
         width: mode_info.resolution().0,
         height: mode_info.resolution().1,
         pixel_format,

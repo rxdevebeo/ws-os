@@ -72,8 +72,9 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 - x86-64, BIOS or UEFI; a TPM 2.0 is optional.
 - Disks: virtio, NVMe, SATA (AHCI), SCSI of clouds. NVMe disks must be
   [named in the image](INSTALL.md#nvme-disks).
-- Network: virtio, AWS ENA, Google gVNIC, Intel e1000, e1000e and igb. Azure has been
-  tested in an emulator only.
+- Network: virtio, AWS ENA, Google gVNIC, Intel e1000, e1000e and igb. On Azure
+  only the ordinary network works, without accelerated networking; it has not been
+  tested under load.
 
 ## Versions
 

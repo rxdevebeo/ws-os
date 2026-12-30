@@ -14,6 +14,8 @@
 #
 # Нужен Azure CLI (`az login`). Всё создаётся в группе AZURE_GROUP (по умолчанию wsos-test)
 # в регионе AZURE_LOCATION (westeurope) и стоит денег, пока существует: после серии — down.
+# Пробной подписке B1s закрыта; 30 декабря 2026 прошло AZURE_LOCATION=swedencentral и
+# `run Standard_B2ts_v2`. Доступные размеры: az vm list-skus -l РЕГИОН --size Standard_B --all.
 # Машина — без Trusted Launch (Secure Boot не пустит неподписанный загрузчик) и без
 # ускоренной сети (её карту ядро не видит). Порты HTTP и SSH открыты только для адреса этой
 # машины. Сборка тестовая (WSOS_TEST_ROUTES=1, /metrics снаружи); ключ входа — одноразовый
@@ -29,10 +31,24 @@ dir=out/azure
 mkdir -p "$dir"
 port=$(awk '/HTTP_PORT:/ { gsub(";", ""); print $NF }' kernel/src/config.rs)
 command -v az >/dev/null || { echo "нет Azure CLI (az)" >&2; exit 1; }
+# COM1 машины. Не `get-boot-log`: в azure-cli 2.94 он падает после первого куска журнала.
+boot_log() {
+    local url
+    url=$(az vm boot-diagnostics get-boot-log-uris -g "$group" -n "$vm" \
+        --query serialConsoleLogBlobUri -o tsv) || return
+    # Ссылка с подписью — через stdin: аргументы команды видны всем процессам машины.
+    printf 'url = "%s"\n' "$url" | curl --silent --fail --max-time 30 -K - | tr -d '\000'
+}
 ip() { [[ -f $dir/ip ]] || { echo "нет машины: tools/azure.sh run" >&2; exit 1; }; cat "$dir/ip"; }
 
 case ${1:-} in
 image)
+    # `az group create` на существующей группе меняет её теги: чужая группа получила бы наш
+    # тег, и `down` удалила бы её. Поэтому чужую не трогаем.
+    if [[ $(az group exists -n "$group") == true ]]; then
+        tagged=$(az group show -n "$group" --query "contains(keys(tags || \`{}\`), 'wsos-test')" -o tsv)
+        [[ $tagged == true ]] || { echo "группа $group уже есть, и создана не этим скриптом" >&2; exit 1; }
+    fi
     secrets=$(mktemp -d)
     trap 'rm -rf "$secrets"' EXIT
     mkdir -p "$secrets/audit"
@@ -84,14 +100,14 @@ run)
     for _ in $(seq 90); do
         if curl --silent --fail --max-time 3 "http://$ip:$port/healthz" >/dev/null; then
             echo "/healthz отвечает"
-            az vm boot-diagnostics get-boot-log -g "$group" -n "$vm" >"$dir/console.log" 2>/dev/null || true
+            boot_log >"$dir/console.log" || true
             grep -E "netvsc|storvsc|azure:|hyperv:|volume:" "$dir/console.log" | tail -20 || true
             exit 0
         fi
         sleep 10
     done
     echo "нет ответа /healthz за 15 минут; последний вывод COM1:" >&2
-    az vm boot-diagnostics get-boot-log -g "$group" -n "$vm" 2>/dev/null | tail -40 >&2 || true
+    boot_log | tail -40 >&2 || true
     exit 1
     ;;
 check)
@@ -102,13 +118,13 @@ check)
         -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -i "$dir/ssh_key" "wsos@$ip" keys </dev/null
     ;;
 console)
-    az vm boot-diagnostics get-boot-log -g "$group" -n "$vm"
+    boot_log
     ;;
 stop)
     ip >/dev/null
     # Без --skip-shutdown Azure просит гостя выключиться через службу Hyper-V.
     time az vm stop -g "$group" -n "$vm" -o none
-    az vm boot-diagnostics get-boot-log -g "$group" -n "$vm" | grep -E "hyperv:|boot:" | tail -8 || true
+    boot_log | grep -E "hyperv:|boot:" | tail -8 || true
     az vm deallocate -g "$group" -n "$vm" -o none
     ;;
 down)
