@@ -8,7 +8,8 @@
 #     по нему остался прежний файл;
 #   - диск забыл каталог посреди фиксации, потому что не удалась запись чужого
 #     файла: перенос не подтверждается, пока он не сохранён;
-#   - записанный заново сохраняется и переживает сбой питания.
+#   - записанный заново сохраняется и переживает сбой питания;
+#   - не записалась замена, а имя уже у другого файла: ошибка — не его.
 #   FILES_BUS  blk (по умолчанию) или scsi
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -98,6 +99,30 @@ out=$(get "/ls")
 [[ $out != *held* && $out != *other* ]] || fail "имена потерянных файлов: $out"
 [[ $(put "$work/new" "other?way=sync") == ok ]] && same other "$work/new" || fail "запись после ошибки"
 echo "ok   $FILES_BUS: не удалась запись одного файла: недописанный рядом тоже не сохранён"
+
+# Замена не записалась, а под её именем уже другой файл: он сохранён, и чужая
+# ошибка ему не достаётся.
+[[ $(put "$work/old" "page?way=sync") == ok ]] || fail "запись page"
+[[ $(get "/hold?name=page") == ok ]] || fail "/hold page"
+was=-1
+for ((i = 0; i < 60; i++)); do
+    now=$(counter write)
+    ((now == was)) && break
+    was=$now
+    sleep 1
+done
+[[ $(put "$work/small" "next?way=sync") == ok ]] || fail "запись next"
+out=$(get "/moved?from=next&to=page")
+[[ $out == ok ]] || fail "перенос на место page: $out"
+ctl fail write 1 >/dev/null
+out=$(put "$work/new" "other?way=sync")
+hit "запись при замене"
+[[ $out == EIO ]] || fail "файл, который не записался при замене: $out"
+out=$(get /held)
+[[ $out == EIO ]] || fail "fsync замены, записанной до ошибки диска: $out"
+out=$(get /saved/page)
+[[ $out == ok ]] && same page "$work/small" || fail "файл, занявший имя, получил чужую ошибку: $out"
+echo "ok   $FILES_BUS: ошибка замены не достаётся файлу, который занял её имя"
 
 # Отказ на каждом шаге сохранения; об ошибке закрытия Bun.write молчит.
 [[ $(put "$work/old" "doc?way=write") == ok ]] || fail "запись doc"

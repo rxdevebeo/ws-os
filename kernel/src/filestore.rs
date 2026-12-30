@@ -463,15 +463,13 @@ impl State {
         })
     }
 
-    /// Замена файла `path` не записалась.
-    fn keep(&mut self, path: &str, error: i64) {
+    /// Замена файла `old` не записалась. Под его именем мог уже появиться
+    /// другой файл: чужой ошибки он не получает.
+    fn keep(&mut self, old: &Weak<File>, error: i64) {
         self.kept.retain(|(f, _)| f.strong_count() > 0);
-        let Some(Node::File(old)) = self.store.get(path) else {
-            return;
-        };
-        let old = Arc::downgrade(old);
-        if !self.kept.iter().any(|(f, _)| f.ptr_eq(&old)) && self.kept.try_reserve(1).is_ok() {
-            self.kept.push((old, error));
+        let known = self.kept.iter().any(|(f, _)| f.ptr_eq(old));
+        if old.strong_count() > 0 && !known && self.kept.try_reserve(1).is_ok() {
+            self.kept.push((old.clone(), error));
         }
     }
 
@@ -1452,6 +1450,8 @@ pub struct Writer {
     pub id: u64,
     /// Заменить прежний файл с этим именем.
     replace: bool,
+    /// Файл, который был под этим именем при открытии.
+    replaced: Option<Weak<File>>,
     /// Прежний файл открыли без `O_TRUNC`: его длина.
     old: Option<u64>,
     /// Программа закрыла дескриптор: файл дописывается, даже если последний
@@ -1467,7 +1467,7 @@ pub struct Writer {
 impl Writer {
     /// `old` — длина прежнего файла, если его открыли без `O_TRUNC`.
     pub fn open(path: String, replace: bool, old: Option<u64>) -> Result<Arc<Self>, i64> {
-        let id = with(|s| {
+        let (id, replaced) = with(|s| {
             if !(replace && s.file_blocks(&path).is_some()) {
                 s.store.may_create(&path).map_err(refusal)?;
                 s.name_fits(&path)?;
@@ -1477,12 +1477,17 @@ impl Writer {
                 return Err(EMFILE);
             }
             u.drafts += 1;
-            Ok(s.store.new_id())
+            let replaced = match s.store.get(&path) {
+                Some(Node::File(f)) if replace => Some(Arc::downgrade(f)),
+                _ => None,
+            };
+            Ok((s.store.new_id(), replaced))
         })??;
         let w = Arc::new(Self {
             path,
             id,
             replace,
+            replaced,
             old,
             closed: AtomicBool::new(false),
             touched: AtomicU64::new(uptime_ms()),
@@ -1770,8 +1775,8 @@ impl Writer {
             let _ = self.drained(0).await;
             self.abandon();
             // EPERM — ошибка самой программы, а не потеря.
-            if self.replace && e != EPERM {
-                let _ = with(|s| s.keep(&self.path, e));
+            if let Some(old) = self.replaced.as_ref().filter(|_| e != EPERM) {
+                let _ = with(|s| s.keep(old, e));
             }
         }
         {
