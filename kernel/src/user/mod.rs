@@ -38,6 +38,7 @@ mod locks;
 mod locktable;
 pub mod neighbours;
 pub mod netbudget;
+mod per_minute;
 pub mod poll;
 mod posix_timer;
 pub mod pressure;

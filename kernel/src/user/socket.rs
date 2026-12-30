@@ -1102,6 +1102,7 @@ impl Socket {
         let Some(handle) = handle else {
             return -ENETUNREACH;
         };
+        conn.started();
         // Бронь `bind` снимается только теперь: после отказа выше сокет
         // остаётся привязанным, и порт — его.
         if let Some(p) = local_port {

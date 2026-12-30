@@ -11,6 +11,8 @@ pub mod copied;
 pub mod denials;
 #[path = "../../../kernel/src/user/neighbours.rs"]
 pub mod neighbours;
+#[path = "../../../kernel/src/user/per_minute.rs"]
+pub mod per_minute;
 #[path = "../../../kernel/src/user/pi.rs"]
 pub mod pi;
 #[path = "../../../kernel/src/user/io.rs"]

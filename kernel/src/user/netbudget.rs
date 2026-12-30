@@ -23,6 +23,7 @@
 //! буферов: разрыв или долгое ожидание скрыли бы причину.
 
 use super::neighbours::{self, Accepted, Seat};
+use super::per_minute::PerMinute;
 use super::poll::Waiters;
 use crate::sync::IrqMutex;
 use alloc::string::String;
@@ -41,7 +42,6 @@ const MIN_SEND: usize = 1460;
 /// Заголовки датаграммы в счёте (IP и UDP): поток пустых датаграмм тоже
 /// занимает канал.
 pub const DATAGRAM_OVERHEAD: usize = 28;
-const MINUTE_US: u64 = 60_000_000;
 
 /// Скорость: остаток на период и ждущие пополнения.
 pub struct Rate {
@@ -165,35 +165,6 @@ impl Rate {
 /// столько не спрашивает.
 pub const DNS_PER_MIN: u32 = 600;
 
-/// Счёт событий в минуту: остаток и время последнего пополнения.
-struct New {
-    per_min: u32,
-    left: u32,
-    since_us: u64,
-}
-
-impl New {
-    fn take(&mut self) -> bool {
-        if self.per_min == 0 {
-            return true;
-        }
-        let per_min = u64::from(self.per_min);
-        let now = crate::time::uptime_us();
-        let earned = now.saturating_sub(self.since_us).min(MINUTE_US) * per_min / MINUTE_US;
-        if earned > 0 {
-            self.left = (u64::from(self.left) + earned).min(per_min) as u32;
-            // Остаток деления не теряется: время сдвигается на заработанное.
-            self.since_us = (self.since_us + earned * MINUTE_US / per_min)
-                .max(now.saturating_sub(MINUTE_US));
-        }
-        if self.left == 0 {
-            return false;
-        }
-        self.left -= 1;
-        true
-    }
-}
-
 pub struct NetBudget {
     name: String,
     /// Номер счёта, не 0: чьи сокеты (`SocketSet::set_owner`).
@@ -205,8 +176,8 @@ pub struct NetBudget {
     /// Предел соединений сразу; 0 — нет.
     conns_max: AtomicU32,
     conns: AtomicU32,
-    new: IrqMutex<New>,
-    dns: IrqMutex<New>,
+    new: IrqMutex<PerMinute>,
+    dns: IrqMutex<PerMinute>,
     denied: AtomicU64,
     /// Места по правилам (`outbound_conns_to`).
     slots: IrqMutex<Vec<Arc<Slot>>>,
@@ -225,6 +196,8 @@ struct Slot {
 pub struct Conn {
     /// Счёт `outbound_conns`: соединение с другой машиной.
     remote: Option<Arc<NetBudget>>,
+    /// Взято из `outbound_conns_min`, а соединение ещё не начато.
+    unused: bool,
     slots: Vec<Arc<Slot>>,
     /// Место на внутреннем порту: соединение с соседом.
     seat: Option<Seat>,
@@ -239,12 +212,22 @@ impl Conn {
         conn.accepted = Some(accepted);
         conn
     }
+
+    /// Соединение начато: место в `outbound_conns_min` потрачено.
+    pub fn started(&mut self) {
+        self.unused = false;
+    }
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
         if let Some(b) = &self.remote {
             b.conns.fetch_sub(1, Ordering::Relaxed);
+            // Не хватило кучи или порта: SYN не ушёл, и частый повтор не
+            // должен съесть минуту (аудит 25 декабря 2026, SOC-4).
+            if self.unused {
+                b.new.lock().give_back();
+            }
         }
         for s in &self.slots {
             s.used.fetch_sub(1, Ordering::Relaxed);
@@ -279,19 +262,11 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<NetBudget> {
                     conns: AtomicU32::new(0),
                     new: IrqMutex::new(
                         "new connections",
-                        New {
-                            per_min: 0,
-                            left: 0,
-                            since_us: 0,
-                        },
+                        PerMinute::new(0, 0),
                     ),
                     dns: IrqMutex::new(
                         "dns questions",
-                        New {
-                            per_min: DNS_PER_MIN,
-                            left: DNS_PER_MIN,
-                            since_us: crate::time::uptime_us(),
-                        },
+                        PerMinute::new(DNS_PER_MIN, crate::time::uptime_us()),
                     ),
                     denied: AtomicU64::new(0),
                     slots: IrqMutex::new("outbound slots", Vec::new()),
@@ -310,11 +285,7 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<NetBudget> {
     {
         let mut new = budget.new.lock();
         if new.per_min != limits.outbound_conns_min {
-            *new = New {
-                per_min: limits.outbound_conns_min,
-                left: limits.outbound_conns_min,
-                since_us: crate::time::uptime_us(),
-            };
+            *new = PerMinute::new(limits.outbound_conns_min, crate::time::uptime_us());
         }
     }
     {
@@ -390,9 +361,10 @@ impl NetBudget {
             conn.remote = Some(self.clone());
             if max != 0 && before >= max {
                 "outbound_conns"
-            } else if !self.new.lock().take() {
+            } else if !self.new.lock().take(crate::time::uptime_us()) {
                 "outbound_conns_min"
             } else {
+                conn.unused = true;
                 return Some(conn);
             }
         };
@@ -423,7 +395,7 @@ impl NetBudget {
 
     /// Ещё один вопрос к DNS.
     pub fn dns_question(&self) -> bool {
-        self.dns.lock().take()
+        self.dns.lock().take(crate::time::uptime_us())
     }
 }
 
