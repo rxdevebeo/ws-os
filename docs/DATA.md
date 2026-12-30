@@ -531,7 +531,10 @@ with a TPM run `ssh HOST vault recover < spare.txt`.
    An archive that has the same file twice is refused.
    Files keep their modification time, to the second.
    `files import` skips a file that has the same size and time as the one in the
-   archive. To repair a damaged file, delete it before the import.
+   archive. To repair a damaged file, delete it before the import. It stores the files
+   one by one: after an error the answer says how many are in place, and the same
+   command continues. A file that a disk error may have damaged is written again. A
+   directory of the archive does not replace a file with that name.
 4. Deploy the application and check it.
 
 In tests on a small cloud server the first two cases took about two to three

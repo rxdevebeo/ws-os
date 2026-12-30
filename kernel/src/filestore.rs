@@ -584,6 +584,11 @@ pub async fn sync(file: &Arc<File>) -> Result<(), i64> {
     })?
 }
 
+/// Сохранён ли файл наверняка: без сомнений [`sync`] в его данных.
+pub fn sure(file: &Arc<File>) -> bool {
+    with(|s| !s.unsure.iter().any(|u| u.file.as_ptr() == Arc::as_ptr(file))).unwrap_or(false)
+}
+
 async fn committer() {
     loop {
         let wanted = poll_fn(|cx| {

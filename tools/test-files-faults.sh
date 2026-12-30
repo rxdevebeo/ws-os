@@ -9,7 +9,10 @@
 #   - диск забыл каталог посреди фиксации, потому что не удалась запись чужого
 #     файла: перенос не подтверждается, пока он не сохранён;
 #   - записанный заново сохраняется и переживает сбой питания;
-#   - не записалась замена, а имя уже у другого файла: ошибка — не его.
+#   - не записалась замена, а имя уже у другого файла: ошибка — не его;
+#   - files import после ошибки диска пишет файл заново, а не считает его
+#     готовым; каталог поверх файла и порча посреди архива — отказ со счётом
+#     файлов, которые уже на месте.
 #   FILES_BUS  blk (по умолчанию) или scsi
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,6 +24,10 @@ source tools/qemu-server.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 mkdir -p out
 work=$(mktemp -d out/test-files-faults.XXXXXX)
+keys=$(mktemp -d)
+for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
 nbd_port=$((HOST_PORT + 20))
 truncate -s 256M "$work/files.img"
 cat >"$work/m.toml" <<'TOML'
@@ -43,7 +50,7 @@ stop() {
 }
 cleanup() {
     stop
-    rm -rf "${work:?}"
+    rm -rf "${work:?}" "${keys:?}"
 }
 trap cleanup EXIT
 ctl() { python3 -I tools/nbd-power.py ctl $((nbd_port + 1)) "$@"; }
@@ -51,6 +58,10 @@ counter() { ctl stats | python3 -c 'import json, sys; print(json.load(sys.stdin)
 get() { curl --silent --show-error --max-time 120 "$app$1"; }
 put() { curl --silent --show-error --max-time 120 --upload-file "$1" "$app/up/$2"; }
 same() { [[ $(get "/sum/$1") == "$(sha256sum <"$2" | cut -d' ' -f1)" ]]; }
+import() { # import АРХИВ — files import
+    timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 files import <"$1" 2>&1
+}
 boot() {
     python3 -I tools/nbd-power.py "$work/files.img" "$nbd_port" $((nbd_port + 1)) >"$work/nbd.log" 2>&1 &
     nbd=$!
@@ -123,6 +134,42 @@ out=$(get /held)
 out=$(get /saved/page)
 [[ $out == ok ]] && same page "$work/small" || fail "файл, занявший имя, получил чужую ошибку: $out"
 echo "ok   $FILES_BUS: ошибка замены не достаётся файлу, который занял её имя"
+
+# files import.
+python3 -I - "$work" <<'PY'
+import io, sys, tarfile
+def tar(name, entries):
+    with tarfile.open(f"{sys.argv[1]}/{name}.tar", "w", format=tarfile.USTAR_FORMAT) as t:
+        for path, data in entries:
+            f = tarfile.TarInfo(path)
+            f.mtime = 1_000_000_000
+            if data is None:
+                f.type, f.mode = tarfile.DIRTYPE, 0o755
+                t.addfile(f)
+            else:
+                f.size = len(data)
+                t.addfile(f, io.BytesIO(data))
+small = open(f"{sys.argv[1]}/small", "rb").read()
+tar("again", [("app/again", small)])
+tar("over", [("app/first", small), ("app/again", None)])
+tar("bad", [("app/second", small), ("app/third", small)])
+with open(f"{sys.argv[1]}/bad.tar", "r+b") as f:
+    f.seek(512 + 5120)  # заголовок второго файла: имя не сходится с суммой
+    f.write(b"X")
+PY
+sleep 1
+ctl fail flush 1 >/dev/null
+out=$(import "$work/again.tar") && fail "files import при ошибке диска: $out"
+hit "сброс при files import"
+out=$(import "$work/again.tar") || fail "повтор files import: $out"
+out=$(get /saved/again)
+[[ $out == ok ]] && same again "$work/small" || fail "повтор files import не записал файл заново: $out"
+out=$(import "$work/over.tar") && fail "каталог поверх файла: $out"
+[[ $out == *"app/again: a directory in the archive, but a file here"*"1 files are in place"* ]] || fail "каталог поверх файла: $out"
+out=$(import "$work/bad.tar") && fail "испорченный архив: $out"
+[[ $out == *"bad archive"*"1 files are in place"* ]] || fail "испорченный архив: $out"
+same first "$work/small" && same second "$work/small" || fail "файлы до отказа не на месте"
+echo "ok   $FILES_BUS: files import: повтор после ошибки диска пишет заново, отказ называет, сколько файлов на месте"
 
 # Отказ на каждом шаге сохранения; об ошибке закрытия Bun.write молчит.
 [[ $(put "$work/old" "doc?way=write") == ok ]] || fail "запись doc"
