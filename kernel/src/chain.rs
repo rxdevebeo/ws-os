@@ -64,12 +64,14 @@ static MARKER: Marker = Marker {
     epoch: AtomicU64::new(crate::about::EPOCH as u64),
 };
 
-/// Режим сборки: по нему `wsos` узнаёт тестовое ядро и ядро с ключом хоста.
+/// Режим сборки: по нему `wsos` узнаёт тестовое ядро, ядро с ключом хоста и
+/// политику TPM, которую ядро знает.
 #[used]
 #[unsafe(link_section = ".wsos-build")]
 static BUILD: AtomicU64 = AtomicU64::new(
     (crate::config::TEST_ROUTES || crate::config::TRUST_GATEWAY) as u64 * image::BUILD_TEST
-        + crate::ssh::HOST_KEY.is_some() as u64 * image::BUILD_HOST_KEY,
+        + crate::ssh::HOST_KEY.is_some() as u64 * image::BUILD_HOST_KEY
+        + image::BUILD_DRIVERS,
 );
 
 /// Что передал загрузчик: нужно для карты памяти нового ядра.
@@ -109,6 +111,8 @@ pub struct Chosen {
     pub image_epoch: Option<u32>,
     /// Ядро образа измеряет в PCR 11 и себя (`tpm::measure_image`).
     pub image_measured: bool,
+    /// Ядро образа открывает ключ, запечатанный и под драйверы UEFI.
+    pub image_drivers: bool,
 }
 
 const CHOSEN: &str = "chain/release";
@@ -122,7 +126,7 @@ fn hex(bytes: &[u8]) -> String {
 impl Chosen {
     fn render(&self) -> String {
         alloc::format!(
-            "{} {} {} {} {} measured",
+            "{} {} {} {} {} measured drivers",
             self.slot,
             u8::from(self.trial),
             hex(&self.release),
@@ -140,6 +144,7 @@ impl Chosen {
             kernel: crate::ssh::hex32(words.next()?)?,
             image_epoch: words.next().and_then(|w| w.parse().ok()),
             image_measured: words.next() == Some("measured"),
+            image_drivers: words.next() == Some("drivers"),
         })
     }
 }

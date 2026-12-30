@@ -130,9 +130,9 @@ create them: [Installing](INSTALL.md#keys-and-secrets).
 ## TPM
 
 On a machine with TPM 2.0, UEFI and a volume, secrets need not be in the image.
-The machine creates its key, seals it to the boot loader and the kernel it
-started, and gets the secrets over SSH. A copied disk or a changed kernel does not
-open them.
+The machine creates its key, seals it to the UEFI drivers, the boot loader and the
+kernel it started, and gets the secrets over SSH. A copied disk, a changed kernel or an
+added UEFI driver does not open them.
 
 1. Put `volume = true` and `tpm = "required"` at the top of the manifest, and build
    the image with `SEAL=1`.
@@ -152,8 +152,8 @@ open them.
    ssh HOST vault spare
    ```
 
-The spare key is needed after a new image, a moved disk or a lost TPM. Releases,
-also with a new kernel, do not need it. If it got to a stranger, `vault spare new` gives
+The spare key is needed after a new image, a moved disk, a lost TPM or a change of the
+UEFI drivers. Releases, also with a new kernel, do not need it. If it got to a stranger, `vault spare new` gives
 another one, and the old one does not fit this volume any more. The vault key itself stays
 the same, so the old spare key together with an older copy of the volume still opens it,
 and with it the secrets of today. Delete the snapshots made before. If the stranger may
@@ -174,6 +174,9 @@ What you forbade still holds: revoked keys do not log in, and a FIDO2 key with
 - **The volume is empty**, but this TPM has already kept a key. If you attached a new disk
   yourself, run `ssh HOST vault reset confirm` and send the secrets again.
 - **An older kernel without this counter** ran after it and changed those files.
+- **Other UEFI drivers ran before the boot loader** (PCR 2 of the TPM). On your own
+  hardware this can happen after you add, remove or replace a card, or update its firmware.
+  You changed nothing: [it may be an attack](SECURITY.md#the-idea), do not enter the spare key.
 
 If the list of revoked keys is damaged and the image has login keys, `vault recover` keeps
 only the key you logged in with. Add the others again. If the quarantine or the revoked
@@ -181,6 +184,17 @@ release keys are damaged, programs that wait for secrets do not start until you 
 loss: `ssh HOST boot clear --lost`.
 
 The counter does not cover secrets, environment and access rules set from the console.
+
+**The firmware itself is not checked.** The key is not sealed to PCR 0, the register of the
+UEFI firmware. A provider updates the firmware without asking you, and each update would
+lock the machine until you enter the spare key. So replaced firmware on your own hardware
+can take the key. In a cloud the firmware and the TPM both belong to the provider.
+
+Older kernels do not check the UEFI drivers. They go on working: the first boot of a newer
+kernel seals the key again, with the drivers. While the image or a stored release still has
+an older kernel, the volume also keeps a copy of the key without this check. A copy of the
+volume made before the update has it too, and it still opens on this machine. To rule that
+out, move the applications to a new server.
 
 The key crosses the bus of the TPM encrypted, so listening to the bus gives nothing. WS-OS
 does not check who made the TPM: a device soldered between the processor and the chip can

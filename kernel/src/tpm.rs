@@ -1,6 +1,7 @@
 //! TPM 2.0 и измеряемая загрузка.
 //!
-//! Прошивка измеряет загрузчик (PCR 4) и ключи Secure Boot (PCR 7), загрузчик
+//! Прошивка измеряет драйверы UEFI (PCR 2), загрузчик (PCR 4) и ключи Secure Boot
+//! (PCR 7), загрузчик
 //! — ядро, ramdisk и `boot.json` образа (PCR 9, `measure.rs` в загрузчике),
 //! ядро образа — ядро выпуска до перехода в него (PCR 11, [`measure_kernel`]).
 //! С BIOS загрузчик не измеряет ничего, и PCR 9 остаётся нулевым.
@@ -30,12 +31,15 @@ const BASE: u64 = 0xfed4_0000;
 const START_TIS: u32 = 6;
 const START_CRB: u32 = 7;
 
+/// Драйверы UEFI и код плат — измеряет прошивка.
+const PCR_DRIVERS: u8 = 2;
 /// Ядро, ramdisk и настройки образа — измеряет загрузчик.
 const PCR_IMAGE: u8 = 9;
 /// Ядро выпуска — измеряет ядро образа.
 const PCR_RELEASE: u8 = 11;
-/// Что показывает консоль: загрузчик, ключи Secure Boot и два своих.
+/// Что показывает консоль: драйверы UEFI, загрузчик, ключи Secure Boot и два своих.
 const SHOWN: [(u8, &str); wsos_tpm::PCRS.len()] = [
+    (PCR_DRIVERS, "UEFI drivers"),
     (4, "boot loader"),
     (7, "Secure Boot keys"),
     (PCR_IMAGE, "kernel and ramdisk of the image"),
@@ -73,7 +77,7 @@ static TURN: AsyncLock = AsyncLock::new("tpm turn");
 /// Исполнитель ещё не работает: ждать на месте ([`block_on`]).
 static BLOCKING: AtomicBool = AtomicBool::new(false);
 /// Значения [`SHOWN`] при загрузке.
-static VALUES: IrqMutex<Option<[[u8; 32]; 4]>> = IrqMutex::new("tpm values", None);
+static VALUES: IrqMutex<Option<[[u8; 32]; 5]>> = IrqMutex::new("tpm values", None);
 /// Строки для консоли: после выбора ядра ([`measure_image`]) PCR не меняются.
 static TEXT: IrqMutex<String> = IrqMutex::new("tpm text", String::new());
 
@@ -388,20 +392,20 @@ pub async fn set_record(data: &[u8; wsos_tpm::RECORD_LEN]) -> Result<(), String>
 /// Измерен ли образ: на такой машине ключ хранилища запечатывают. Известно
 /// раньше [`measured`] — до выбора ядра.
 pub fn image_measured() -> bool {
-    PORT.lock().is_some() && VALUES.lock().is_some_and(|v| v[2] != [0; 32])
+    PORT.lock().is_some() && VALUES.lock().is_some_and(|v| v[3] != [0; 32])
 }
 
-/// Загрузчик, Secure Boot, образ и ядро выпуска в регистрах TPM — значения
-/// политики [`wsos_tpm::PCRS`]. `Err` — почему запечатать под них нельзя.
-pub fn measured() -> Result<[[u8; 32]; 4], &'static str> {
+/// Драйверы UEFI, загрузчик, Secure Boot, образ и ядро выпуска в регистрах TPM —
+/// значения политики [`wsos_tpm::PCRS`]. `Err` — почему запечатать под них нельзя.
+pub fn measured() -> Result<[[u8; 32]; 5], &'static str> {
     if PORT.lock().is_none() {
         return Err("no TPM 2.0");
     }
     let values = (*VALUES.lock()).ok_or("the TPM does not give its registers")?;
-    if values[2] == [0; 32] {
+    if values[3] == [0; 32] {
         return Err("the boot is not measured (BIOS instead of UEFI)");
     }
-    if values[3] == [0; 32] {
+    if values[4] == [0; 32] {
         return Err("the running kernel is not measured");
     }
     Ok(values)
@@ -526,7 +530,7 @@ pub fn text() -> String {
 
 fn values() -> String {
     let mut t = String::new();
-    let mut all = [[0; 32]; 4];
+    let mut all = [[0; 32]; SHOWN.len()];
     let mut known = 0;
     for (i, (index, about)) in SHOWN.into_iter().enumerate() {
         match pcr(index) {

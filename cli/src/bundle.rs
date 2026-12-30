@@ -839,6 +839,8 @@ pub struct Spec {
     pub epoch: Option<u32>,
     /// Ядро выпуска собрано для тестов.
     pub test_kernel: bool,
+    /// Ядро выпуска знает политику TPM с драйверами UEFI.
+    pub seals_drivers: bool,
 }
 
 impl Spec {
@@ -863,6 +865,7 @@ impl Spec {
             format!("{abi} {}", hex(&Sha256::digest(&elf))).into_bytes(),
         );
         self.test_kernel = wsos_elf::image::is_test_build(&elf);
+        self.seals_drivers = wsos_elf::image::seals_drivers(&elf);
         // Тестовое ядро рабочая машина не примет, а у стендов ключ свой.
         if !self.test_kernel && wsos_elf::image::holds_host_key(&elf) {
             return Err(format!(
@@ -885,6 +888,7 @@ impl Spec {
             .map_err(|e| format!("manifest:{}: {}", e.line, e.msg))?;
         needs.epoch = self.epoch;
         needs.test_kernel = self.test_kernel;
+        needs.seals_drivers = self.seals_drivers;
         // База, собранная раньше или позже этой программы, говорит о себе сама.
         let files = entries(self.base.as_deref().unwrap_or_default()).unwrap_or_default();
         let path = wsos_manifest::base::FILE.trim_start_matches('/').as_bytes();

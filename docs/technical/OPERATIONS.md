@@ -357,8 +357,14 @@ a key that only the right kernel can open.
 | Is the key sealed, was the spare one taken | `ssh HOST vault` |
 | Send secrets to a new machine | `HOST_FINGERPRINT=SHA256:… tools/secrets-send.sh HOST` |
 | Take the spare key (once) | `ssh HOST vault spare` |
-| Open the secrets after a new image, a moved disk, a lost TPM or an older copy of the volume | `ssh HOST vault recover < spare.txt` |
+| Open the secrets after a new image, a moved disk, a lost TPM, a change of the UEFI drivers or an older copy of the volume | `ssh HOST vault recover < spare.txt` |
 | No spare key: start with a new one and send the secrets again | `ssh HOST vault reset confirm` |
+
+The key is sealed to these registers of the TPM: 2 (UEFI drivers and option ROMs), 4 (boot
+loader), 7 (Secure Boot keys), 9 (kernel and ramdisk of the image) and 11 (the running
+kernel). `ssh HOST boot` shows them. Kernels that do not know register 2 get a copy sealed
+to the other four. The firmware (register 0) is
+[left out on purpose](../SECRETS.md#tpm).
 
 Before writing a new image, make sure the spare key is at hand: without it the
 secrets have to be sent again. Releases, including those with a new kernel, do

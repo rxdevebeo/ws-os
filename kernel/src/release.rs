@@ -211,6 +211,7 @@ fn learn_from(r: &crate::bundle::Ramdisk, sha256: [u8; 32], key: [u8; 32]) -> Fa
         .and_then(|t| core::str::from_utf8(t).ok())
         .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
     let kernel = kernel_change(r.kernel_ref).unwrap_or(None);
+    note_drivers(kernel, r.needs);
     let floors = floors_of(manifest.as_ref(), kernel.map(|_| epoch_of(r.needs)));
     let fit = Fit::of(manifest.as_ref(), r.kernel_ref.is_some());
     learn(sha256, key, kernel, floors, fit)
@@ -221,6 +222,17 @@ fn floors_of(m: Option<&wsos_manifest::Manifest>, os_epoch: Option<u32>) -> rel:
         data_format: m.and_then(|m| m.data_format).unwrap_or(0),
         release_epoch: m.and_then(|m| m.release_epoch).unwrap_or(0),
         os_epoch,
+    }
+}
+
+/// Говорит [`crate::vaultkey`], под какую политику запечатывать ключ ядру
+/// `kernel`; `needs` — раздел выпуска, подпись которого проверена.
+fn note_drivers(kernel: Option<[u8; 32]>, needs: Option<&[u8]>) {
+    let needs = needs.and_then(wsos_manifest::needs::Needs::parse);
+    if let Some(kernel) = kernel
+        && needs.is_some_and(|n| n.seals_drivers)
+    {
+        crate::vaultkey::knows_drivers(kernel);
     }
 }
 
@@ -1124,6 +1136,7 @@ fn start_kernel(
         kernel,
         image_epoch: Some(crate::about::EPOCH),
         image_measured: true,
+        image_drivers: true,
     };
     match crate::chain::boot(file, &chosen) {
         Ok(never) => match never {},
@@ -3342,6 +3355,7 @@ pub async fn set_held(
         _ => {}
     }
     let from_memory = memory.is_some();
+    note_drivers(kernel, w.section(wsos_manifest::needs::SECTION));
     // Ключ хранилища для ядра выпуска — на том раньше заголовка выпусков
     // и раньше, чем стёрт прежний выпуск слота.
     let _sealed = crate::vaultkey::prepare(kernel).await?;

@@ -13,6 +13,10 @@
 //! - При обычной загрузке копии только стираются. Заголовок диска выпусков не
 //!   подписан: копия под ядро, на которое он указывает, дала бы ключ старому
 //!   подписанному выпуску, подложенному на диск.
+//! - Прежние ядра запечатывали ключ, не называя драйверов UEFI. Ядру, которое
+//!   иначе не умеет, копия делается по-прежнему ([`policy`]): без неё возврат к
+//!   нему запер бы машину. Копию по-прежнему для себя ядро открывает один раз
+//!   и заменяет ([`Settle::Upgrade`]).
 //! - Ни одна копия не подошла — машина заперта ([`locked`]): работает без
 //!   секретов и ждёт запасной ключ владельца ([`recover`]). Служебные файлы
 //!   тома тогда не проверить, и ядро берёт из них только запреты
@@ -152,9 +156,40 @@ fn set(mode: Mode, key: Option<Key>, why: impl Into<String>) {
     st.why = why.into();
 }
 
-fn policy(values: &[[u8; 32]; 4], kernel: Option<[u8; 32]>) -> [u8; 32] {
-    let [loader, boot, image, _] = *values;
-    wsos_tpm::policy(&[loader, boot, image, tpm::release_pcr(kernel.as_ref())])
+/// Ядра выпусков, которые знают политику с драйверами UEFI.
+static DRIVERS: IrqMutex<Vec<[u8; 32]>> = IrqMutex::new("vault key kernels", Vec::new());
+
+/// Ядро выпуска `kernel` открывает ключ, запечатанный и под драйверы UEFI.
+pub fn knows_drivers(kernel: [u8; 32]) {
+    const MAX: usize = 16;
+    let mut known = DRIVERS.lock();
+    known.retain(|k| *k != kernel);
+    if known.len() >= MAX {
+        known.remove(0);
+    }
+    known.push(kernel);
+}
+
+/// Ядро, которое работает: `None` — ядро образа.
+fn running() -> Option<[u8; 32]> {
+    crate::chain::chosen().map(|c| c.kernel)
+}
+
+/// Политика ядра `kernel` (`None` — ядро образа) в этой загрузке. О ядре
+/// ничего не известно — прежняя: её открывает любое.
+fn policy(values: &[[u8; 32]; 5], kernel: Option<[u8; 32]>) -> [u8; 32] {
+    let mut values = *values;
+    values[4] = tpm::release_pcr(kernel.as_ref());
+    let drivers = kernel == running()
+        || match kernel {
+            Some(k) => DRIVERS.lock().contains(&k),
+            None => crate::chain::chosen().is_none_or(|c| c.image_drivers),
+        };
+    if drivers {
+        wsos_tpm::policy(&values)
+    } else {
+        wsos_tpm::old_policy(&values)
+    }
 }
 
 /// Файл копий с тома; `None` — файла нет, `Err` — он испорчен.
@@ -198,14 +233,14 @@ fn start() {
         (Some(Ok(file)), measured) => {
             STATE.lock().spare = file.spare.is_some();
             match measured.map_err(String::from).and_then(|v| open(&file, &v)) {
-                Ok(key) => {
+                Ok((key, settling)) => {
                     set(Mode::Open, Some(key), "");
                     if let Err(why) = volume::check_fresh() {
                         lock(alloc::format!("its system files are not the last ones: {why}"));
                         return;
                     }
                     log!("vault", "the vault key is unsealed by the TPM");
-                    executor::spawn(settle(Settle::Boot));
+                    executor::spawn(settle(settling));
                 }
                 Err(why) => {
                     let _ = volume::read_count();
@@ -251,24 +286,28 @@ fn as_key(data: &[u8]) -> Result<Key, String> {
     Ok(Zeroizing::new(key))
 }
 
-fn open(file: &KeyFile, values: &[[u8; 32]; 4]) -> Result<Key, String> {
+/// Ключ и что сделать с копиями после загрузки.
+fn open(file: &KeyFile, values: &[[u8; 32]; 5]) -> Result<(Key, Settle), String> {
     // По самим регистрам: неизмеренное ядро выпуска копии не получит.
-    let copy = file.copy(&wsos_tpm::policy(values)).ok_or(
-        "no copy of the key for this boot (another image, kernel, boot loader or Secure Boot keys)",
-    )?;
+    let own = file.copy(&wsos_tpm::policy(values));
+    let old = || file.copy(&wsos_tpm::old_policy(values));
+    let (copy, pcrs, settling) = own
+        .map(|c| (c, &wsos_tpm::PCRS[..], Settle::Boot))
+        .or_else(|| old().map(|c| (c, &wsos_tpm::OLD_PCRS[..], Settle::Upgrade)))
+        .ok_or("no copy of the key for this boot (another image, kernel, boot loader, UEFI driver or Secure Boot keys)")?;
     let mut last = String::new();
     for _ in 0..TRIES {
-        match tpm::block_on(unseal(&copy.blob)) {
-            Ok(key) => return Ok(key),
+        match tpm::block_on(unseal(&copy.blob, pcrs)) {
+            Ok(key) => return Ok((key, settling)),
             Err(e) => last = e,
         }
     }
     Err(last)
 }
 
-async fn unseal(blob: &[u8]) -> Result<Key, String> {
+async fn unseal(blob: &[u8], pcrs: &[u8]) -> Result<Key, String> {
     let bus = tpm::bus().await?;
-    as_key(&wsos_tpm::unseal(&bus, blob).await?)
+    as_key(&wsos_tpm::unseal(&bus, blob, pcrs).await?)
 }
 
 /// Новые копии ключа под политики `wanted`.
@@ -293,7 +332,7 @@ fn random() -> Result<Key, String> {
 /// Новый ключ и его копии: для ядра образа и работающего. Ключ идёт в дело,
 /// только если TPM его тут же открыл: иначе подписанное им пропало бы со
 /// следующей загрузкой.
-async fn fresh(values: &[[u8; 32]; 4]) -> Result<(Key, KeyFile), String> {
+async fn fresh(values: &[[u8; 32]; 5]) -> Result<(Key, KeyFile), String> {
     let key = random()?;
     let mut wanted = alloc::vec![policy(values, None)];
     let current = wsos_tpm::policy(values);
@@ -306,7 +345,7 @@ async fn fresh(values: &[[u8; 32]; 4]) -> Result<(Key, KeyFile), String> {
         spare: None,
     };
     let own = file.copy(&current).ok_or("no copy for this boot")?;
-    if unseal(&own.blob).await? != key {
+    if unseal(&own.blob, &wsos_tpm::PCRS).await? != key {
         return Err("it returned another key".into());
     }
     Ok((key, file))
@@ -314,7 +353,7 @@ async fn fresh(values: &[[u8; 32]; 4]) -> Result<(Key, KeyFile), String> {
 
 /// Первая загрузка. Файл копий ставится в память сразу: любая фиксация тома,
 /// в которой есть подписанное ключом, несёт и копии.
-fn create(values: &[[u8; 32]; 4]) -> Result<(), String> {
+fn create(values: &[[u8; 32]; 5]) -> Result<(), String> {
     let (key, file) = tpm::block_on(fresh(values))?;
     volume::place_kernel_file(FILE, &file.encode()).map_err(|_| "no memory")?;
     set(Mode::Open, Some(key), "");
@@ -354,8 +393,9 @@ async fn save(file: &KeyFile) -> Result<(), String> {
 }
 
 /// Дописывает недостающие копии для ядер `kernels`; `renew` — все заново:
-/// прежние мог сделать другой TPM, и они не откроются.
-async fn add(needed: &release::Needed, renew: bool) -> Result<(), String> {
+/// прежние мог сделать другой TPM, и они не откроются. `check` — открыть
+/// новую копию для этой загрузки до записи.
+async fn add(needed: &release::Needed, renew: bool, check: bool) -> Result<(), String> {
     let kernels = &needed.kernels;
     let values = tpm::measured()?;
     let key = STATE.lock().key.clone().ok_or("the vault key is locked")?;
@@ -368,9 +408,9 @@ async fn add(needed: &release::Needed, renew: bool) -> Result<(), String> {
     if !missing.is_empty() {
         file.add(seal(&key, &missing).await?, &wanted);
         // «Запечатан» — только если TPM копию для этой загрузки открывает.
-        if renew
+        if check
             && let Some(own) = file.copy(&wsos_tpm::policy(&values))
-            && unseal(&own.blob).await? != key
+            && unseal(&own.blob, &wsos_tpm::PCRS).await? != key
         {
             return Err("the TPM returned another key".into());
         }
@@ -461,7 +501,7 @@ pub async fn prepare(kernel: Option<[u8; 32]>) -> Result<Prepared, Refusal> {
     executor::detached(async move {
         let mut needed = release::needed().await;
         needed.kernels.push(kernel);
-        add(&needed, false).await?;
+        add(&needed, false, false).await?;
         cut("copies written, the release header is not").await;
         Ok(Prepared(Some(turn)))
     })
@@ -492,6 +532,8 @@ pub fn changed() {
 enum Settle {
     /// Обычная загрузка: только стереть лишние.
     Boot,
+    /// Ключ открыт прежней копией: сделать этому ядру новую, прежнюю стереть.
+    Upgrade,
     Changed,
     /// Ключ новый: дописать недостающие.
     Fill,
@@ -518,9 +560,18 @@ async fn settle_held(when: Settle) {
         return;
     }
     let needed = release::needed().await;
-    if matches!(when, Settle::Fill | Settle::Renew)
-        && let Err(e) = add(&needed, when == Settle::Renew).await
-    {
+    let renew = when == Settle::Renew;
+    let added = match when {
+        Settle::Fill | Settle::Renew => add(&needed, renew, renew).await,
+        // Только себе: заголовок диска выпусков не подписан.
+        Settle::Upgrade => {
+            let kernels = alloc::vec![running()];
+            let own = release::Needed { kernels, complete: false, unread: false };
+            add(&own, false, true).await
+        }
+        Settle::Boot | Settle::Changed => Ok(()),
+    };
+    if let Err(e) = added {
         log!("vault", "WARNING: {e}");
         return;
     }

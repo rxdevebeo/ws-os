@@ -245,9 +245,10 @@ Each procedure is recorded in the signed journal.
   and `/files` ([details](docs/SECRETS.md#encrypted-disks)).
 - **Sealed in the TPM.** With TPM 2.0 the machine creates its own vault key and
   seals it to the measured boot chain. Secrets are delivered over SSH after the
-  first boot and are not in the image; a copied disk or a replaced kernel does not
-  open them. The TPM also counts changes of revoked keys, login keys and quarantine:
-  an older copy of the volume locks the secrets until the owner enters the spare key.
+  first boot and are not in the image; a copied disk, a replaced kernel or an
+  added UEFI driver does not open them. The TPM also counts changes of revoked
+  keys, login keys and quarantine: an older copy of the volume locks the secrets
+  until the owner enters the spare key.
 - **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
   touch per release. A code-only key for CI or an AI agent can change program
   files but not the manifest, the kernel, or `wsos-out` and its rules (`out.toml`).

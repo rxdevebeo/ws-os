@@ -189,9 +189,11 @@ pub fn chain_marker(file: &[u8]) -> Result<(u64, u32), Error> {
 /// Раздел ядра с режимом сборки (u64, 0 — рабочая): тестовое ядро не отличить
 /// иначе от рабочего. У ядер, собранных раньше, раздела нет.
 pub const BUILD_SECTION: &str = ".wsos-build";
-/// Биты режима: ядро для тестов; в ядре лежит закрытый ключ хоста SSH.
+/// Биты режима: ядро для тестов; в ядре лежит закрытый ключ хоста SSH; ядро
+/// запечатывает ключ хранилища и под драйверы UEFI (PCR 2).
 pub const BUILD_TEST: u64 = 1;
 pub const BUILD_HOST_KEY: u64 = 2;
+pub const BUILD_DRIVERS: u64 = 4;
 
 /// Собрано ли ядро `file` для тестов.
 pub fn is_test_build(file: &[u8]) -> bool {
@@ -202,6 +204,11 @@ pub fn is_test_build(file: &[u8]) -> bool {
 /// получил файл.
 pub fn holds_host_key(file: &[u8]) -> bool {
     build_mode(file) & BUILD_HOST_KEY != 0
+}
+
+/// Открывает ли ядро `file` ключ, запечатанный под драйверы UEFI.
+pub fn seals_drivers(file: &[u8]) -> bool {
+    build_mode(file) & BUILD_DRIVERS != 0
 }
 
 fn build_mode(file: &[u8]) -> u64 {

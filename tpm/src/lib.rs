@@ -44,8 +44,12 @@ pub trait Transport {
     fn random(&self, out: &mut [u8]) -> Result<(), String>;
 }
 
-/// Регистры политики: загрузчик, Secure Boot, образ, ядро выпуска.
-pub const PCRS: [u8; 4] = [4, 7, 9, 11];
+/// Регистры политики: драйверы UEFI, загрузчик, Secure Boot, образ, ядро
+/// выпуска. Саму прошивку (PCR 0) политика не называет: её обновляет площадка,
+/// и машина запиралась бы без участия владельца.
+pub const PCRS: [u8; 5] = [2, 4, 7, 9, 11];
+/// То же у ядер, которые запечатывали без драйверов UEFI.
+pub const OLD_PCRS: [u8; 4] = [4, 7, 9, 11];
 /// Наибольший запечатываемый секрет (`MAX_SYM_DATA` в спецификации).
 pub const MAX_SECRET: usize = 128;
 
@@ -250,10 +254,10 @@ impl<'a> In<'a> {
     }
 }
 
-/// Выбор регистров [`PCRS`] в банке SHA-256.
-fn selection() -> Vec<u8> {
+/// Выбор регистров `pcrs` в банке SHA-256.
+fn selection(pcrs: &[u8]) -> Vec<u8> {
     let mut bits = [0u8; 3];
-    for p in PCRS {
+    for p in pcrs {
         bits[usize::from(p / 8)] |= 1 << (p % 8);
     }
     Out::new()
@@ -266,10 +270,19 @@ fn selection() -> Vec<u8> {
 }
 
 /// Политика «эти регистры имеют эти значения» — в порядке [`PCRS`].
-pub fn policy(values: &[[u8; 32]; 4]) -> [u8; 32] {
-    let all = hash(&values.each_ref().map(|v| &v[..]));
+pub fn policy(values: &[[u8; 32]; 5]) -> [u8; 32] {
+    named(&PCRS, values)
+}
+
+/// Политика по [`OLD_PCRS`] из тех же значений.
+pub fn old_policy(values: &[[u8; 32]; 5]) -> [u8; 32] {
+    named(&OLD_PCRS, &values[1..])
+}
+
+fn named(pcrs: &[u8], values: &[[u8; 32]]) -> [u8; 32] {
+    let all = hash(&[values.as_flattened()]);
     let code = CC_POLICY_PCR.to_be_bytes();
-    hash(&[&[0; 32], &code, &selection(), &all])
+    hash(&[&[0; 32], &code, &selection(pcrs), &all])
 }
 
 /// Имя объекта: алгоритм и хеш открытой части.
@@ -589,8 +602,13 @@ async fn create(
     Ok(Out::new().sized(private).sized(made).0.to_vec())
 }
 
-/// Открывает блок. Другие значения PCR или другой TPM — ошибка.
-pub async fn unseal(t: &impl Transport, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+/// Открывает блок, запечатанный под регистры `pcrs` ([`PCRS`] или
+/// [`OLD_PCRS`]). Другие их значения или другой TPM — ошибка.
+pub async fn unseal(
+    t: &impl Transport,
+    blob: &[u8],
+    pcrs: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut b = In(blob);
     let (_, public) = (b.sized()?, b.sized()?);
     let name = name(public);
@@ -598,7 +616,7 @@ pub async fn unseal(t: &impl Transport, blob: &[u8]) -> Result<Zeroizing<Vec<u8>
         return Err("bad sealed key".into());
     }
     let storage = Storage::open(t).await?;
-    let out = open_blob(t, &storage, blob, &name).await;
+    let out = open_blob(t, &storage, blob, &name, pcrs).await;
     flush(t, storage.handle).await;
     out
 }
@@ -608,13 +626,14 @@ async fn open_blob(
     storage: &Storage,
     blob: &[u8],
     name: &[u8],
+    pcrs: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let body = no_password(Out::new().u32(storage.handle)).raw(blob).0;
     let answer = call(t, SESSIONS, CC_LOAD, &body).await?;
     let object = In(&answer).u32()?;
     let out = match Session::open(t, storage, SESSION_POLICY).await {
         Ok(mut session) => {
-            let out = unseal_loaded(t, &mut session, (object, name)).await;
+            let out = unseal_loaded(t, &mut session, (object, name), pcrs).await;
             flush(t, session.handle).await;
             out
         }
@@ -628,9 +647,10 @@ async fn unseal_loaded(
     t: &impl Transport,
     session: &mut Session,
     object: (u32, &[u8]),
+    pcrs: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     // Значения TPM берёт из своих регистров.
-    let body = Out::new().u32(session.handle).u16(0).raw(&selection()).0;
+    let body = Out::new().u32(session.handle).u16(0).raw(&selection(pcrs)).0;
     call(t, NO_SESSIONS, CC_POLICY_PCR, &body).await?;
     let answer = session.run(t, CC_UNSEAL, object, &[], &[], ENCRYPT).await?;
     Ok(Zeroizing::new(In(&answer).sized()?.to_vec()))
@@ -764,15 +784,19 @@ mod tests {
 
     #[test]
     fn policy_depends_on_every_register() {
-        let base = [[0; 32]; 4];
+        let base = [[0; 32]; 5];
         let mut seen = alloc::vec![policy(&base)];
-        for i in 0..4 {
+        for i in 0..5 {
             let mut v = base;
             v[i][31] = 1;
             seen.push(policy(&v));
         }
+        let mut driver = base;
+        driver[0][31] = 1;
+        assert_eq!(old_policy(&base), old_policy(&driver));
+        seen.push(old_policy(&base));
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 7);
     }
 }

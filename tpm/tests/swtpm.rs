@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::task::{Context, Poll, Waker};
 use wsos_tpm::{
-    Count, RECORD_LEN, Transport, advance, count, make_counter, policy, record, release_pcr, seal,
-    set_record, unseal,
+    Count, OLD_PCRS, PCRS, RECORD_LEN, Transport, advance, count, make_counter, old_policy, policy,
+    record, release_pcr, seal, set_record, unseal,
 };
 
 struct Tpm {
@@ -191,23 +191,23 @@ fn seals_and_unseals() {
     let zero = [0; 32];
     let nine = sha(&[&zero, &sha(&[b"image"])]);
     let kernel = [7; 32];
-    let image = policy(&[zero, zero, nine, release_pcr(None)]);
-    let release = policy(&[zero, zero, nine, release_pcr(Some(&kernel))]);
+    let image = policy(&[zero, zero, zero, nine, release_pcr(None)]);
+    let release = policy(&[zero, zero, zero, nine, release_pcr(Some(&kernel))]);
     let tpm = Tpm::start(&swtpm, &base.join("a"));
     tpm.event(9, b"image");
     let blobs = wait(seal(&tpm, &secret, &[image, release])).unwrap();
     assert_eq!(blobs.len(), 2);
     // Ядро не измерено: не открывается ничего (аудит 2026-12-23, В-1).
-    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
-    let refused = wait(unseal(&tpm, &blobs[1])).unwrap_err();
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
+    let refused = wait(unseal(&tpm, &blobs[1], &PCRS)).unwrap_err();
     assert!(refused.contains("0x15e"), "{refused}");
 
     // Ядро выпуска измерено: открывается его копия, копия образа — нет.
     let mut data = wsos_tpm::RELEASE_TAG.to_vec();
     data.extend(kernel);
     tpm.event(11, &data);
-    assert_eq!(**wait(unseal(&tpm, &blobs[1])).unwrap(), secret);
-    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    assert_eq!(**wait(unseal(&tpm, &blobs[1], &PCRS)).unwrap(), secret);
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
 
     // Ключа нет ни в одной команде и ни в одном ответе.
     let wire = tpm.wire.borrow();
@@ -217,13 +217,13 @@ fn seals_and_unseals() {
 
     // Объекты и сессии сняты: у TPM их помещаются единицы. И после ошибок.
     for i in 0..12 {
-        assert!(wait(unseal(&tpm, &blobs[0])).is_err(), "{i}");
-        wait(unseal(&tpm, &blobs[1])).unwrap();
+        assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err(), "{i}");
+        wait(unseal(&tpm, &blobs[1], &PCRS)).unwrap();
         wait(seal(&tpm, &secret, &[image])).unwrap();
     }
     // Подделанный ответ и испорченный блок.
     tpm.spoil.set(0x15e);
-    let forged = wait(unseal(&tpm, &blobs[1])).unwrap_err();
+    let forged = wait(unseal(&tpm, &blobs[1], &PCRS)).unwrap_err();
     assert!(forged.contains("forged"), "{forged}");
     tpm.spoil.set(0x153);
     assert!(
@@ -234,26 +234,60 @@ fn seals_and_unseals() {
     tpm.spoil.set(0);
     let mut bad = blobs[1].clone();
     bad[40] ^= 1;
-    assert!(wait(unseal(&tpm, &bad)).is_err());
-    assert!(wait(unseal(&tpm, &blobs[1][..50])).is_err());
+    assert!(wait(unseal(&tpm, &bad, &PCRS)).is_err());
+    assert!(wait(unseal(&tpm, &blobs[1][..50], &PCRS)).is_err());
     drop(tpm);
 
     // Перезагрузка: регистры снова нулевые, ключ хранения тот же.
     let tpm = Tpm::start(&swtpm, &base.join("a"));
-    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
     tpm.event(9, b"image");
-    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
     // Ядро образа измерило себя: открывается его копия, копия выпуска — нет.
     tpm.event(11, &wsos_tpm::IMAGE_TAG);
-    assert_eq!(**wait(unseal(&tpm, &blobs[0])).unwrap(), secret);
-    assert!(wait(unseal(&tpm, &blobs[1])).is_err());
+    assert_eq!(**wait(unseal(&tpm, &blobs[0], &PCRS)).unwrap(), secret);
+    assert!(wait(unseal(&tpm, &blobs[1], &PCRS)).is_err());
     drop(tpm);
 
     // Другой TPM с теми же значениями регистров.
     let tpm = Tpm::start(&swtpm, &base.join("b"));
     tpm.event(9, b"image");
     tpm.event(11, &wsos_tpm::IMAGE_TAG);
-    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
+    drop(tpm);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Драйвер UEFI, измеренный до загрузчика, закрывает ключ; копию прежнего ядра,
+/// которая драйверов не называла, — нет, и открыть её можно только по-старому.
+#[test]
+fn a_uefi_driver_locks_the_key() {
+    let Some(swtpm) = swtpm() else { return };
+    let base = std::env::temp_dir().join(format!("wsos-tpm-drivers-{}", std::process::id()));
+    let secret = [5; 32];
+    let zero = [0; 32];
+    let nine = sha(&[&zero, &sha(&[b"image"])]);
+    let values = [zero, zero, zero, nine, release_pcr(None)];
+    let boot = |driver: bool| {
+        let tpm = Tpm::start(&swtpm, &base);
+        if driver {
+            tpm.event(2, b"driver");
+        }
+        tpm.event(9, b"image");
+        tpm.event(11, &wsos_tpm::IMAGE_TAG);
+        tpm
+    };
+    let tpm = boot(false);
+    let blobs = wait(seal(&tpm, &secret, &[policy(&values), old_policy(&values)])).unwrap();
+    assert_eq!(**wait(unseal(&tpm, &blobs[0], &PCRS)).unwrap(), secret);
+    assert_eq!(**wait(unseal(&tpm, &blobs[1], &OLD_PCRS)).unwrap(), secret);
+    assert!(wait(unseal(&tpm, &blobs[0], &OLD_PCRS)).is_err());
+    assert!(wait(unseal(&tpm, &blobs[1], &PCRS)).is_err());
+    drop(tpm);
+    let tpm = boot(true);
+    assert!(wait(unseal(&tpm, &blobs[0], &PCRS)).is_err());
+    assert!(wait(unseal(&tpm, &blobs[0], &OLD_PCRS)).is_err());
+    assert_eq!(**wait(unseal(&tpm, &blobs[1], &OLD_PCRS)).unwrap(), secret);
     drop(tpm);
     std::fs::remove_dir_all(&base).unwrap();
 }

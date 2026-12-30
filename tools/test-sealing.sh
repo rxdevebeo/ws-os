@@ -4,7 +4,8 @@
 #   first     первая загрузка: питание пропало до первой записи на том; ключ,
 #             ключ хоста и журнал — свои, закрытые секреты образа не читаются;
 #             программа ждёт secret set; запасной ключ выдаётся один раз;
-#             после перезагрузки всё открывается само;
+#             после перезагрузки всё открывается само; с чужим драйвером UEFI
+#             машина заперта, без него открывается снова;
 #   release   выпуск с новым ядром: обрыв до заголовка выпусков и после него,
 #             проба открывает ключ, отмена стирает её копию; подтверждение
 #             стирает копию прежнего ядра (обрыв до стирания), откат запечатывает
@@ -223,6 +224,20 @@ if part first; then
     log_has "audit: journal on" || fail "журнал после перезагрузки: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
     echo "ok   перезагрузка: TPM открыл ключ, секрет, журнал и ключ хоста на месте"
+    drivers() { grep -aoE "tpm: PCR 2 [0-9a-f]{64}" "$log" | tail -1; }
+    clean=$(drivers)
+    [[ $clean =~ [1-9a-f]$|[1-9a-f]{2} ]] || fail "PCR 2 не измерен: $clean"
+    off
+    UEFI_DRIVER=1 WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    [[ $(drivers) != "$clean" ]] || fail "драйвер UEFI не изменил PCR 2: $clean"
+    wait_log "vault: ERROR: the vault key does not open: no copy of the key for this boot" 5 || fail "ключ открылся с чужим драйвером UEFI: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH запертой машины не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
+    boot
+    opened
+    [[ $(drivers) == "$clean" ]] || fail "PCR 2 без драйвера: $(drivers), а был $clean"
+    [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
+    echo "ok   чужой драйвер UEFI: машина заперта; без него ключ открылся сам"
 fi
 
 if part release; then

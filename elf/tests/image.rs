@@ -129,7 +129,7 @@ fn damaged_files_do_not_panic() {
 
 #[test]
 fn a_test_kernel_says_so() {
-    use wsos_elf::image::{BUILD_SECTION, holds_host_key, is_test_build};
+    use wsos_elf::image::{BUILD_SECTION, holds_host_key, is_test_build, seals_drivers};
     let kernel = |mode: u64| {
         let mut f = good();
         put(&mut f, 0x3060, &8u64.to_le_bytes());
@@ -142,6 +142,8 @@ fn a_test_kernel_says_so() {
     assert!(!is_test_build(&good()), "a kernel before the mark");
     let both = |mode| (is_test_build(&kernel(mode)), holds_host_key(&kernel(mode)));
     assert_eq!([both(0), both(1), both(2), both(3)], [(false, false), (true, false), (false, true), (true, true)]);
+    assert_eq!([0, 3, 4, 7].map(|mode| seals_drivers(&kernel(mode))), [false, false, true, true]);
+    assert!(!seals_drivers(&good()), "a kernel before the mark");
 }
 
 /// Выпуск принимает только ядро WS-OS: по этой отметке его отличают от любого

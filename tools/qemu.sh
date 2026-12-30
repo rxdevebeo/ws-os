@@ -45,6 +45,8 @@
 #         немодифицированное ядро. QMP_ADDRESS — то же полным адресом QEMU
 #         (unix:ПУТЬ): так монитор открывает wsos dev test
 #   UDP_PORTS  порты UDP гостя, проброшенные с хоста (см. ниже)
+#   UEFI_DRIVER=1  ещё одно устройство, в ПЗУ которого лежит драйвер UEFI: прошивка
+#         измеряет его в PCR 2. Ядро это устройство не знает
 #   NIC   модель сетевой карты QEMU вместо virtio-net-pci: e1000, e1000e, igb
 #         (драйвер drv-e1000)
 #   NETDEV  сеть QEMU вместо user-сети с пробросом порта (например, dgram для
@@ -274,6 +276,9 @@ if [[ -n ${TPM:-} ]]; then
     -device "${TPM_DEVICE:-tpm-crb},tpmdev=tpm0")
 fi
 
+driver=()
+[[ ${UEFI_DRIVER:-0} == 1 ]] && driver=(-device edu,romfile=efi-e1000.rom)
+
 exec qemu-system-x86_64 -machine "$MACHINE" -accel "$accel" -m "${MEMORY:-256M}" -smp "${SMP:-1}" ${CPU:+-cpu "$CPU"} \
     -display "${DISPLAY_OPT:-none}" "${no_reboot[@]}" \
     "${firmware[@]}" \
@@ -284,5 +289,5 @@ exec qemu-system-x86_64 -machine "$MACHINE" -accel "$accel" -m "${MEMORY:-256M}"
     "${rng[@]}" \
     -device "${NIC:-virtio-net-pci},netdev=n0${net_bus[*]}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    "${qmp[@]}" "${rtc[@]}" "${tpm[@]}" \
+    "${qmp[@]}" "${rtc[@]}" "${tpm[@]}" "${driver[@]}" \
     -serial stdio "$@"

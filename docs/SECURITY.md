@@ -33,7 +33,7 @@ do not get the old secrets, and you can notice it: the secrets are gone, the hos
 is another one, and your spare key does not fit.
 
 So a TPM protects secrets, not the console, and the data only with `encrypt = true`. If a server is suddenly
-`vault-locked` and you did not change the image or the disks, treat it as an attack: look
+`vault-locked` and you did not change the image, the disks or the cards, treat it as an attack: look
 at `ssh HOST vault` for the reason before you enter the spare key, and compare the host
 key with the serial console.
 

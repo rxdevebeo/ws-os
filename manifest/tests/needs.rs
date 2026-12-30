@@ -58,6 +58,9 @@ fn section_text() {
     assert_eq!(Needs::parse(kernel.text().as_bytes()), Some(kernel.clone()));
     let test = Needs { test_kernel: true, ..kernel.clone() };
     assert_eq!(Needs::parse(test.text().as_bytes()), Some(test));
+    let drivers = Needs { seals_drivers: true, ..kernel.clone() };
+    assert!(drivers.text().ends_with("epoch 7\nseals-drivers 1\n"));
+    assert_eq!(Needs::parse(drivers.text().as_bytes()), Some(drivers));
     assert_eq!(Needs::parse(format!("{}epoch 1\n", kernel.text()).as_bytes()), None);
     let twice = format!("{}wsos 1.0\n", n.text());
     assert_eq!(Needs::parse(twice.as_bytes()), None);
