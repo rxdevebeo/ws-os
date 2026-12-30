@@ -21,6 +21,9 @@ jobs:
             scenarios: net,ssh
           - area: userland
             scenarios: user,abi,smp
+          # Ответы вызовов — те же, что у Linux; файлы на ядре программы.
+          - area: linux-answers
+            scenarios: abi-diff,file-calls
           - area: frame-reserve
             scenarios: frame-reserve
           - area: storage
@@ -47,6 +50,8 @@ jobs:
             scenarios: log-power
           - area: log-wrap
             scenarios: log-wrap
+          - area: log-files
+            scenarios: log-files
           - area: tls
             scenarios: tls,h2
             bun: true
@@ -104,6 +109,9 @@ jobs:
           # Целость данных: сбой питания посреди записи, SQLite, снимки тома.
           - area: power
             scenarios: power,volume-names
+          - area: files
+            scenarios: files,files-swap
+            bun: true
           - area: files-faults
             scenarios: files-faults
             bun: true
@@ -134,6 +142,10 @@ jobs:
           - area: gateway
             scenarios: gateway
             bun: true
+          - area: sites
+            scenarios: cache,domains
+            bun: true
+            tls: true
           - area: acme
             scenarios: acme
             bun: true
@@ -180,6 +192,7 @@ jobs:
           path: |
             out/dev-test/**/*.log
             out/test-*.log*
+            out/test-abi-diff.txt
             out/test-log.*/*.log
             out/test-tpm.*/*.log
             out/test-sealing.*/*.log

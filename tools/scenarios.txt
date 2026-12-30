@@ -24,6 +24,7 @@ volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
 volume-names  full   data     -          tools/test-volume-names.sh
+files         full   data     -          tools/test-files.sh
 files-faults  full   data     -          tools/test-files-faults.sh
 kernel-heap   full   -        -          tools/test-kernel-heap.sh
 db-rules      full   data     -          tools/test-db.sh rules sqlite
@@ -83,6 +84,7 @@ swap-memory   full   partial  -          tools/test-swap-memory.sh
 swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh
 static        full   partial  -          tools/test-static.sh
+cache         full   partial  -          tools/test-cache.sh
 seal          quick  partial  P7         tools/test-seal.sh
 restart-port  quick  partial  P7         tools/test-restart-port.sh
 breach        full   cause    -          tools/test-breach.sh
@@ -121,6 +123,7 @@ keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh
 breaker       full   partial  -          tools/test-breaker.sh
 outage        full   partial  -          tools/test-outage.sh
+domains       full   partial  -          tools/test-domains.sh
 many-domains  full   partial  -          tools/test-many-domains.sh
 sse           full   partial  N1         tools/test-sse.sh
 tunnel-heap   full   partial  -          tools/test-tunnel-heap.sh
@@ -166,6 +169,7 @@ tripwire      full   cause    -          tools/test-tripwire.sh
 secure-boot   full   -        -          tools/test-secure-boot.sh
 abi           full   -        -          tools/test-abi.sh
 abi-diff      full   -        -          tools/test-abi-diff.sh
+file-calls    full   -        -          tools/test-file-calls.sh
 smp           full   -        -          tools/test-smp.sh
 tls           full   -        -          tools/test-tls.sh
 acme          full   -        -          tools/test-acme.sh
