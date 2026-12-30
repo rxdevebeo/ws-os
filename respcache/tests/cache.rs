@@ -434,7 +434,7 @@ fn a_spare_copy_is_only_for_errors() {
     let kept = Freshness { sie_s: 60, ..PLAIN };
     let copy = Some(kept);
     assert_eq!(spare(200, &[]), copy);
-    assert_eq!(spare(200, &[("Cache-Control", "no-cache, must-revalidate, max-age=0")]), copy);
+    assert_eq!(spare(200, &[("Cache-Control", "no-cache, max-age=0")]), copy);
     assert_eq!(spare(200, &[("Vary", "accept-encoding")]), Some(Freshness { sie_s: 60, varies: true, ..PLAIN }));
     for (status, name, value) in [
         (404, "X", ""),
@@ -442,6 +442,8 @@ fn a_spare_copy_is_only_for_errors() {
         (200, "Set-Cookie", "a=1"),
         (200, "Cache-Control", "private"),
         (200, "Cache-Control", "no-store"),
+        (200, "Cache-Control", "max-age=0, must-revalidate"),
+        (200, "Cache-Control", "proxy-revalidate"),
         (200, "Cache-Control", "max-age=x"),
         (200, "Vary", "Cookie"),
         (200, "Vary", "Accept-Encoding, Accept-Language"),
@@ -678,7 +680,7 @@ fn variants_of_an_address() {
     let mut c = cache(8);
     let k = key("/page");
     // Пока адрес не разный, ключ у всех один.
-    assert_eq!(c.variant(&k, 1), k);
+    assert_eq!(c.variant(&k, 1, 0), k);
     let Lookup::Miss(mut f) = c.lookup(&k, 0) else {
         panic!("miss expected")
     };
@@ -686,9 +688,9 @@ fn variants_of_an_address() {
     assert!(!c.filling(&k) && c.filling(&gzip));
     assert!(matches!(c.insert(&f, &gzip, 1, 1, FRESH, 0), Insert::Stored { .. }));
     c.finish(f);
-    assert_eq!(c.variant(&k, 1), gzip);
+    assert_eq!(c.variant(&k, 1, 0), gzip);
     assert!(matches!(c.lookup(&gzip, 1), Lookup::Hit { value: 1, .. }));
-    let brotli = c.variant(&k, 4);
+    let brotli = c.variant(&k, 4, 1);
     let Lookup::Miss(f) = c.lookup(&brotli, 1) else {
         panic!("another set of codings is another answer")
     };
@@ -853,7 +855,7 @@ fn marks_of_one_owner_do_not_push_out_another() {
         c.split(&mut f, &k, 1);
         c.finish(f);
     }
-    assert_eq!(c.variant(&mine, 1), variant);
+    assert_eq!(c.variant(&mine, 1, 0), variant);
     assert!(matches!(c.lookup(&api, 0), Lookup::Pass));
 }
 
@@ -991,9 +993,187 @@ fn the_term_of_a_spare_copy() {
     let fresh = Freshness { ttl_s: 10, sie_s: 60, ..PLAIN };
     c.insert(&f, &k, 7, 1, fresh, 0);
     c.finish(f);
-    let (until, epoch) = c.fallback_term(&k).unwrap();
-    assert_eq!((until, epoch), (70 * S, c.epoch_of(&k)));
+    let term = c.fallback_term(&k, 0).unwrap();
+    assert_eq!((term.until_us, term.epoch), (70 * S, c.epoch_of(&k)));
+    // Возраст — от получения, без суммы округлённых частей.
+    assert_eq!((term.aged.at(1_900_000), term.aged.at(2_100_000)), (1, 2));
     c.purge(Purge::Path(b"/a"), None, S);
-    assert_eq!(c.fallback_term(&k), None);
-    assert_ne!(c.epoch_of(&k), epoch);
+    assert_eq!(c.fallback_term(&k, S), None);
+    assert_ne!(c.epoch_of(&k), term.epoch);
+}
+
+fn stored(c: &mut Cache<u32>, k: &Key, v: u32, frames: usize, fresh: Freshness, now: u64) -> bool {
+    let f = match c.lookup(k, now) {
+        Lookup::Miss(f) | Lookup::Stale { refresh: Some(f), .. } => f,
+        other => panic!("no right to store: {other:?}"),
+    };
+    let r = c.insert(&f, k, v, frames, fresh, now);
+    c.finish(f);
+    c.check().unwrap();
+    matches!(r, Insert::Stored { .. })
+}
+
+/// Сброс отменяет начатый запрос: ждать его незачем, и следующий становится
+/// ведущим. Конец прежнего его права не отнимает.
+#[test]
+fn a_purge_frees_the_place_of_the_leader() {
+    let mut c = cache(8);
+    let k = key("/a");
+    for owner in [Some(1), None] {
+        let Lookup::Miss(old) = c.lookup(&k, 0) else { panic!("miss expected") };
+        let waited = c.awaited(&k);
+        assert!(waited.is_some());
+        c.purge(Purge::All, owner, 0);
+        assert_eq!(c.awaited(&k), None);
+        let Lookup::Miss(new) = c.lookup(&k, 0) else { panic!("a new leader expected") };
+        assert!(c.awaited(&k).is_some_and(|id| Some(id) != waited));
+        assert!(matches!(c.insert(&old, &k, 1, 1, FRESH, 0), Insert::Outdated(1)));
+        c.finish(old);
+        assert!(matches!(c.lookup(&k, 0), Lookup::Wait));
+        assert!(matches!(c.insert(&new, &k, 2, 1, FRESH, 0), Insert::Stored { .. }));
+        c.finish(new);
+        c.purge(Purge::All, None, 0);
+    }
+}
+
+/// Обновление оказалось вариантом, но оборвалось: прежний полный ответ
+/// остаётся в силе — и устаревшим, и вместо ошибки.
+#[test]
+fn a_broken_refresh_does_not_hide_the_old_answer() {
+    let mut c = cache(8);
+    let k = key("/a");
+    let fresh = Freshness { ttl_s: 1, swr_s: 5, sie_s: 30, ..PLAIN };
+    assert!(stored(&mut c, &k, 1, 1, fresh, 0));
+    let Lookup::Stale { refresh: Some(mut f), .. } = c.lookup(&k, 2 * S) else {
+        panic!("a refresh expected")
+    };
+    c.split(&mut f, &k, 1);
+    // Обновление ещё идёт: второго не начинать.
+    let now = c.variant(&k, 1, 2 * S);
+    assert!(matches!(c.lookup(&now, 2 * S), Lookup::Stale { value: 1, refresh: None, .. }));
+    c.finish(f);
+    for set in [0, 1, 4] {
+        let now = c.variant(&k, set, 3 * S);
+        assert_eq!(c.peek(&now, 3 * S), Some((1, 3, true)), "{set}");
+        let late = c.variant(&k, set, 10 * S);
+        assert_eq!(c.fallback(&late, 10 * S), Some((1, 10)), "{set}");
+        assert!(c.fallback_term(&late, 10 * S).is_some());
+        assert_eq!(c.fallback(&late, 31 * S), None);
+    }
+}
+
+/// Сохранённый вариант отменяет прежний общий ответ, а общий — варианты: с
+/// потерей пометки о сжатиях старая версия не вернётся.
+#[test]
+fn a_new_version_removes_the_old_one() {
+    let mut c = cache(200);
+    let k = key("/a");
+    let fresh = Freshness { ttl_s: 1, swr_s: 30, ..PLAIN };
+    assert!(stored(&mut c, &k, 1, 1, fresh, 0));
+    let Lookup::Stale { refresh: Some(mut f), .. } = c.lookup(&k, 2 * S) else {
+        panic!("a refresh expected")
+    };
+    let gzip = c.split(&mut f, &k, 1);
+    let Insert::Stored { evicted } = c.insert(&f, &gzip, 2, 1, FRESH, 2 * S) else {
+        panic!("stored expected")
+    };
+    assert_eq!(evicted, [1]);
+    c.finish(f);
+    // Пометок больше предела: у этого адреса её уже нет.
+    for i in 0..1000 {
+        let other = key(&format!("/{i}"));
+        let Lookup::Miss(mut f) = c.lookup(&other, 2 * S) else { panic!("miss expected") };
+        c.split(&mut f, &other, 1);
+        c.finish(f);
+        if c.variant(&k, 1, 2 * S) == k {
+            break;
+        }
+    }
+    assert_eq!(c.variant(&k, 1, 2 * S), k, "the mark is gone");
+    assert_eq!(c.peek(&k, 3 * S), None, "the first version is back");
+    assert!(stored(&mut c, &k, 3, 1, FRESH, 3 * S));
+    assert_eq!(c.peek(&gzip, 3 * S), None);
+    assert_eq!(c.entries(), 1);
+}
+
+/// Копия на случай ошибки в пределах доли программы соседу не уступает, а
+/// своей программе — уступает.
+#[test]
+fn a_spare_copy_is_kept_from_neighbours() {
+    let spare = Freshness { ttl_s: 1, sie_s: 60, ..PLAIN };
+    for (writer, kept) in [(2, true), (1, false)] {
+        let mut c = shared_cache(4, 2);
+        for i in 0..2 {
+            assert!(stored(&mut c, &owned(1, &format!("/{i}")), i, 1, spare, 0));
+            assert!(stored(&mut c, &owned(2, &format!("/{i}")), 10 + i, 1, FRESH, 0));
+        }
+        let new = owned(writer, "/new");
+        for _ in 0..4 {
+            if let Lookup::Miss(f) = c.lookup(&new, 2 * S) {
+                c.finish(f);
+            }
+        }
+        assert!(stored(&mut c, &new, 99, 1, FRESH, 2 * S));
+        let left = (0..2).filter(|i| c.fallback(&owned(1, &format!("/{i}")), 2 * S).is_some());
+        assert_eq!(left.count() == 2, kept, "{writer}");
+    }
+}
+
+/// Программа получает свободную часть своей доли, где бы ни стояла стрелка.
+#[test]
+fn a_program_reaches_its_share_from_any_place() {
+    for first in [1, 2] {
+        let mut c = shared_cache(8, 2);
+        let mut ids = 0..;
+        let mut add = |c: &mut Cache<u32>, owner| {
+            let id = ids.next().unwrap();
+            stored(c, &owned(owner, &format!("/{id}")), id, 1, FRESH, 0)
+        };
+        assert!(add(&mut c, first));
+        for _ in 0..6 {
+            assert!(add(&mut c, 2));
+        }
+        assert!(add(&mut c, 3 - first));
+        assert_eq!(c.owned(1).1, 1);
+        assert!(add(&mut c, 1), "{first}");
+        assert_eq!(c.owned(1).1, 2);
+    }
+}
+
+/// Не допущенный ответ не снимает пометку: одновременные запросы по-прежнему
+/// идут мимо кэша.
+#[test]
+fn a_rejected_answer_keeps_the_pass_mark() {
+    let mut c = cache(2);
+    let k = key("/a");
+    let Lookup::Miss(f) = c.lookup(&k, 0) else { panic!("miss expected") };
+    c.pass(&f, 0);
+    c.finish(f);
+    let busy = key("/busy");
+    assert!(stored(&mut c, &busy, 1, 2, Freshness { ttl_s: 100, ..PLAIN }, 0));
+    for _ in 0..8 {
+        c.lookup(&busy, S);
+    }
+    let Lookup::Miss(f) = c.lookup(&k, 11 * S) else { panic!("miss expected") };
+    assert!(matches!(c.insert(&f, &k, 2, 1, FRESH, 11 * S), Insert::Rejected { .. }));
+    assert!(matches!(c.lookup(&k, 11 * S), Lookup::Pass));
+    c.finish(f);
+}
+
+/// Программы больше нет: её свежие ответы не держат место, а начатые запросы
+/// ничего не сохранят.
+#[test]
+fn a_removed_program_leaves_nothing() {
+    let mut c = shared_cache(4, 2);
+    for i in 0..4 {
+        assert!(stored(&mut c, &owned(2, &format!("/{i}")), i, 1, FRESH, 0));
+    }
+    let late = owned(2, "/late");
+    let Lookup::Miss(f) = c.lookup(&late, 0) else { panic!("miss expected") };
+    c.set_owners(1);
+    assert_eq!(c.retire(2, 0).len(), 4);
+    assert!(matches!(c.insert(&f, &late, 9, 1, FRESH, 0), Insert::Outdated(9)));
+    c.finish(f);
+    assert!(stored(&mut c, &owned(1, "/"), 5, 1, FRESH, 0));
+    assert_eq!((c.owned(1), c.owned(2)), ((1, 1), (0, 0)));
 }

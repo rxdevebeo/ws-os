@@ -102,7 +102,8 @@ pub fn understood<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, accept
 /// ответ не разрешала, но владелец сам назвал путь публичным. Копия никогда не
 /// свежая — её отдают только вместо ошибки. Запрос был без cookie и
 /// `Authorization` (проверяет входная точка), а ответ, который сам называет себя
-/// личным, не хранится.
+/// личным или запрещает отдавать себя устаревшим (`must-revalidate`), не
+/// хранится.
 pub fn spare<'a>(
     status: u16,
     fields: impl Iterator<Item = (&'a [u8], &'a [u8])>,
@@ -133,7 +134,7 @@ pub fn spare<'a>(
             d.feed(value)?;
         }
     }
-    (!d.no_store && !d.private).then_some(Freshness {
+    (!d.no_store && !d.private && !d.must_revalidate).then_some(Freshness {
         age_s: 0,
         ttl_s: 0,
         swr_s: 0,

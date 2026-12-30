@@ -529,7 +529,9 @@ page, not older than 24 hours, with `X-Cache: stale`.
 - A request with `Cookie` or `Authorization` neither makes a copy nor gets one. Cookies
   of analytics count too.
 - An answer with `Set-Cookie`, `private`, `no-store`, or a `Vary` other than
-  `Accept-Encoding` is not copied. Only code 200 and up to 1 MiB.
+  `Accept-Encoding` is not copied. Neither is one with `must-revalidate` or
+  `proxy-revalidate`: the program forbids to show it when it is old, and that is
+  stronger than `stale_on_error`. Only code 200 and up to 1 MiB.
 - A page that depends on something else, such as the address of the visitor or
   `Accept-Language`, must say so in `Vary`. Otherwise do not name its path.
 - The copy of a page is renewed by visits, at most every few seconds. A page that

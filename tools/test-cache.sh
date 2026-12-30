@@ -4,6 +4,7 @@
 #     вызвано один раз; тело 200 КиБ из кадров совпадает побайтно;
 #   - объединение промахов: 20 одновременных GET к медленному адресу —
 #     один вызов приложения;
+#   - сброс, пока программа отвечает: следующий ответ сохраняется;
 #   - Vary: Accept-Encoding: свой ответ на набор сжатий клиента;
 #   - HEAD — заголовок ответа GET из кэша;
 #   - stale-if-error: программа отвечает 500 — клиент получает прежний ответ;
@@ -119,6 +120,19 @@ took = time.monotonic() - start
 bodies = {r[2] for r in results}
 check(len(results) == 20 and all(r[0] == 200 for r in results) and len(bodies) == 1 and calls() - c0 == 1,
       f"20 одновременных промахов — 1 вызов приложения ({calls() - c0}), за {took:.2f} с")
+
+# Сброс, пока ведущий ждёт программу: его ответ уже не сохранить, и следующий
+# запрос ждёт не его, а сохраняет свой.
+c0 = calls()
+lead = threading.Thread(target=get, args=("/cached?ttl=60&ms=1500&k=lead",))
+lead.start()
+time.sleep(0.4)
+r = get("/purge?path=/cached?ttl=60%26ms=1500%26k=lead")[2]
+_, _, fresh = get("/cached?ttl=60&ms=1500&k=lead")
+lead.join()
+_, h, b = get("/cached?ttl=60&ms=1500&k=lead")
+check(r == b"purged\n" and h.get("x-cache") == "hit" and b == fresh and calls() - c0 == 2,
+      f"сброс во время ответа ведущего: новый ответ сохранён, вызовов {calls() - c0}")
 
 # Не хранится.
 for path, headers, what in [

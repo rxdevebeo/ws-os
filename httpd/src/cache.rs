@@ -26,7 +26,7 @@ use wsos_gateway::ring3::{CacheState, MAX_BUF, Op, PAGE, Purging, Put, Settings}
 use wsos_http1::{Body, Method, Request, Response};
 use wsos_httpd::local::Local;
 use wsos_respcache::directives::{accepted, freshness, spare, understood};
-use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge};
+use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge, Term};
 
 /// Наибольший кусок тела: столько ядро берёт за одну запись, а куча держит в
 /// списках. Размеры кусков — степени двойки: столько же берёт куча, и место
@@ -92,12 +92,20 @@ impl Stored {
             owner,
         }
     }
+
+    /// Отпускает собранное: ответ не сохранится, а клиенту уходит ещё долго, и
+    /// место нужно другим.
+    fn abandon(&mut self) {
+        (self.head, self.body) = (Vec::new(), Vec::new());
+        let pages = core::mem::take(&mut self.pages);
+        *IN_USE.get() -= pages;
+        hold(self.owner, |held| held - pages);
+    }
 }
 
 impl Drop for Stored {
     fn drop(&mut self) {
-        *IN_USE.get() -= self.pages;
-        hold(self.owner, |held| held - self.pages);
+        self.abandon();
     }
 }
 
@@ -113,6 +121,8 @@ struct State {
     owners: Vec<u16>,
     /// Итог изменился: ядро покажет его в консоли и `/sys/wsos/cache`.
     changed: bool,
+    /// Занятые страницы, которые ядро уже знает.
+    told: usize,
     purged: u32,
     evicted: u32,
 }
@@ -155,8 +165,16 @@ pub fn configure(s: &Settings, owners: Vec<u16>) {
     let mut cache = CACHE.get();
     if let Some(c) = cache.as_mut() {
         c.cache.set_owners(owners.len());
-        c.owners = owners;
+        // Ответы программ, которых больше нет, некому обновлять, и место они
+        // держали бы как свою долю.
+        let now = clock::now_us();
+        let before = core::mem::replace(&mut c.owners, owners);
+        for gone in before.iter().filter(|port| !c.owners.contains(port)) {
+            c.evicted += c.cache.retire(*gone, now).len() as u32;
+        }
         c.changed = true;
+        drop(cache);
+        wake_all();
         return;
     }
     let pages = (s.cache_memory / PAGE as u64) as usize;
@@ -177,6 +195,7 @@ pub fn configure(s: &Settings, owners: Vec<u16>) {
         swept: 0,
         owners,
         changed: true,
+        told: 0,
         purged: 0,
         evicted: 0,
     });
@@ -192,6 +211,12 @@ fn with<R>(f: impl FnOnce(&mut State) -> (R, Vec<Entry>)) -> Option<R> {
 /// Будит ждущих по адресу.
 fn wake(hash: u64) {
     let woken: Vec<_> = WAITERS.get().extract_if(.., |w| w.1 == hash).collect();
+    woken.into_iter().for_each(|(_, _, w)| w.wake());
+}
+
+/// Будит всех ждущих: сброс отменил ответы, которых они ждут.
+fn wake_all() {
+    let woken = core::mem::take(&mut *WAITERS.get());
     woken.into_iter().for_each(|(_, _, w)| w.wake());
 }
 
@@ -364,6 +389,8 @@ impl wsos_gateway::Fill for FillGuard {
             _ => None,
         };
         let fresh = match fresh.filter(|_| length.is_some()) {
+            // `must-revalidate` программы сильнее настройки владельца.
+            Some(fresh) if fresh.strict => Some(fresh),
             Some(fresh) => Some(Freshness {
                 sie_s: fresh.sie_s.max(self.spare),
                 ..fresh
@@ -485,7 +512,15 @@ impl Capture {
     /// ответа и бюджета, без запаса сверх него.
     fn extend(&mut self) -> bool {
         const MORE: usize = PIECE / 4;
-        let more = MORE / PAGE;
+        if !self.grow(MORE / PAGE) {
+            return false;
+        }
+        self.stored.body.push(Vec::with_capacity(MORE));
+        true
+    }
+
+    /// Берёт ещё `more` страниц под запись.
+    fn grow(&mut self, more: usize) -> bool {
         let Some(config) = with(|c| (c.cache.config(), Vec::new())) else {
             return false;
         };
@@ -496,7 +531,6 @@ impl Capture {
         self.stored.pages += more;
         *IN_USE.get() += more;
         hold(self.stored.owner, |held| held + more);
-        self.stored.body.push(Vec::with_capacity(MORE));
         true
     }
 
@@ -509,10 +543,10 @@ impl Capture {
         self.stored.head.extend_from_slice(b"Content-Length: ");
         push_decimal(&mut self.stored.head, body as u64);
         self.stored.head.extend_from_slice(b"\r\n");
-        // Дописанная строка могла занять ещё страницу: место под неё уже есть
-        // в последнем куске или берётся тут.
-        let need = pages(key, self.stored.head.len(), 0).unwrap_or(usize::MAX);
-        need <= self.stored.pages || self.extend()
+        // Дописанная строка могла занять ещё страницу.
+        let need = pages(key, self.stored.head.len(), body).unwrap_or(usize::MAX);
+        let more = need.saturating_sub(self.stored.pages);
+        more == 0 || self.grow(more)
     }
 }
 
@@ -524,7 +558,7 @@ impl wsos_gateway::Capture for Capture {
                 if room == 0 {
                     // Не поместился: `left` не ноль — ответ не сохранится.
                     if !self.extend() {
-                        self.stored.body = Vec::new();
+                        self.stored.abandon();
                         self.left = 1;
                     }
                     continue;
@@ -563,9 +597,7 @@ pub struct Hit {
 
 struct Spare {
     key: Key,
-    found_us: u64,
-    until_us: u64,
-    epoch: u64,
+    term: Term,
 }
 
 impl Hit {
@@ -574,18 +606,17 @@ impl Hit {
     pub fn renew(&mut self) -> bool {
         let Some(s) = &self.spare else { return true };
         let now = clock::now_us();
-        let valid = now < s.until_us
+        let valid = now < s.term.until_us
             && with(|c| {
                 // Сброс мог быть и о других адресах. Просто вытесненная копия
                 // остаётся годной.
-                let same = c.cache.epoch_of(&s.key) == s.epoch
+                let same = c.cache.epoch_of(&s.key) == s.term.epoch
                     || (c.cache.fallback(&s.key, now)).is_some_and(|(v, _)| Rc::ptr_eq(&v, &self.stored));
                 (same, Vec::new())
             })
             .unwrap_or(false);
         if valid {
-            let waited = u32::try_from((now - s.found_us) / 1_000_000).unwrap_or(u32::MAX);
-            self.age_s = self.age_s.saturating_add(waited);
+            self.age_s = s.term.aged.at(now);
             self.spare = None;
         }
         valid
@@ -627,8 +658,9 @@ pub type Found = wsos_gateway::Found<Hit, FillGuard>;
 /// не ходит.
 pub fn peek(ask: &Ask) -> Option<Hit> {
     let (stored, age_s, stale) = with(|c| {
-        let key = c.cache.variant(&ask.address, ask.accepted);
-        (c.cache.peek(&key, clock::now_us()), Vec::new())
+        let now = clock::now_us();
+        let key = c.cache.variant(&ask.address, ask.accepted, now);
+        (c.cache.peek(&key, now), Vec::new())
     })??;
     count(if stale {
         Metric::CacheStale
@@ -653,24 +685,23 @@ pub fn peek(ask: &Ask) -> Option<Hit> {
 pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)) -> Found {
     let refresh = Cell::new(Some(refresh));
     let mut waited: Option<Key> = None;
+    let mut coalesced = false;
     loop {
         let Some((found, key, fallback)) = with(|c| {
             let now = clock::now_us();
-            let key = c.cache.variant(&ask.address, ask.accepted);
+            let key = c.cache.variant(&ask.address, ask.accepted, now);
             let found = c.cache.lookup(&key, now);
             let fallback = match found {
                 Lookup::Hit { .. } | Lookup::Stale { .. } => None,
-                _ => c.cache.fallback(&key, now).zip(c.cache.fallback_term(&key)),
+                _ => c.cache.fallback(&key, now).zip(c.cache.fallback_term(&key, now)),
             };
-            let fallback = fallback.map(|((stored, age_s), (until_us, epoch))| Hit {
+            let fallback = fallback.map(|((stored, age_s), term)| Hit {
                 stored,
                 age_s,
                 stale: true,
                 spare: Some(Spare {
                     key: key.clone(),
-                    found_us: now,
-                    until_us,
-                    epoch,
+                    term,
                 }),
             });
             ((found, key, fallback), Vec::new())
@@ -741,10 +772,12 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                 };
             }
             Lookup::Wait => {
-                if waited.is_none() {
+                if !core::mem::replace(&mut coalesced, true) {
                     count(Metric::CacheCoalesced);
                 }
                 waited = Some(key.clone());
+                let epoch = || with(|c| (c.cache.epoch_of(&key), Vec::new()));
+                let begun = epoch();
                 // Ждать именно этого ведущего: пока задача просыпается, право
                 // мог взять уже другой запрос.
                 let awaited = || with(|c| (c.cache.awaited(&key), Vec::new())).flatten();
@@ -763,6 +796,11 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                         fill: None,
                         fallback,
                     };
+                }
+                // Ведущего отменил сброс, а не провал: новый ответ сохранит
+                // первый из ждавших, остальные ждут уже его.
+                if epoch() != begun {
+                    waited = None;
                 }
             }
         }
@@ -818,6 +856,7 @@ fn purge_some() -> bool {
             c.purged += n as u32;
             (n, gone)
         });
+        wake_all();
         publish();
         sys::call(Op::Purged, p.ticket, n.unwrap_or(0) as u64, &mut []);
     }
@@ -841,14 +880,16 @@ pub fn sweep() {
 /// Изменения кэша — ядру: их показывают консоль, метрики и `/sys/wsos/cache`.
 pub fn publish() {
     let mut cache = CACHE.get();
-    let Some(c) = cache.as_mut().filter(|c| c.changed) else {
+    let in_use = *IN_USE.get();
+    // Место записи, удалённой во время отдачи, освобождается позже неё.
+    let Some(c) = cache.as_mut().filter(|c| c.changed || c.told != in_use) else {
         return;
     };
-    c.changed = false;
+    (c.changed, c.told) = (false, in_use);
     let state = CacheState {
         entries: c.cache.entries() as u32,
         pages: c.cache.frames() as u32,
-        in_use: *IN_USE.get() as u32,
+        in_use: in_use as u32,
         share: c.cache.share() as u32,
         purged: core::mem::take(&mut c.purged),
         evicted: core::mem::take(&mut c.evicted),

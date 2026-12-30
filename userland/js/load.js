@@ -18,7 +18,8 @@
 //   GET /verify         проверка входа по cookie who: имя — 200 и Remote-User, без неё — 302, broken — 500
 //   /closed/            метод и Remote-User, каким его видит приложение
 //   GET /public/ИМЯ     страница без разрешения кэшу: общая или, с cookie who, личная;
-//                      private и cookie — ответы, которые сами себя так называют
+//                      private, cookie и strict (must-revalidate) — ответы, которые
+//                      сами себя так называют
 //   POST /upload/ИМЯ    байт тела и сколько мс приложение его ждало
 //   GET /session/      Cookie, каким его видит приложение, и новая cookie sid
 //   POST /echo         тело запроса обратно (длина и SHA-256)
@@ -304,6 +305,7 @@ const server = Bun.serve({
       const headers = { "content-type": "text/html" };
       if (url.pathname.endsWith("/private")) headers["cache-control"] = "private";
       if (url.pathname.endsWith("/cookie")) headers["set-cookie"] = "sid=1";
+      if (url.pathname.endsWith("/strict")) headers["cache-control"] = "s-maxage=1, must-revalidate";
       if (!url.pathname.endsWith("/stream")) return new Response(text, { headers });
       // Длина неизвестна: тело — chunked, как у PHP и CMS.
       const parts = [text.slice(0, 7), text.slice(7)];

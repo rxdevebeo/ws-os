@@ -213,7 +213,7 @@ def plain(h, body):
         out, body = out + body[:int(size, 16)], body[int(size, 16) + 2:]
     return out
 pages = {}
-for name in ("fixed", "stream", "private", "cookie"):
+for name in ("fixed", "stream", "private", "cookie", "strict"):
     st, h, b = public(name, b"who=ann")
     check(f"stale_on_error: {name} — личный ответ", plain(h, b) == b"hello ann\n")
     st, h, pages[name] = public(name)
@@ -227,7 +227,8 @@ for name in ("fixed", "stream"):
     for what, args in (("cookie", (b"who=bob",)), ("Authorization", (b"", b"Authorization: Basic eA==\r\n"))):
         st, _, b = public(name, *args)
         check(f"stale_on_error: {name} с {what} — ошибка, а не копия: {st}", st == 500)
-for name in ("private", "cookie"):
+time.sleep(1.2)  # срок strict
+for name in ("private", "cookie", "strict"):
     check(f"stale_on_error: {name} не хранится", public(name)[0] == 500)
 get("/break?on=0", "blog.test")
 try:
