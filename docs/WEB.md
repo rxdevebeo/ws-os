@@ -568,10 +568,12 @@ The cache is in memory: it is empty after a reboot and each machine has its own.
 | Silent WebSocket | 5 minutes | fixed; send a ping |
 | Certificates and names | 64 names in a server | fixed |
 
-The program gets a request when up to 16 KiB of its body have come; the rest arrives at
-the speed of the visitor. With PHP or synchronous Python a slow upload holds a worker
-all this time. `request_buffer = "2m"` in a server or a location makes the gateway
-receive bodies up to this size, 16 MiB at most, before the program gets the request:
+The program gets a request with a body up to 64 KiB when all of it has come. A longer
+body starts after its first 16 KiB, one without `Content-Length` at once, and the rest
+arrives at the speed of the visitor. With PHP or synchronous Python a slow upload holds
+a worker all this time. `request_buffer = "2m"` in a server or a location makes the
+gateway receive bodies up to this size, 16 MiB at most, before the program gets the
+request:
 
 - Only bodies with `Content-Length`, as browsers send. Longer ones start when the buffer
   is full.

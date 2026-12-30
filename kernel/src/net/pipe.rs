@@ -645,11 +645,13 @@ impl End {
         }
     }
 
-    /// То, что пишет другая сторона, вырастет до `bytes`, если не поместится.
-    pub fn grow_incoming(&self, bytes: usize) {
+    /// То, что пишут эта сторона и другая, вырастет до `own` и `incoming` байт,
+    /// если не поместится.
+    pub fn grow(&self, own: usize, incoming: usize) {
         let mut s = self.pipe.inner.lock();
-        let side = self.peer();
-        s.grow[side] = s.grow[side].max(bytes);
+        for (side, bytes) in [(self.side, own), (self.peer(), incoming)] {
+            s.grow[side] = s.grow[side].max(bytes);
+        }
     }
 
     /// Куча программы, принявшей соединение: числится за ним до закрытия.
@@ -1260,7 +1262,7 @@ pub const TERMINATOR_HEAP: u64 = 2 * TERMINATOR_BUFFER as u64;
 /// До скольких байт вырастают ответ (входная точка → терминатор) и запрос
 /// (обратно), когда не помещаются.
 pub const TERMINATOR_RESPONSE_BUFFER: usize = 64 * 1024;
-pub const TERMINATOR_REQUEST_BUFFER: usize = 32 * 1024;
+pub const TERMINATOR_REQUEST_BUFFER: usize = 64 * 1024;
 /// Каналов в очереди порта, ещё не взятых входной точкой, не больше: дальше
 /// `connect` терминатора получает отказ, как SYN при полном пуле.
 const TERMINATOR_BACKLOG: usize = 1024;

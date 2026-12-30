@@ -435,7 +435,7 @@ fields! {
     "client_max_body_size" text(Size, "\"0\" (no limit), \"N\", \"Nk\", \"Nm\" or \"Ng\" up to 1024g") Unset, Advanced 0,
         "Largest request body", like "10m";
     "request_buffer" text(Size, "\"16k\" to \"16m\"") Unset, Advanced 0,
-        "Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k", like "2m";
+        "Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. A body up to 64k is always received whole", like "2m";
     "proxy_read_timeout" text(Duration, "100ms..600s (\"500ms\", \"30s\", \"2m\")") Unset, Advanced 0,
         "Time the program has to answer, then 504", like "30s";
     "proxy_cache" bool() Unset, Advanced 0, "Cache responses of the program when their headers allow it. Without the key: yes";

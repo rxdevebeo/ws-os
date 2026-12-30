@@ -233,6 +233,12 @@ struct World {
     acquire_wait_us_override: Option<u64>,
     #[cfg(test)]
     cache_wait_us_override: Option<u64>,
+    /// Записи в соединение с программой, байт.
+    #[cfg(test)]
+    up_writes: RefCell<Vec<usize>>,
+    /// Память под тела запросов: занято и предел.
+    #[cfg(test)]
+    body_memory: Cell<(usize, usize)>,
     #[cfg(test)]
     metrics: RefCell<Vec<Metric>>,
     /// Что контур узнал о программе от каждого допуска.
@@ -909,6 +915,8 @@ impl Upstream for SimUp {
         s.input.extend_from_slice(&data[..n]);
         s.taken += n as u64;
         #[cfg(test)]
+        w.up_writes.borrow_mut().push(n);
+        #[cfg(test)]
         if w.early_answer.borrow().as_ref().is_some_and(|e| s.input.len() >= e.0) {
             let (_, answer, closes) = w.early_answer.take().unwrap();
             if !answer.is_empty() {
@@ -1064,6 +1072,16 @@ impl<'w> Env for Sim<'w> {
 
     fn drains(&self, _target: u16) -> bool {
         !self.0.skips_body
+    }
+
+    #[cfg(test)]
+    fn body_memory(&self, bytes: usize, take: bool) -> bool {
+        let (held, most) = self.0.body_memory.get();
+        let now = if take { held + bytes } else { held - bytes };
+        if now <= most || !take {
+            self.0.body_memory.set((now, most));
+        }
+        now <= most || !take
     }
 
     // Порой: и без переноса ответ должен выйти тем же.
@@ -1965,6 +1983,10 @@ fn world(data: &[u8]) -> World {
         #[cfg(test)]
         cache_wait_us_override: None,
         #[cfg(test)]
+        up_writes: RefCell::default(),
+        #[cfg(test)]
+        body_memory: Cell::new((0, usize::MAX)),
+        #[cfg(test)]
         metrics: RefCell::new(Vec::new()),
         #[cfg(test)]
         outcomes: RefCell::default(),
@@ -2563,9 +2585,11 @@ fn place_is_taken_when_there_is_work() {
     assert_eq!((asked, received), (vec![false], 0));
     let ((asked, _), _) = served(length(4), vec![part(1_000_000, 2), part(2_000_000, 2)]);
     assert_eq!(asked, [false], "a short body is awaited before the place");
-    let n = crate::BODY_CHUNK;
+    let n = crate::UPLOAD_CHUNK;
+    let ((asked, _), _) = served(length(n), vec![part(1_000_000, n / 2), part(2_000_000, n / 2)]);
+    assert_eq!(asked, [false]);
     let ((asked, received), phases) =
-        served(length(n * 2), vec![part(1_000_000, n), part(2_000_000, n)]);
+        served(length(n + 1), vec![part(1_000_000, n), part(2_000_000, 1)]);
     assert_eq!((asked, received), (vec![true], 1), "{phases:?}");
     let chunked = post("Transfer-Encoding: chunked\r\n");
     let whole = vec![(0, b"2\r\nab\r\n0\r\n\r\n".to_vec())];
@@ -2577,6 +2601,48 @@ fn place_is_taken_when_there_is_work() {
     let ((asked, received), _) =
         served(post("Expect: 100-continue\r\nContent-Length: 3\r\n"), vec![part(1_000_000, 3)]);
     assert_eq!((asked, received), (vec![true], 1));
+}
+
+/// Длинное тело идёт программе растущими порциями, пока на них есть память, а
+/// его начало — вместе с заголовком; память возвращается вся.
+#[test]
+fn a_long_body_goes_in_large_portions() {
+    let (chunk, most) = (crate::BODY_CHUNK, crate::UPLOAD_CHUNK);
+    let len = 16 * most;
+    let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let served = |head: &str, body: &[u8], memory: usize| {
+        let wire = [head.as_bytes(), body].concat();
+        let (model, _) = driven(&wire, peer_conn(false), |m| {
+            m.cfg.max_body = None;
+            m.body_memory = Cell::new((0, memory));
+            m.test_response =
+                RefCell::new(Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()));
+        });
+        assert_eq!(model.body_memory.get().0, 0);
+        assert!(client_bytes(&model).ends_with(b"ok"));
+        model.up_writes.take()
+    };
+    let post = |extra: &str| format!("POST /up HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n");
+    let head = post(&format!("Content-Length: {len}\r\n"));
+
+    let sizes = served(&head, &body, usize::MAX);
+    assert!(sizes[0] >= chunk, "the start goes with the head: {sizes:?}");
+    assert_eq!(sizes.iter().max(), Some(&most), "{sizes:?}");
+    assert!(sizes.len() <= len / most + 4, "{sizes:?}");
+
+    let sizes = served(&head, &body, 0);
+    assert!(sizes[1..].iter().all(|&n| n <= chunk), "no memory for more: {sizes:?}");
+
+    // Помещается в порцию — одной записью, а памяти нет — как длинное.
+    let head = post(&format!("Content-Length: {most}\r\n"));
+    let sizes = served(&head, &body[..most], usize::MAX);
+    assert!(sizes.len() == 1 && sizes[0] > most, "{sizes:?}");
+    let sizes = served(&head, &body[..most], 0);
+    assert!(sizes[1..].iter().all(|&n| n <= chunk), "{sizes:?}");
+
+    let chunked = [format!("{len:x}\r\n").as_bytes(), &body, b"\r\n0\r\n\r\n"].concat();
+    let sizes = served(&post("Transfer-Encoding: chunked\r\n"), &chunked, usize::MAX);
+    assert_eq!(sizes.iter().max(), Some(&most), "{sizes:?}");
 }
 
 #[test]
@@ -3414,7 +3480,7 @@ fn an_early_answer_reaches_the_client() {
     const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig";
     let rest = b"GET /inside HTTP/1.1\r\nHost: x\r\n\r\n";
     // Начало тела ждут до программы: ответ посреди тела бывает у длинного.
-    let start = "a".repeat(crate::BODY_CHUNK);
+    let start = "a".repeat(crate::UPLOAD_CHUNK);
     let length = format!(
         "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{start}",
         start.len() + 2 * rest.len()

@@ -1130,6 +1130,6 @@ fn open_channel(port: u16) -> Result<pipe::End, Stop> {
         config::GATEWAY_UP_RX_BUFFER,
     )
     .ok_or(Stop::Error(503, "Service Unavailable", Some(1)))?;
-    up.grow_incoming(config::GATEWAY_UP_RX_GROW);
+    up.grow(config::GATEWAY_UP_TX_GROW, config::GATEWAY_UP_RX_GROW);
     Ok(up)
 }

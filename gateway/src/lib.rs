@@ -983,6 +983,10 @@ fn deadline<E: Env>(env: &E, ms: u64) -> u64 {
 
 /// Порция тела за одно чтение.
 pub const BODY_CHUNK: usize = 16 * 1024;
+/// До неё растёт порция тела запроса, пока чтения заполняют её целиком: каждая
+/// порция будит программу и стоит двух смен программы на ядре. Тело не длиннее
+/// уходит программе целиком, и ему подходит свободное соединение.
+pub const UPLOAD_CHUNK: usize = 64 * 1024;
 /// Порция ответа без известной длины, пока не заполнилась целиком: поток
 /// событий держит её весь свой срок.
 const STREAM_CHUNK: usize = 4096;
@@ -1700,7 +1704,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                 .ok()
                 .and_then(|n| head_end.checked_add(n))
                 // Длинное тело лежало бы здесь дважды: оно уходит из `buf`.
-                .filter(|&end| end <= buf.len() && end - head_end <= BODY_CHUNK),
+                .filter(|&end| end <= buf.len() && end - head_end <= UPLOAD_CHUNK),
             Body::Chunked | Body::UntilClose => None,
         };
         let buffered = replay.filter(|_| reusable);
@@ -1710,6 +1714,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             request.write_upstream_traced(&buf[..head_end], &up, context, &mut out);
             let initial = if let Some(end) = buffered {
                 // Keep pipelined bytes out and leave the original intact for retry.
+                out.reserve_exact(end - head_end);
                 out.extend_from_slice(&buf[head_end..end]);
                 out.as_slice()
             } else {
@@ -1796,6 +1801,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         if let Some(end) = buffered {
             buf.drain(..end);
         }
+        room.free(&mut buf);
         if tunnel && result.is_ok() {
             // WebSocket принят (`101`): предел к программе туннель не держит.
             if let Some(mut f) = flight.take() {
@@ -1925,6 +1931,16 @@ impl<E: Env> Room<'_, E> {
         true
     }
 
+    /// Порция после чтения `got` байт: заполнилась целиком — вдвое больше, если
+    /// на неё есть место.
+    fn next_chunk(&mut self, chunk: usize, got: usize) -> usize {
+        if got == chunk && chunk < UPLOAD_CHUNK && self.grow(chunk * 2) {
+            chunk * 2
+        } else {
+            chunk
+        }
+    }
+
     /// Тело ушло программе: место буфера и счёт — обратно.
     fn free(&mut self, buf: &mut Vec<u8>) {
         if self.held > 0 {
@@ -1965,14 +1981,15 @@ async fn receive_start<E: Env, R: Read>(
     };
     let cfg = *env.config();
     let start = env.now_us();
-    let want = len.min(limit.max(BODY_CHUNK));
+    // Короткое — целиком, у длинного — начало.
+    let want = if len <= UPLOAD_CHUNK { len } else { len.min(limit.max(BODY_CHUNK)) };
     loop {
         let got = buf.len() - head_end;
         if got >= want || request.expect_continue {
             return Ok(got >= len);
         }
         // Память — по принятому: обещанная длина ничего не стоит клиенту.
-        let more = (want - got).min(got.clamp(2048, BODY_CHUNK));
+        let more = (want - got).min((got * 3).clamp(2048, UPLOAD_CHUNK));
         if !room.grow(got + more) {
             return Ok(false);
         }
@@ -2003,11 +2020,25 @@ async fn stream_request<E: Env, R: Read, W: Write>(
     site: &Site,
     trace: Option<&TraceContext>,
     out: &mut Vec<u8>,
+    room: &mut Room<'_, E>,
 ) -> Result<(), Unsent> {
     let cfg = *env.config();
     let bad = || Stop::Error(502, "Bad Gateway", None);
     buf.drain(..head_end);
-    write_up(env, up, out, site.timeout_ms, bad).await?;
+    // Начало тела — вместе с заголовком: он один разбудил бы программу зря.
+    let mut passed = 0;
+    if let Body::Length(n) = request.body {
+        let take = buf.len().min(BODY_CHUNK).min(usize::try_from(n).unwrap_or(usize::MAX));
+        out.extend(buf.drain(..take));
+        passed = take as u64;
+    }
+    let sent = write_up(env, up, out, site.timeout_ms, bad).await;
+    let more = matches!(request.body, Body::Length(n) if passed > 0 && n > passed);
+    sent.map_err(|e| e.midway(more))?;
+    if passed > 0 {
+        // Запрос ещё долго в работе, а начало тела уже ушло.
+        drop(core::mem::take(out));
+    }
     if request.expect_continue {
         out.clear();
         out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -2019,7 +2050,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
     // остаётся начало следующего запроса. Срок — не только на каждое
     // чтение, но и средняя скорость.
     let body_start = env.now_us();
-    let body_bytes = core::cell::Cell::new(buf.len() as u64);
+    let body_bytes = core::cell::Cell::new(passed + buf.len() as u64);
     let slow = || {
         let elapsed = env.now_us() - body_start;
         elapsed > 1_000_000 && body_bytes.get() < cfg.min_body_rate * elapsed / 1_000_000
@@ -2043,15 +2074,17 @@ async fn stream_request<E: Env, R: Read, W: Write>(
             bad()
         }
     };
+    let mut chunk = BODY_CHUNK;
     match request.body {
         Body::None | Body::UntilClose => {}
-        Body::Length(mut left) => loop {
+        Body::Length(len) => loop {
+            let left = len - passed;
             let take = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
             let sent = write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await;
             sent.map_err(|e| e.midway(take as u64 != left))?;
             buf.drain(..take);
-            left -= take as u64;
-            if left == 0 {
+            passed += take as u64;
+            if passed == len {
                 break;
             }
             let n = fill_up_to(
@@ -2059,13 +2092,14 @@ async fn stream_request<E: Env, R: Read, W: Write>(
                 rd,
                 buf,
                 deadline(env, cfg.write_progress_timeout_ms),
-                BODY_CHUNK,
+                chunk,
             )
             .await?;
             if n == 0 {
                 return Err(Stop::Close.into());
             }
             body_rate(n)?;
+            chunk = room.next_chunk(chunk, n);
         },
         Body::Chunked => {
             let mut chunked = Chunked::request().bare(!site.identity.names.is_empty());
@@ -2092,13 +2126,14 @@ async fn stream_request<E: Env, R: Read, W: Write>(
                     rd,
                     buf,
                     deadline(env, cfg.write_progress_timeout_ms),
-                    BODY_CHUNK,
+                    chunk,
                 )
                 .await?;
                 if n == 0 {
                     return Err(Stop::Close.into());
                 }
                 body_rate(n)?;
+                chunk = room.next_chunk(chunk, n);
             }
         }
     }
@@ -2134,14 +2169,19 @@ async fn exchange<E: Env, R: Read, W: Write>(
     let bad = || Stop::Error(502, "Bad Gateway", None);
 
     let sent = if let Some(sent) = buffered_sent {
-        write_up(env, up, &out[sent..], site.timeout_ms, bad).await
+        let sent = write_up(env, up, &out[sent..], site.timeout_ms, bad).await;
+        // Тело для повтора — в `buf`, в счёт `room`.
+        drop(core::mem::take(&mut out));
+        sent
     } else {
         stream_request(
-            env, rd, wr, buf, head_end, request, up, site, trace, &mut out,
+            env, rd, wr, buf, head_end, request, up, site, trace, &mut out, flow.room,
         )
         .await
     };
-    flow.room.free(buf);
+    if buffered_sent.is_none() {
+        flow.room.free(buf);
+    }
     if let Some(flight) = flow.flight.as_mut().filter(|_| flow.upload) {
         flight.received();
     }

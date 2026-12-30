@@ -2,7 +2,8 @@
 //!
 //! Соединения берут и отдают буферы одних и тех же размеров, поэтому место,
 //! отданное одному, подходит следующему, и выделение — это снятие с головы
-//! списка. Большие куски — отдельные отображения: ядро получает их обратно.
+//! списка. Большие куски — отдельные отображения: ядро получает их обратно,
+//! кроме небольшого запаса ([`SPARE`]).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -21,6 +22,14 @@ const SMALLEST: usize = 32;
 /// Наибольшее место из списков — 64 КиБ.
 const CLASSES: usize = 12;
 const LARGEST: usize = SMALLEST << (CLASSES - 1);
+/// Размеры отображений, которые возвращаются в запас: 128 и 256 КиБ. Место
+/// округляется до них, но нетронутые страницы памяти не занимают.
+const SPARES: usize = 2;
+/// Запас — не больше. Новое отображение стоит двух вызовов и отказа страницы на
+/// каждые 4 КиБ: загрузка в 64 КиБ с заголовком платила бы это каждый раз.
+/// На все соединения разом: `mmap` и `munmap` ведёт CPU 0, и пока он занят,
+/// процесс стоит вместе со всеми клиентами. Память кончилась — запас отдаётся.
+const SPARE: usize = 4 << 20;
 /// Столько берётся у ядра за раз на маленькие места.
 const CHUNK: usize = 1 << 20;
 const PAGE: usize = 4096;
@@ -28,6 +37,10 @@ const PAGE: usize = 4096;
 struct State {
     /// Свободные места каждого размера; в первых байтах места — следующее.
     free: [*mut u8; CLASSES],
+    /// Запас больших мест, так же.
+    spare: [*mut u8; SPARES],
+    /// Байт в запасе.
+    spared: usize,
     /// Ещё не розданное.
     fresh: *mut u8,
     left: usize,
@@ -50,6 +63,16 @@ fn class(layout: Layout) -> Option<usize> {
     (size <= LARGEST).then(|| (size.next_power_of_two() / SMALLEST).trailing_zeros() as usize)
 }
 
+/// Размер отдельного отображения и его список в запасе.
+fn mapping(len: usize) -> (usize, Option<usize>) {
+    match (0..SPARES).find(|i| len <= LARGEST << (i + 1)) {
+        Some(i) => (LARGEST << (i + 1), Some(i)),
+        None => (pages(len), None),
+    }
+}
+
+/// Занятым место считается без округления до [`mapping`]: по занятому процесс
+/// решает, хватает ли ему памяти.
 fn pages(len: usize) -> usize {
     len.next_multiple_of(PAGE)
 }
@@ -60,12 +83,37 @@ impl<P: Pages> Heap<P> {
             pages,
             state: UnsafeCell::new(State {
                 free: [null_mut(); CLASSES],
+                spare: [null_mut(); SPARES],
+                spared: 0,
                 fresh: null_mut(),
                 left: 0,
                 mapped: 0,
                 used: 0,
             }),
         }
+    }
+
+    /// Отображение; памяти нет — ещё раз, отдав запас.
+    fn map(&self, s: &mut State, len: usize) -> *mut u8 {
+        let at = self.pages.map(len);
+        if !at.is_null() || s.spared == 0 {
+            return at;
+        }
+        for (i, head) in s.spare.iter_mut().enumerate() {
+            let size = LARGEST << (i + 1);
+            while !head.is_null() {
+                let at = *head;
+                // SAFETY: место из запаса — целое отображение, в нём указатель
+                // на следующее; из списка оно вынуто до возврата.
+                unsafe {
+                    *head = at.cast::<*mut u8>().read();
+                    self.pages.unmap(at, size);
+                }
+                s.mapped -= size;
+            }
+        }
+        s.spared = 0;
+        self.pages.map(len)
     }
 
     /// Сколько памяти роздано и сколько взято у ядра.
@@ -87,11 +135,19 @@ unsafe impl<P: Pages> GlobalAlloc for Heap<P> {
         // SAFETY: поток один, ссылка живёт до конца вызова.
         let s = unsafe { &mut *self.state.get() };
         let Some(c) = class(layout) else {
-            let len = pages(layout.size());
-            let at = self.pages.map(len);
+            let (len, list) = mapping(layout.size());
+            if let Some(i) = list.filter(|&i| !s.spare[i].is_null()) {
+                let at = s.spare[i];
+                // SAFETY: место из запаса: в нём указатель на следующее.
+                s.spare[i] = unsafe { at.cast::<*mut u8>().read() };
+                s.spared -= len;
+                s.used += pages(layout.size());
+                return at;
+            }
+            let at = self.map(s, len);
             if !at.is_null() {
                 s.mapped += len;
-                s.used += len;
+                s.used += pages(layout.size());
             }
             return at;
         };
@@ -106,7 +162,7 @@ unsafe impl<P: Pages> GlobalAlloc for Heap<P> {
         let align = size.min(PAGE);
         let skip = s.fresh.align_offset(align);
         if s.fresh.is_null() || s.left < skip + size {
-            let chunk = self.pages.map(CHUNK);
+            let chunk = self.map(s, CHUNK);
             if chunk.is_null() {
                 return null_mut();
             }
@@ -128,8 +184,15 @@ unsafe impl<P: Pages> GlobalAlloc for Heap<P> {
                 s.free[c] = at;
             }
             None => {
-                let len = pages(layout.size());
-                s.used -= len;
+                let (len, list) = mapping(layout.size());
+                s.used -= pages(layout.size());
+                if let Some(i) = list.filter(|_| s.spared + len <= SPARE) {
+                    // SAFETY: место — целое отображение и больше ничьё.
+                    unsafe { at.cast::<*mut u8>().write(s.spare[i]) };
+                    s.spare[i] = at;
+                    s.spared += len;
+                    return;
+                }
                 s.mapped -= len;
                 // SAFETY: такие места — целые отображения.
                 unsafe { self.pages.unmap(at, len) };
@@ -210,6 +273,66 @@ mod tests {
             unsafe { heap.dealloc(at as *mut u8, layout) };
         }
         let (used, mapped) = heap.usage();
-        assert_eq!((used, mapped % CHUNK), (0, 0));
+        // SAFETY: поток один.
+        let spared = unsafe { (*heap.state.get()).spared };
+        assert!(spared > 0 && spared <= SPARE);
+        assert_eq!((used, (mapped - spared) % CHUNK), (0, 0));
+    }
+
+    /// Большое место берётся из запаса, а запас не растёт без предела.
+    #[test]
+    fn big_places_are_reused() {
+        let heap = Heap::new(System);
+        let big = Layout::from_size_align(LARGEST + 300, 1).unwrap();
+        // SAFETY: размер не ноль, каждое место освобождается один раз.
+        unsafe {
+            let first = heap.alloc(big);
+            assert_eq!(heap.usage(), (LARGEST + PAGE, 2 * LARGEST));
+            heap.dealloc(first, big);
+            assert_eq!(heap.alloc(big), first);
+            heap.dealloc(first, big);
+            let many: Vec<_> = (0..2 * SPARE / LARGEST).map(|_| heap.alloc(big)).collect();
+            for at in many {
+                heap.dealloc(at, big);
+            }
+        }
+        assert_eq!(heap.usage(), (0, SPARE));
+    }
+
+    /// Память кончилась: место находится за счёт запаса.
+    #[test]
+    fn the_spare_is_given_back() {
+        struct Limited(std::cell::Cell<usize>);
+        impl Pages for Limited {
+            fn map(&self, len: usize) -> *mut u8 {
+                match self.0.get().checked_sub(len) {
+                    Some(left) => {
+                        self.0.set(left);
+                        System.map(len)
+                    }
+                    None => null_mut(),
+                }
+            }
+            unsafe fn unmap(&self, at: *mut u8, len: usize) {
+                self.0.set(self.0.get() + len);
+                // SAFETY: договор трейта.
+                unsafe { System.unmap(at, len) }
+            }
+        }
+        let heap = Heap::new(Limited(std::cell::Cell::new(4 * LARGEST)));
+        let [big, bigger] = [2, 4].map(|n| Layout::from_size_align(n * LARGEST, 1).unwrap());
+        // SAFETY: размер не ноль, каждое место освобождается один раз.
+        unsafe {
+            let pair = [heap.alloc(big), heap.alloc(big)];
+            assert!(pair.iter().all(|at| !at.is_null()));
+            assert!(heap.alloc(big).is_null());
+            for at in pair {
+                heap.dealloc(at, big);
+            }
+            let at = heap.alloc(bigger);
+            assert!(!at.is_null());
+            heap.dealloc(at, bigger);
+        }
+        assert_eq!(heap.usage(), (0, 4 * LARGEST));
     }
 }

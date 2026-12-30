@@ -195,7 +195,7 @@ A site: domain names and what answers them, as in nginx.
 | `limit_req` | advanced | — | string: "rate=Nr/s\|Nr/m [burst=N] [nodelay]" | Request rate from one address. Example: `limit_req = "rate=20r/s burst=40 nodelay"` |
 | `limit_conn` | advanced | — | 1..64 | Connections from one address. |
 | `client_max_body_size` | advanced | — | string: "0" (no limit), "N", "Nk", "Nm" or "Ng" up to 1024g | Largest request body. Example: `client_max_body_size = "10m"` |
-| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k. Example: `request_buffer = "2m"` |
+| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. A body up to 64k is always received whole. Example: `request_buffer = "2m"` |
 | `proxy_read_timeout` | advanced | — | string: 100ms..600s ("500ms", "30s", "2m") | Time the program has to answer, then 504. Example: `proxy_read_timeout = "30s"` |
 | `proxy_cache` | advanced | — | `true` or `false` | Cache responses of the program when their headers allow it. Without the key: yes. |
 | `stale_on_error` | advanced | — | string: 1s..168h ("10m", "24h") | Keep a copy of public pages and show it for this time while the program fails. Only for visitors without cookies. Example: `stale_on_error = "24h"` |
@@ -229,7 +229,7 @@ Rules for a part of a site, by path; what is not set here comes from the server 
 | `limit_req` | advanced | — | string: "rate=Nr/s\|Nr/m [burst=N] [nodelay]" | Request rate from one address. Example: `limit_req = "rate=20r/s burst=40 nodelay"` |
 | `limit_conn` | advanced | — | 1..64 | Connections from one address. |
 | `client_max_body_size` | advanced | — | string: "0" (no limit), "N", "Nk", "Nm" or "Ng" up to 1024g | Largest request body. Example: `client_max_body_size = "10m"` |
-| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k. Example: `request_buffer = "2m"` |
+| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. A body up to 64k is always received whole. Example: `request_buffer = "2m"` |
 | `proxy_read_timeout` | advanced | — | string: 100ms..600s ("500ms", "30s", "2m") | Time the program has to answer, then 504. Example: `proxy_read_timeout = "30s"` |
 | `proxy_cache` | advanced | — | `true` or `false` | Cache responses of the program when their headers allow it. Without the key: yes. |
 | `stale_on_error` | advanced | — | string: 1s..168h ("10m", "24h") | Keep a copy of public pages and show it for this time while the program fails. Only for visitors without cookies. Example: `stale_on_error = "24h"` |
