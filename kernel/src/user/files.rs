@@ -2228,7 +2228,10 @@ fn statfs_bytes(t: &Thread, full: &str) -> [u8; 120] {
             total.saturating_sub(crate::metrics::VOL_USED_BLOCKS.get()),
         )
     } else {
-        let (total, free) = crate::memory::usage();
+        // Как `sysinfo`: свободная память машины с точностью до страницы
+        // показывала бы программе, что делают соседи (аудит 25 декабря 2026,
+        // UFS-4).
+        let (total, free) = t.proc.memory();
         (TMPFS_MAGIC, total / 4096, free / 4096)
     };
     let quota = t.proc.policy.data.as_ref().filter(|_| in_data(full));

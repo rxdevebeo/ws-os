@@ -13,6 +13,7 @@
 #include <sys/epoll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/sysinfo.h>
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -167,6 +168,8 @@ int main(void) {
 
     struct statfs sf;
     CHECK(statfs("/", &sf) == 0 && sf.f_bsize == 4096 && sf.f_blocks > 0 && sf.f_bfree <= sf.f_blocks, "statfs /");
+    struct sysinfo si;
+    CHECK(sysinfo(&si) == 0 && sf.f_blocks == si.totalram / 4096, "statfs / shows the memory the program may use");
     CHECK(statfs("/no/such/path", &sf) == -1 && errno == ENOENT, "statfs of a missing path: ENOENT");
     int fd = open("/", O_RDONLY | O_DIRECTORY);
     CHECK(fd >= 0 && fstatfs(fd, &sf) == 0 && sf.f_namelen == 255, "fstatfs");
