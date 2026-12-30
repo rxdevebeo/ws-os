@@ -131,7 +131,7 @@ for case in "${cases[@]}"; do
     fi
     if [[ :$more: == *:tls:* ]]; then
         code=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 "http://127.0.0.1:$((80 + off))/")
-        [[ $code == "301 https://"* ]] || fail "http без переадресации: $code"
+        [[ $code == "308 https://"* ]] || fail "http без переадресации: $code"
         ! grep -aq . <<<"$(grep -a "wsos-acme.*\(order\|issu\|authoriz\|letsencrypt\)" "$log" | grep -av '"/bin\|acme-v02.*:443\]')" ||
             fail "клиент ACME пошёл за сертификатом"
     fi

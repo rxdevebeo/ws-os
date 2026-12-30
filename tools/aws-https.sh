@@ -189,7 +189,7 @@ done
 echo "  фазы, мс:" \$(python3 /tmp/https-probe.py $addr 443 $host 100)
 EOF
 done
-# По звеньям: только ядро (301 с порта 80), ядро и Bun без TLS; разница с
+# По звеньям: только ядро (308 с порта 80), ядро и Bun без TLS; разница с
 # HTTPS выше — терминатор.
 on "$cpub" "bash -s" <<EOF | tee -a "$out"
 set -u
