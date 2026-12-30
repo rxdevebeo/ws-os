@@ -376,6 +376,7 @@ wsos backup HOST data.tar --data-only
 ```
 
 It is taken from a snapshot, so a database that is being written is consistent.
+An older `data.tar` is replaced only when the new one is complete and on the disk.
 Without `--data-only` the archive also has secrets, login keys, certificates and the
 account key of the ACME client: store it like a key. A server restored without the
 account key makes a new account by itself.

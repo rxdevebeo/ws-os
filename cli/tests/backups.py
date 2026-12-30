@@ -366,5 +366,31 @@ class Backups(unittest.TestCase):
         self.assertIn("after the end of the archive", r.stderr)
 
     @unittest.skipIf(os.geteuid() == 0, "root читает всё")
+    def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
+        """`wsos backup`: диск отказал при сбросе."""
+        code, shim = self.root / "shim.c", self.root / "shim.so"
+        code.write_text("#include <errno.h>\nint fsync(int fd) { errno = EIO; return -1; }\n")
+        try:
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", shim, code], check=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("no C compiler")
+        self.archive({".apps/app/note": b"one"})
+        out = self.root / "copy.tar"
+        env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}"}
+        run = lambda **more: subprocess.run(
+            [os.environ["WSOS"], "backup", "box", out], capture_output=True, text=True, env={**env, **more}
+        )
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        old = out.read_bytes()
+        self.archive({".apps/app/note": b"two"})
+        r = run(LD_PRELOAD=str(shim))
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(out.read_bytes(), old)
+        self.assertEqual(list(self.root.glob("copy.tar.*")), [])
+        self.assertEqual(run().returncode, 0)
+        self.assertEqual(out.read_bytes(), self.source.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()
