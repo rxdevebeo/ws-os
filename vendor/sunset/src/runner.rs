@@ -46,6 +46,9 @@ pub struct Runner<'a, CS: conn::CliServ> {
     closed_input: bool,
 
     resume_event: DispatchEvent,
+    /// WSOS: `resume_event` holds the received payload. Other events leave the
+    /// buffer free, so the next packet may arrive before `progress()`.
+    resume_payload: bool,
     // Some incoming packets will produce multiple Events from a single packet.
     // (such as Userauth, where we query application for a pubkey or password).
     // The Event handler can set extra_resume_event which will cause that
@@ -299,6 +302,7 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
             input_waker: None,
             closed_input: false,
             resume_event: DispatchEvent::None,
+            resume_payload: false,
             extra_resume_event: DispatchEvent::None,
         }
     }
@@ -321,11 +325,13 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         let ex = self.extra_resume_event.take();
         if ex.is_some() {
             self.resume_event = ex.clone();
+            // The handler that queued it has completed the payload.
+            self.resume_payload = false;
             return CS::dispatch_into_event(self, ex);
         }
 
         // Previous event payload is complete
-        if prev.is_event() {
+        if prev.is_event() && self.resume_payload {
             self.traf_in.done_payload();
         }
 
@@ -383,6 +389,8 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
             }
         }
 
+        let from_payload = disp.event.is_event();
+
         // If there isn't any pending event for the application, run conn.progress()
         // (which may return other events).
         if disp.event.is_none() {
@@ -406,6 +414,7 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         // Record the event for later checks
         debug_assert!(self.resume_event.is_none());
         self.resume_event = disp.event.clone();
+        self.resume_payload = from_payload;
 
         // Create an Event that borrows from Runner
         CS::dispatch_into_event(self, disp.event)
@@ -966,4 +975,81 @@ impl core::fmt::Debug for ChanHandle {
 #[cfg(test)]
 mod tests {
     // TODO: test send_allowed() limits
+
+    use crate::*;
+    use std::vec::Vec;
+
+    /// Moves everything `from` has to send, as far as `to` accepts it.
+    fn carry<A: CliServ, B: CliServ>(
+        from: &mut Runner<A>,
+        to: &mut Runner<B>,
+        wire: &mut Vec<u8>,
+    ) {
+        while from.is_output_pending() {
+            let out = from.output_buf();
+            let n = out.len();
+            wire.extend_from_slice(out);
+            from.consume_output(n);
+        }
+        while !wire.is_empty() {
+            let n = to.input(wire).unwrap();
+            if n == 0 {
+                break;
+            }
+            wire.drain(..n);
+        }
+    }
+
+    /// WSOS: `SessionOpened` does not hold a packet, so the data that follows
+    /// is accepted before the next `progress()`, which used to drop it.
+    #[test]
+    fn packet_after_an_event_without_payload_is_kept() {
+        let host = SignKey::generate(KeyType::Ed25519, None).unwrap();
+        let mut key = Some(SignKey::generate(KeyType::Ed25519, None).unwrap());
+        let mut bufs = [[0u8; 4096]; 4];
+        let [cli_in, cli_out, srv_in, srv_out] = &mut bufs;
+        let mut cli = Runner::<Client>::new_client(cli_in, cli_out);
+        let mut srv = Runner::<Server>::new_server(srv_in, srv_out);
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        let (mut cli_chan, mut srv_chan) = (None, None);
+        let (mut opened, mut login) = (false, false);
+        let mut got = Vec::new();
+
+        for _ in 0..200 {
+            carry(&mut cli, &mut srv, &mut up);
+            match srv.progress().unwrap() {
+                Event::Serv(ServEvent::Hostkeys(h)) => h.hostkeys(&[&host]).unwrap(),
+                Event::Serv(ServEvent::PubkeyAuth(a)) => a.allow().unwrap(),
+                Event::Serv(ServEvent::OpenSession(o)) => {
+                    srv_chan = Some(o.accept().unwrap());
+                }
+                _ => (),
+            }
+            // Right behind the confirmation of the channel.
+            if let Some(ch) = srv_chan.take() {
+                assert_eq!(srv.write_channel(&ch, ChanData::Normal, b"hi").unwrap(), 2);
+            }
+
+            carry(&mut srv, &mut cli, &mut down);
+            if let (Some(ch), Some((_, dt, _))) = (&cli_chan, cli.read_channel_ready()) {
+                let mut buf = [0; 16];
+                let n = cli.read_channel(ch, dt, &mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            match cli.progress().unwrap() {
+                Event::Cli(CliEvent::Hostkey(h)) => h.accept().unwrap(),
+                Event::Cli(CliEvent::Username(u)) => u.username("root").unwrap(),
+                Event::Cli(CliEvent::Password(p)) => p.skip().unwrap(),
+                Event::Cli(CliEvent::Pubkey(p)) => p.pubkey(key.take().unwrap()).unwrap(),
+                Event::Cli(CliEvent::Authenticated) => login = true,
+                Event::Cli(CliEvent::SessionOpened(_)) => opened = true,
+                _ => (),
+            }
+            if login && cli_chan.is_none() {
+                cli_chan = Some(cli.open_client_session().unwrap());
+            }
+        }
+        assert!(opened);
+        assert_eq!(got, b"hi");
+    }
 }
