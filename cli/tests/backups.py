@@ -399,6 +399,24 @@ class Backups(unittest.TestCase):
         self.assertEqual(len(self.names()), 2)
         self.assertEqual(self.run_tool("pull", "other", self.store, "--moved").returncode, 0)
 
+    def test_a_journal_under_a_second_name_is_read(self):
+        path = self.root / "new.db"
+        self.database(10)
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
+        db.execute("DELETE FROM t WHERE k < 7")
+        files = {
+            ".apps/app/a-saved": (self.root / "new.db-wal").read_bytes(),
+            ".apps/app/app.db": path.read_bytes(),
+        }
+        db.close()
+        self.archive(files, hard=[(".apps/app/app.db-wal", ".apps/app/a-saved")])
+        self.assertEqual(self.pull().returncode, 0)
+        [name] = self.names()
+        about = json.loads((self.store / f"{name}.json").read_text())
+        self.assertEqual(about["files"][".apps/app/app.db"]["rows"], {"t": 3})
+
     def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
         """`wsos backup`: диск отказал при сбросе."""
         code, shim = self.root / "shim.c", self.root / "shim.so"

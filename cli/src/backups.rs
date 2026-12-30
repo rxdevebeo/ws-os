@@ -89,6 +89,9 @@ fn time_of(name: &str) -> Option<i64> {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Item {
     link: Option<String>,
+    /// Вид ссылки: жёсткая или символическая; в описаниях прежних версий его
+    /// нет.
+    hard: Option<bool>,
     size: u64,
     sha256: String,
     /// Таблицы базы и сколько в них строк.
@@ -164,6 +167,10 @@ impl About {
                 };
                 let item = Item {
                     link: f.get("link").str().map(String::from),
+                    hard: match f.get("hard") {
+                        Value::Bool(hard) => Some(*hard),
+                        _ => None,
+                    },
                     size: number(f.get("size")),
                     sha256: text(f.get("sha256")),
                     rows,
@@ -205,6 +212,9 @@ impl About {
                 j.key(path).obj(|j| {
                     if let Some(link) = &f.link {
                         j.key("link").str(link);
+                        if let Some(hard) = f.hard {
+                            j.key("hard").bool(hard);
+                        }
                         return;
                     }
                     j.key("size").num(f.size).key("sha256").str(&f.sha256);
@@ -286,19 +296,24 @@ fn inspect(path: &Path, seconds: u64) -> Result<Checked, String> {
         return Err("the archive is cut short: it has no end".into());
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let (mut files, places) = entries(&mut file)?;
+    let (mut files, places, aliases) = entries(&mut file)?;
     let mut bad = Vec::new();
     let mut databases = 0;
-    for (path, place) in &places {
+    for (path, place) in places.iter().filter(|(p, _)| !aliases.contains_key(*p)) {
         let part = |p: Option<&Place>| match p {
             Some(p) => Bytes::Part { file: &file, at: p.at, len: p.len },
             None => Bytes::NONE,
         };
-        let near = |tail: &str| part(places.get(&format!("{path}{tail}")));
         if !is_database(&file, *place)? {
             continue;
         }
         databases += 1;
+        // Журнал лежит рядом с тем именем, под которым базу открывает
+        // программа, а у жёсткой ссылки их несколько.
+        let journal = |name: &str| ["-wal", "-journal"].iter().any(|t| places.contains_key(&format!("{name}{t}")));
+        let more = aliases.iter().filter(|(_, to)| *to == path).map(|(name, _)| name);
+        let name = std::iter::once(path).chain(more).find(|n| journal(n)).unwrap_or(path);
+        let near = |tail: &str| part(places.get(&format!("{name}{tail}")));
         let until = Instant::now() + Duration::from_secs(seconds);
         // Без журнала копия базы, снятая посреди записи, неполна.
         let checked = Db::open_until(part(Some(place)), near("-wal"), near("-journal"), Some(until))
@@ -324,7 +339,8 @@ fn is_database(file: &File, place: Place) -> Result<bool, String> {
     Ok(head.is_some_and(|h| h == sqlite::MAGIC))
 }
 
-type Found = (BTreeMap<String, Item>, BTreeMap<String, Place>);
+/// Файлы, места данных и имена, под которыми те же данные лежат ещё раз.
+type Found = (BTreeMap<String, Item>, BTreeMap<String, Place>, BTreeMap<String, String>);
 
 /// Файлы архива с суммами и местами данных.
 fn entries(file: &mut File) -> Result<Found, String> {
@@ -360,7 +376,8 @@ fn entries(file: &mut File) -> Result<Found, String> {
                     }
                     match e.kind {
                         wsos_tar::Kind::File(size) => open = Some((e.path, size, Sha256::new())),
-                        wsos_tar::Kind::Symlink(to) | wsos_tar::Kind::Link(to) => links.push((e.path, to)),
+                        wsos_tar::Kind::Symlink(to) => links.push((e.path, to, false)),
+                        wsos_tar::Kind::Link(to) => links.push((e.path, to, true)),
                         wsos_tar::Kind::Dir => {}
                     }
                 }
@@ -378,10 +395,15 @@ fn entries(file: &mut File) -> Result<Found, String> {
         before += n as u64;
     }
     close(&mut open);
-    for (path, to) in links {
-        files.insert(path, Item { link: Some(to), ..Item::default() });
+    let mut aliases = BTreeMap::new();
+    for (path, to, hard) in links {
+        if hard && let Some(place) = places.get(&to).copied() {
+            places.insert(path.clone(), place);
+            aliases.insert(path.clone(), to.clone());
+        }
+        files.insert(path, Item { link: Some(to), hard: Some(hard), ..Item::default() });
     }
-    Ok((files, places))
+    Ok((files, places, aliases))
 }
 
 fn digest(path: &Path) -> Result<String, String> {
@@ -813,7 +835,11 @@ pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(),
     for path in paths {
         let (a, b) = (old.files.get(path), new.files.get(path));
         // Описание прежней версии свободных страниц не знает: это не изменение.
-        let same = |a: &Item, b: &Item| *a == Item { free: a.free, ..b.clone() };
+        // Как и вида ссылки.
+        let same = |a: &Item, b: &Item| {
+            let hard = if a.hard.is_none() || b.hard.is_none() { a.hard } else { b.hard };
+            *a == Item { free: a.free, hard, ..b.clone() }
+        };
         if a.zip(b).is_some_and(|(a, b)| same(a, b)) || area.is_some_and(|x| area_of(path, old.store) != x) {
             continue;
         }
