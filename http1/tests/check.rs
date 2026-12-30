@@ -518,6 +518,11 @@ fn chunked() {
         b"0\r\nAuthorization: x\r\n\r\n",
         b"0\r\nCache-Control: no-store\r\n\r\n",
         b"0\r\nX-Forwarded-For-Something-Very-Long-Name: 1\r\n\r\n",
+        b"0\r\nContent_Length: 5\r\n\r\n",
+        b"0\r\nTransfer.Encoding: chunked\r\n\r\n",
+        b"0\r\nContent_Type: text/html\r\n\r\n",
+        b"0\r\nSet_Cookie: a=1\r\n\r\n",
+        b"0\r\nCache_Control: no-store\r\n\r\n",
     ] {
         assert!(
             Chunked::request().feed(claim).is_err(),

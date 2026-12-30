@@ -231,11 +231,21 @@ impl Chunked {
                                 let len = (self.line as usize).min(NAME_PREFIX);
                                 let name = &self.name[..len];
                                 let whole = self.line as usize <= NAME_PREFIX;
-                                if whole && FRAMING_TRAILERS.contains(&name) {
+                                // Программа с CGI примет `Content_Length`
+                                // за `Content-Length`; ответ читает клиент,
+                                // и там имя сверяется точно.
+                                let named = |known: &[&[u8]]| {
+                                    whole
+                                        && known.iter().any(|k| match self.request {
+                                            true => super::same_name(name, k),
+                                            false => name == *k,
+                                        })
+                                };
+                                if named(&FRAMING_TRAILERS) {
                                     return Err(ChunkedError);
                                 }
                                 if self.request
-                                    && (whole && REQUEST_TRAILERS.contains(&name)
+                                    && (named(&REQUEST_TRAILERS)
                                         || super::not_from_client(name, whole))
                                 {
                                     return Err(ChunkedError);
