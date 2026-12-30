@@ -17,6 +17,42 @@ pub fn s5(table: &[u8]) -> Option<(u8, u8)> {
         .find_map(|(at, _)| package(&body[at + NAME.len()..]))
 }
 
+/// Адрес блока, где прошивка Hyper-V второго поколения называет свободные
+/// диапазоны адресов: четыре слова по 32 бита ([`gaps`]). Их отдаёт устройствам
+/// метод `\_SB.VMOD._INI`, а блок — `OperationRegion (BIOS, SystemMemory, …)`,
+/// поля которого начинаются с `MG2B`, `MG2L`, `HMIB`, `HMIL`. Иная раскладка —
+/// `None`.
+#[cfg(any(test, feature = "vpci-test"))]
+pub fn gaps_block(table: &[u8]) -> Option<u64> {
+    // ExtOpPrefix OpRegionOp, имя, SystemMemory, DWordConst.
+    const REGION: &[u8] = b"\x5b\x80BIOS\0\x0c";
+    // Имя области, доступ словами, поля по 32 бита.
+    const FIELDS: &[u8] = b"BIOS\x01MG2B\x20MG2L\x20HMIB\x20HMIL\x20";
+    let body = table.get(36..)?;
+    let at = body.windows(REGION.len()).position(|w| w == REGION)? + REGION.len();
+    let address = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?);
+    let rest = body.get(at + 4..)?;
+    // Поля объявлены сразу за областью: длина (число с кодом), FieldOp, длина.
+    let near = rest.get(..rest.len().min(FIELDS.len() + 16))?;
+    near.windows(FIELDS.len()).any(|w| w == FIELDS).then_some(u64::from(address))
+}
+
+/// Начало и длина свободных диапазонов из блока [`gaps_block`]: ниже 4 ГиБ (в
+/// байтах) и выше (в мебибайтах). `None` — диапазона нет или он невозможен.
+#[cfg(any(test, feature = "vpci-test"))]
+pub fn gaps(block: &[u8; 16]) -> [Option<(u64, u64)>; 2] {
+    let word = |i: usize| {
+        let b = [block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]];
+        u64::from(u32::from_le_bytes(b))
+    };
+    let low = (word(0), word(1));
+    let high = (word(2) << 20, word(3) << 20);
+    let good = |(start, len): (u64, u64), from: u64, end: u64| {
+        (len != 0 && start >= from && start + len <= end).then_some((start, len))
+    };
+    [good(low, 1 << 20, 1 << 32), good(high, 1 << 32, 1 << 52)]
+}
+
 /// Первые два числа пакета; второго может не быть.
 fn package(p: &[u8]) -> Option<(u8, u8)> {
     if *p.first()? != 0x12 {
@@ -74,6 +110,37 @@ mod tests {
         // EC2 m7i-flex.large.
         let ec2 = b"\x06\x0a\x06\0\0\x08_S5_\x12\x06\x04\0\0\0\0\x10\x85\x51\x01_SB_";
         assert_eq!(s5(&table(ec2)), Some((0, 0)));
+    }
+
+    /// Начало DSDT и границы, снятые на Azure (`Standard_D2s_v5`) 30 декабря
+    /// 2026: Linux назвал там 0x40000000–0xfed3ffff и 0xfc0000000–0xfffffffff.
+    #[test]
+    fn hyper_v_names_its_free_addresses() {
+        let azure = b"\x5b\x80BIOS\0\x0c\0\x90\xf8\x3f\x0a\xff\x5b\x81\x41\x06BIOS\x01MG2B\x20\
+            MG2L\x20HMIB\x20HMIL\x20GCAL\x20";
+        let whole = table(azure);
+        assert_eq!(gaps_block(&whole), Some(0x3ff8_9000));
+        for n in 0..whole.len() - 5 {
+            assert_eq!(gaps_block(&whole[..n]), None, "{n}");
+        }
+        // Поля в другом порядке, другой ширины или далеко от области.
+        let swapped = b"\x5b\x80BIOS\0\x0c\0\x90\xf8\x3f\x0a\xff\x5b\x81\x41\x06BIOS\x01MG2L\x20MG2B\x20";
+        assert_eq!(gaps_block(&table(swapped)), None);
+        let far = [&azure[..14], &[0; 20], &azure[14..]].concat();
+        assert_eq!(gaps_block(&table(&far)), None);
+        assert_eq!(gaps_block(&table(b"MG2B HMIB")), None);
+
+        let block = |words: [u32; 4]| -> [u8; 16] {
+            words.map(u32::to_le_bytes).concat().try_into().unwrap()
+        };
+        let azure = block([0x4000_0000, 0xbed4_0000, 0xfc00, 0x400]);
+        let (low, high) = ((0x4000_0000, 0xbed4_0000), (0xf_c000_0000, 0x4000_0000));
+        assert_eq!(gaps(&azure), [Some(low), Some(high)]);
+        assert_eq!(gaps(&block([0, 0, 0xfc00, 0x400])), [None, Some(high)]);
+        assert_eq!(gaps(&block([0; 4])), [None, None]);
+        // За пределами адресов, и верхний диапазон ниже 4 ГиБ.
+        assert_eq!(gaps(&block([0xffff_ffff, 2, 0xffff_ffff, 0x10])), [None, None]);
+        assert_eq!(gaps(&block([0x1000, 0x1000, 0xfff, 0x10])), [None, None]);
     }
 
     #[test]

@@ -29,6 +29,7 @@ const SEND_COMPLETE: u32 = 105;
 const RNDIS: u32 = 107;
 const RNDIS_COMPLETE: u32 = 108;
 const CONFIG: u32 = 125;
+const CARD: u32 = 128;
 const SUCCESS: u32 = 1;
 
 fn words<const N: usize>(words: &[u32]) -> [u8; N] {
@@ -43,9 +44,12 @@ fn words<const N: usize>(words: &[u32]) -> [u8; N] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setup {
     Version(u32),
-    /// Largest frame with its Ethernet header. Not answered.
+    /// Largest frame with its Ethernet header. With `card` the guest can drive
+    /// the card behind this one: only then the host offers it on a PCI bus
+    /// ([`crate::pci`]). Not answered.
     Config {
         frame: u32,
+        card: bool,
     },
     /// Not answered.
     Ndis,
@@ -63,7 +67,7 @@ impl Setup {
     pub fn packet(self) -> [u8; PACKET] {
         match self {
             Self::Version(version) => words(&[INIT, version, version]),
-            Self::Config { frame } => words(&[CONFIG, frame]),
+            Self::Config { frame, card } => words(&[CONFIG, frame, 0, u32::from(card) << 2]),
             // NDIS 6.30.
             Self::Ndis => words(&[NDIS_VERSION, 6, 30]),
             Self::Receive { gpadl } => words(&[RECEIVE, gpadl, RECEIVE_BUFFER.into()]),
@@ -81,6 +85,15 @@ impl Setup {
         };
         u32_at(answer, 0) == Some(kind) && u32_at(answer, status) == Some(SUCCESS)
     }
+}
+
+/// The host says which PCI device is the same card: its serial number
+/// ([`crate::pci::Device::serial`]). `Some(None)` — the device goes away; `None`
+/// — another message.
+pub fn card(message: &[u8]) -> Option<Option<u32>> {
+    (u32_at(message, 0)? == CARD).then_some(())?;
+    let (present, serial) = (u32_at(message, 4)?, u32_at(message, 8)?);
+    Some((present != 0).then_some(serial))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

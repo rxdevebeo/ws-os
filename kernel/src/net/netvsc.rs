@@ -236,7 +236,9 @@ impl Card {
             }
         };
         let frame = (MTU + ETH_HEADER) as u32;
-        for setup in [Setup::Config { frame }, Setup::Ndis] {
+        // Драйвера карты за `netvsc` ещё нет: её просит только стенд (`vpci.rs`).
+        let card = cfg!(feature = "vpci-test");
+        for setup in [Setup::Config { frame, card }, Setup::Ndis] {
             self.channel
                 .send(Kind::InBand, 0, &setup.packet())
                 .map_err(|_| "netvsc: cannot send a packet")?;
@@ -388,7 +390,11 @@ impl Card {
                     }
                 }
                 // Таблица каналов и появление карты SR-IOV: не нужны.
-                Received::InBand { .. } => {}
+                Received::InBand { .. } => {
+                    if let Some(card) = net::card(packet.payload) {
+                        log!("net", "netvsc: serial number of the PCI card: {card:?}");
+                    }
+                }
                 other => log!("net", "netvsc: skipped packet {other:?}"),
             }
         }

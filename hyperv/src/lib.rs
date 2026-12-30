@@ -1,6 +1,6 @@
 //! VMBus of Hyper-V and Azure: control messages ([`message`]), the ring
 //! buffer of a channel ([`ring`]), the SCSI controller ([`scsi`]), the
-//! network card ([`net`]), the integration services ([`ic`]) and the report
+//! network card ([`net`]), devices passed through ([`pci`]), the integration services ([`ic`]) and the report
 //! of readiness to Azure ([`azure`]), which goes over the network.
 //!
 //! No hardware access here: hypercalls, the message and event pages of the
@@ -19,6 +19,7 @@ pub mod azure;
 pub mod ic;
 pub mod message;
 pub mod net;
+pub mod pci;
 pub mod ring;
 pub mod scsi;
 pub mod slot;

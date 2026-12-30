@@ -132,6 +132,8 @@ mod hyperv_ic;
 #[cfg(feature = "vmbus")]
 mod vmbus;
 mod vmgenid;
+#[cfg(feature = "vpci-test")]
+mod vpci;
 mod volume;
 mod watchdog;
 
@@ -417,6 +419,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     acpi::spawn_power_button();
     #[cfg(feature = "vmbus")]
     hyperv_ic::spawn();
+    #[cfg(feature = "vpci-test")]
+    vpci::spawn_test();
     #[cfg(feature = "vmbus")]
     azure::spawn();
     smp::spawn_panic_test();

@@ -13,6 +13,8 @@ drv-gve = []
 drv-ena = []
 gve-rss = ["drv-gve"]
 gve-ap = ["gve-rss"]
+# Есть только в ядре: `kernel/src/aml.rs` включён сюда как есть.
+vpci-test = []
 
 [dependencies]
 chacha20 = { version = "=0.9.1", default-features = false }

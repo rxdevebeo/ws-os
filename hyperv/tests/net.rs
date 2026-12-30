@@ -25,7 +25,8 @@ fn the_conversation_starts() {
         [0, 4, 8, 12].map(|at| word(&packet, at))
     };
     assert_eq!(first(Setup::Version(VERSIONS[0])), [1, 0x60000, 0x60000, 0]);
-    assert_eq!(first(Setup::Config { frame: 1514 }), [125, 1514, 0, 0]);
+    assert_eq!(first(Setup::Config { frame: 1514, card: false }), [125, 1514, 0, 0]);
+    assert_eq!(first(Setup::Config { frame: 1514, card: true }), [125, 1514, 0, 4]);
     assert_eq!(first(Setup::Ndis), [100, 6, 30, 0]);
     assert_eq!(first(Setup::Receive { gpadl: 7 }), [101, 7, 0xcafe, 0]);
     assert_eq!(first(Setup::Send { gpadl: 8 }), [104, 8, 0, 0]);
@@ -223,4 +224,16 @@ fn capabilities() {
         Capabilities::default().parameters()[4..13],
         [1, 1, 1, 1, 1, 0, 0, 1, 1]
     );
+}
+
+#[test]
+fn the_host_names_the_card_behind() {
+    let message = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+    assert_eq!(wsos_hyperv::net::card(&message([128, 1, 7])), Some(Some(7)));
+    assert_eq!(wsos_hyperv::net::card(&message([128, 0, 7])), Some(None));
+    assert_eq!(wsos_hyperv::net::card(&message([133, 1, 7])), None);
+    let whole = message([128, 1, 7]);
+    for n in 0..whole.len() {
+        assert_eq!(wsos_hyperv::net::card(&whole[..n]), None, "{n}");
+    }
 }

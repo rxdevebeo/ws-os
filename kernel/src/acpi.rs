@@ -100,6 +100,9 @@ pub struct Info {
     /// Регистр управления сном машины без PM1 (HW-reduced ACPI: Hyper-V
     /// второго поколения): выключение записью SLP_TYP из `\_S5`.
     pub sleep_control: Option<Gas>,
+    /// Свободные адреса выше 4 ГиБ (Hyper-V второго поколения): начало и длина.
+    #[cfg(feature = "vpci-test")]
+    pub free_memory: Option<(u64, u64)>,
     /// Часов CMOS у машины нет (Hyper-V второго поколения).
     pub no_cmos_clock: bool,
 }
@@ -376,6 +379,12 @@ pub fn tpm2() -> Option<(u32, u64)> {
     INFO.lock().as_ref()?.tpm2
 }
 
+/// Адреса выше 4 ГиБ, которые прошивка оставила устройствам: начало и длина.
+#[cfg(feature = "vpci-test")]
+pub fn free_memory() -> Option<(u64, u64)> {
+    INFO.lock().as_ref()?.free_memory
+}
+
 pub fn pm_timer() -> Option<(u16, u8)> {
     INFO.lock().as_ref().and_then(|i| i.pm_timer)
 }
@@ -552,6 +561,12 @@ fn parse(rsdp: u64) -> Result<Info, &'static str> {
     }
     if let Some((b"DSDT", t)) = dsdt.and_then(table) {
         info.s5 = crate::aml::s5(t).or(info.s5);
+        #[cfg(feature = "vpci-test")]
+        {
+            info.free_memory = crate::aml::gaps_block(t)
+                .and_then(|phys| bytes(phys, 16)?.try_into().ok())
+                .and_then(|block| crate::aml::gaps(block)[1]);
+        }
     }
     Ok(info)
 }

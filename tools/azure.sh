@@ -12,6 +12,9 @@
 #                                 машина выключится сама, без принудительного выключения
 #   tools/azure.sh down           удалить группу ресурсов со всем, что в ней
 #
+# Шина PCI с картой MANA (kernel/src/vpci.rs): FEATURES=vpci-test tools/azure.sh image, затем
+# AZURE_FAST_NET=true tools/azure.sh run Standard_D2s_v5; строка `vpci-test` — в `ssh … log 2000`.
+#
 # Нужен Azure CLI (`az login`). Всё создаётся в группе AZURE_GROUP (по умолчанию wsos-test)
 # в регионе AZURE_LOCATION (westeurope) и стоит денег, пока существует: после серии — down.
 # Проверка восстановления сети — сборка с WSOS_NETVSC_FAULT_TEST=1: карта ломается каждые
@@ -91,7 +94,7 @@ run)
     # Образ обобщённый: Azure передаёт ключ в метаданных и ждёт отчёта о
     # готовности; агента Azure в WS-OS нет (--enable-agent false).
     az vm create -g "$group" -n "$vm" -l "$location" --image "$(cat "$dir/image")" --size "$size" \
-        --security-type Standard --enable-agent false --accelerated-networking false \
+        --security-type Standard --enable-agent false --accelerated-networking "${AZURE_FAST_NET:-false}" \
         --admin-username wsos --ssh-key-values "$dir/ssh_key.pub" --data-disk-sizes-gb 1 \
         --public-ip-sku Standard --nsg-rule NONE --boot-diagnostics-storage "$(cat "$dir/storage")" \
         --tags wsos-test --query publicIpAddress -o tsv >"$dir/ip"

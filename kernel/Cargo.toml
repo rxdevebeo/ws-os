@@ -39,6 +39,9 @@ drv-ahci = []
 drv-storvsc = ["vmbus"]
 # Шина VMBus; включают её драйверы.
 vmbus = ["dep:wsos-hyperv"]
+# Шина PCI, которую хост Hyper-V отдаёт машине (`src/vpci.rs`): открыть при
+# загрузке и прочитать регистры карты (стенд Azure). Драйвера карты ещё нет.
+vpci-test = ["vmbus"]
 # Консоль на экране (фреймбуфер загрузчика): VNC-консоль облака, монитор.
 drv-fbcon = []
 platform-qemu = ["all-drivers"]

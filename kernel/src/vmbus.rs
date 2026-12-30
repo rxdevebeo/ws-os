@@ -685,6 +685,12 @@ pub fn stop() {
     bus.stop();
 }
 
+/// Номер этого процессора у гипервизора.
+#[cfg(feature = "vpci-test")]
+pub fn processor() -> u32 {
+    read(VP_INDEX) as u32
+}
+
 /// Ядро подключено к шине: это машина Hyper-V.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
