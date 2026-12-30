@@ -57,6 +57,17 @@ fn copy<D: Disk + ?Sized>(from: &mut D, to: &mut D, parts: [Range<u64>; 2]) -> R
     Ok(())
 }
 
+/// Заголовок `old`, в котором остался один выпуск — действующий в слоте
+/// `index`.
+fn only(old: &Header, index: usize) -> Header {
+    let mut h = Header { active: Some(index as u8), trial: None, trial_boots: 0, trial_hold: false, ..old.clone() };
+    for i in (0..h.slots.len()).filter(|&i| i != index) {
+        h.slots[i] = Slot::default();
+        h.bases[i] = None;
+    }
+    h
+}
+
 /// Приводит `peer` к содержимому `source` с заголовком `header`; `old` —
 /// нынешний заголовок `peer`. `whole` читает слот по заголовку и отвечает
 /// длиной контейнера, если всё цело. Ошибка до первой записи `peer` не меняет.
@@ -70,6 +81,8 @@ pub fn sync<D: Disk + ?Sized>(
 ) -> Result<bool, Error> {
     let blocks = source.blocks();
     let (mut stale, mut mended) = (Vec::new(), false);
+    // С чем `peer` загрузится, если остановиться посреди переноса.
+    let mut rest = None;
     for index in 0..header.slots.len() {
         let slot = &header.slots[index];
         if slot.len == 0 && header.bases[index].is_none() {
@@ -83,6 +96,11 @@ pub fn sync<D: Disk + ?Sized>(
         };
         let mine = whole(source, index);
         let theirs = old.filter(|o| same(o)).and_then(|_| whole(peer, index));
+        if let (Some(old), Some(_)) = (old, theirs)
+            && header.active == Some(index as u8)
+        {
+            rest = Some(only(old, index));
+        }
         match (mine, theirs) {
             (Some(_), Some(_)) => {}
             // Не вышло — выпуск всё равно прочтётся с `peer`.
@@ -99,7 +117,12 @@ pub fn sync<D: Disk + ?Sized>(
     let copy_at = super::mirror_block(blocks);
     let mut block = Box::new([0; BLOCK]);
     if !stale.is_empty() {
-        // Без заголовка: слоты под ним сейчас меняются.
+        // Слоты под прежним заголовком сейчас меняются. Выпуск, которому они
+        // не нужны, остаётся: у источника он может и не читаться. Номер —
+        // прежний, меньше, чем у источника.
+        if let Some(rest) = rest {
+            block[..512].copy_from_slice(&rest.encode());
+        }
         for at in [Some(0), copy_at].into_iter().flatten() {
             peer.write(at, &block)?;
         }
@@ -109,6 +132,7 @@ pub fn sync<D: Disk + ?Sized>(
         }
         peer.flush()?;
     }
+    block.fill(0);
     block[..512].copy_from_slice(&header.encode());
     for at in [Some(0), copy_at].into_iter().flatten() {
         peer.write(at, &block)?;
@@ -129,6 +153,8 @@ mod tests {
         data: Vec<Block>,
         bad: Vec<u64>,
         writes: Vec<u64>,
+        /// Столько записей диск ещё примет.
+        left: usize,
     }
 
     impl Disk for Test {
@@ -143,6 +169,7 @@ mod tests {
             Ok(())
         }
         fn write(&mut self, block: u64, buf: &Block) -> Result<(), Error> {
+            self.left = self.left.checked_sub(1).ok_or(Error::Io)?;
             self.bad.retain(|b| *b != block);
             self.writes.push(block);
             self.data[block as usize] = *buf;
@@ -164,7 +191,7 @@ mod tests {
         for at in [0, BLOCKS as usize - 1] {
             data[at][..512].copy_from_slice(&header.encode());
         }
-        Test { data, bad: Vec::new(), writes: Vec::new() }
+        Test { data, bad: Vec::new(), writes: Vec::new(), left: usize::MAX }
     }
 
     fn app(h: &Header, i: usize) -> u64 {
@@ -232,6 +259,34 @@ mod tests {
             }
             assert_eq!(sync(&mut a, &mut b, &new, Some(&old), whole(&new)), Ok(true));
             assert!(a.data == good.data && b.data == good.data && a.bad.is_empty());
+        }
+    }
+
+    /// Действующий выпуск цел только на отставшем диске, и вернуть его на
+    /// источник не вышло: на чём бы ни оборвался перенос другого слота,
+    /// отставший с ним загрузится.
+    #[test]
+    fn the_only_good_copy_stays_bootable() {
+        let (new, old) = (header(5, 9), header(4, 8));
+        let total = {
+            let (mut a, mut b) = (disk(&new, [7, 9]), disk(&old, [7, 8]));
+            sync(&mut a, &mut b, &new, Some(&old), whole(&new)).unwrap();
+            b.writes.len()
+        };
+        for left in 0..=total {
+            let (mut a, mut b) = (disk(&new, [7, 9]), disk(&old, [7, 8]));
+            a.bad.push(parts(BLOCKS, &new, 0, app(&new, 0)).unwrap()[1].start);
+            a.left = 0;
+            b.left = left;
+            let r = sync(&mut a, &mut b, &new, Some(&old), whole(&new));
+            assert_eq!(r.is_ok(), left == total, "{left}: {r:?}");
+            let found = Header::decode(&b.data[0]).expect("a header");
+            assert_eq!(found.active, Some(0));
+            assert!(whole(&found)(&mut b, 0).is_some(), "{left}");
+            // Слот, который меняется, прежним заголовком не назван.
+            let other = found.slots[1].len == 0 || whole(&found)(&mut b, 1).is_some();
+            assert!(other, "{left}");
+            assert!(found.seq < new.seq || left >= total - 1);
         }
     }
 
