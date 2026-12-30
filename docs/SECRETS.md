@@ -122,6 +122,7 @@ it:
 | `program/PROGRAM/NAME` | First values of program secrets |
 | `tls/cert.pem`, `tls/key.pem` | The common certificate; `tls/SERVER/` for one server |
 | `net/ipv4` | A static address of this server |
+| `storage/nvme-data` and others | [Which NVMe disk is for what](INSTALL.md#nvme-disks) |
 
 An image with these files is itself a secret: never publish or share it. How to
 create them: [Installing](INSTALL.md#keys-and-secrets).

@@ -42,6 +42,7 @@ pressure      full   cause    -          tools/test-pressure.sh
 format        full   data     R9         tools/test-format.sh
 nvme          full   -        -          tools/test-nvme.sh
 nvme-polling  full   -        -          tools/test-nvme.sh --polling
+nvme-stores   full   -        -          tools/test-nvme-stores.sh
 nvme-irq      full   -        -          tools/test-nvme-irq.sh
 nvme-recovery full   data     -          tools/test-nvme-volume.sh --recover-shared
 early-crash   quick  data     K8         tools/test-early-crash.sh

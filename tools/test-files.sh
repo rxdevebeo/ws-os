@@ -7,7 +7,7 @@
 #   - сброс машины посреди записи: закрытые файлы целы, незакрытых нет.
 #   TOTAL_MIB  сколько загрузить (256; критерий плана — 1024)
 #   MEMORY     память машины (1G: под файлы в памяти — четверть)
-#   FILES_BUS  blk (по умолчанию) или scsi
+#   FILES_BUS  blk (по умолчанию), scsi или nvme
 # Сбой на каждой записи фиксации — files/tests/store.rs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,6 +28,11 @@ truncate -s 160M "$work/data.img"
 truncate -s $((total * 2 + 256))M "$work/files.img"
 export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/files.toml MEMORY=${MEMORY:-1G} CPU=max \
     TIMEOUT=300 APP_PORT=3000 DATA_DISK=$work/data.img FILES_DISK=$work/files.img MACHINE=q35
+if [[ $FILES_BUS == nvme ]]; then
+    export SECRETS=$work/config
+    mkdir -p "$SECRETS/storage"
+    printf '*\nWSOS-FILES\n1\nformat\n' >"$SECRETS/storage/nvme-files"
+fi
 app=http://127.0.0.1:$((HOST_PORT + 2))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-120}" "$app$1"; }
 put() { curl --silent --show-error --fail-with-body --max-time 300 --upload-file "$1" "$app/up/$2"; }

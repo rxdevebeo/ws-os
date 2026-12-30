@@ -24,6 +24,7 @@
 #            KVM — 64: выгрузка по SSH идёт там по 300 КБ/с)
 #   MEMORY   память машины, меньше файла (512M; без KVM — 384M)
 #   CUTS     сбоев питания (3)
+#   FILES_BUS  шина диска: blk (по умолчанию), scsi или nvme
 #   RESTORE_S  срок загрузки копии, с (600; без KVM — 3000)
 # Без KVM всё идёт минутами: сроки больше сами.
 # Сбой на каждой записи фиксации — store/tests/store.rs.
@@ -56,6 +57,11 @@ mib=$((big * 2 + 512))
 cut_file=256 cut_disk=768
 export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/db.toml MEMORY=${MEMORY:-$memory} CPU=max SMP=${SMP:-2} \
     TIMEOUT=$vm_s APP_PORT=3000 FILES_DISK=$disk MACHINE=q35
+if [[ ${FILES_BUS:-blk} == nvme ]]; then
+    export SECRETS=$work/config
+    mkdir -p "$SECRETS/storage"
+    printf '*\nWSOS-FILES\n1\nformat\n' >"$SECRETS/storage/nvme-db"
+fi
 app=http://127.0.0.1:$((HOST_PORT + 2))
 nbd=$((HOST_PORT + 8))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-$get_s}" "$app$1"; }

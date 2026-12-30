@@ -36,7 +36,10 @@ their messages in Russian.
 
 Attach the data and release disks **empty** before the first boot. Without the
 release disk new versions cannot be deployed. Attach the disks for `/files` and
-`/db` when you deploy the manifest that asks for them; they cannot be NVMe.
+`/db` when you deploy the manifest that asks for them.
+
+The kernel finds virtio, SATA and SCSI disks itself. An NVMe disk it uses only if
+the image names it: see [NVMe disks](#nvme-disks).
 
 ## Keys and secrets
 
@@ -175,7 +178,8 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
 - **Google Cloud:** the image needs the features `UEFI_COMPATIBLE` and `GVNIC`. Use
   `nic-type=GVNIC` only on machine types whose card offers the DQO format (tested on
   C3), and `VIRTIO_NET` on the others, such as N2.
-- **AWS:** Nitro instances. Import the image as a snapshot and register it.
+- **AWS:** Nitro instances. Import the image as a snapshot and register it. All
+  disks there are NVMe: [name them](#nvme-disks) before you build the image.
 - Do not put login keys into an image that several people can use. With
   `ssh_keys = ["metadata", "disk"]` in the manifest the machine takes them from the
   cloud on the first boot and makes its own host key: see
@@ -183,6 +187,61 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
 - Open ports 22, 80 and 443 in the firewall of the cloud.
 - Google Cloud machines have a virtual TPM: [secrets need not be in the
   image](SECRETS.md#tpm).
+
+### NVMe disks
+
+Name each NVMe disk in a small file in `~/.config/wsos/secrets/storage` before you
+build the image:
+
+| File | Disk |
+| --- | --- |
+| `nvme-data` | `/data` |
+| `nvme-releases` | Releases |
+| `nvme-files` | `/files` |
+| `nvme-db` | `/db` |
+
+The file has four lines: the PCI address or `*` for any, the disk, the number of
+the namespace, and what the kernel may do with the disk:
+
+| Word | The kernel formats |
+| --- | --- |
+| `mount` | Nothing |
+| `format` | A disk of zeros |
+| `new` | Also a new EBS volume: zeros in the first 4 KiB, then random bytes |
+
+A disk that already holds a WS-OS store is used as it is with any of them. With `new`
+the kernel checks the beginning, the end and one more place of the disk, and leaves
+the disk alone if it finds anything but zeros and random bytes. Do not use `new` for a
+disk with old data whose beginning you have erased.
+
+**AWS.** The disk is `ebs` and the device name you give when you attach the volume.
+This names four volumes, attached as `/dev/sdf`, `/dev/sdg`, `/dev/sdh` and
+`/dev/sdi`:
+
+```bash
+mkdir -p ~/.config/wsos/secrets/storage && cd ~/.config/wsos/secrets/storage
+printf '*\nebs sdf\n1\nnew\n' > nvme-data
+printf '*\nebs sdg\n1\nnew\n' > nvme-releases
+printf '*\nebs sdh\n1\nnew\n' > nvme-files
+printf '*\nebs sdi\n1\nnew\n' > nvme-db
+```
+
+**Google Cloud**, for disks attached with the NVMe interface. The disk is
+`nvme_card-pd`, and the namespaces go in the order of the disks: the boot disk is 1,
+the next one 2.
+
+```bash
+printf '*\nnvme_card-pd\n2\nformat\n' > nvme-data
+printf '*\nnvme_card-pd\n3\nformat\n' > nvme-releases
+```
+
+Write all four files at once, even if you need `/files` and `/db` later: the names are
+in the image, and a deployment does not change them. A file for a disk that is not
+attached does no harm. If a named disk is missing or wrong, the kernel does not take
+another one instead: the log says why, `/files` and `/db` answer `EIO`.
+
+Do not name the local disks of an instance (*instance store*, *local SSD*): the
+cloud erases them when the machine stops.
 
 ## A virtual machine on your computer
 

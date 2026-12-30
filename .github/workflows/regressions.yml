@@ -27,7 +27,7 @@ jobs:
             scenarios: backup,format,volume,machine-faults
             bun: true
           - area: nvme
-            scenarios: nvme,nvme-polling,nvme-irq
+            scenarios: nvme,nvme-polling,nvme-irq,nvme-stores
           - area: nvme-recovery
             scenarios: nvme-recovery
           - area: early-crash
@@ -185,6 +185,7 @@ jobs:
             out/test-nvme.*/*.log
             out/test-nvme-irq.*/*.log
             out/test-nvme-volume.*/*.log
+            out/test-nvme-stores.*/*.log
 
   # Системные вызовы четырьмя потоками на четырёх ядрах и с отказами в памяти
   # посреди вызова.

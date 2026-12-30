@@ -320,6 +320,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         nvme_site,
         nvme_mirror,
         nvme_release_mirror,
+        nvme_files,
+        nvme_db,
     ] = nvme::select_boot_disks();
     #[cfg(feature = "nvme-hardware-irq-test")]
     nvme::set_user_irq_disk(&nvme_data, &nvme_mirror);
@@ -393,10 +395,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     vaultkey::init();
     // После тома: свой диск он берёт первым.
     if apps::get().is_some_and(|m| !m.files_areas().is_empty()) {
-        filestore::init();
+        filestore::init(nvme_files);
     }
     if apps::get().is_some_and(|m| !m.db_areas().is_empty()) {
-        dbstore::init();
+        dbstore::init(nvme_db);
     }
     crash::early_done();
     let site = config::BUILTIN_HTTP.then(|| site::init(ramdisk.site, nvme_site));

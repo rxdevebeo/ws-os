@@ -32,7 +32,8 @@
 #         серийный номер WSOS-DATA, NSID 1, размер LBA — NVME_LBA (512).
 #         RELEASE_DISK — и адрес nbd://… (tools/nbd-faults.py: ошибки диска)
 #   FILES_DISK  диск хранилища /files (kernel/src/filestore.rs): virtio-blk,
-#         с FILES_BUS=scsi — за своим контроллером virtio-scsi
+#         с FILES_BUS=scsi — за своим контроллером virtio-scsi, nvme — на своём
+#         контроллере NVMe: 00:0c.0, серийный номер WSOS-FILES, NSID 1 (q35)
 #   HOST_FLUSH=0  сбросы тома и /files не доходят до диска компьютера (fsync):
 #         для замеров задержки. Скорость диска тогда задаёт только QMP
 #         (block_set_io_throttle), а не то, чем занят компьютер. Сброс машины
@@ -226,6 +227,11 @@ if [[ -n ${FILES_DISK:-} ]]; then
     data+=(-drive if=none,id=files,format=raw,cache=$cache,file="$FILES_DISK")
     if [[ ${FILES_BUS:-blk} == scsi ]]; then
         data+=(-device "virtio-scsi-pci,id=scsi8$vio$vio_scsi" -device scsi-hd,drive=files,bus=scsi8.0,scsi-id=0,lun=0)
+    elif [[ ${FILES_BUS:-blk} == nvme ]]; then
+        [[ $MACHINE == q35 ]] || { echo "FILES_BUS=nvme: нужен q35" >&2; exit 2; }
+        lba=${NVME_LBA:-512}
+        data+=(-device nvme,id=nvme8,bus=pcie.0,addr=0x0c,serial=WSOS-FILES
+            -device "nvme-ns,bus=nvme8,drive=files,nsid=1,logical_block_size=$lba,physical_block_size=$lba")
     else
         data+=(-device "virtio-blk-pci,drive=files$vio$vio_blk")
     fi

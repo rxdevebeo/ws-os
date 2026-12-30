@@ -23,9 +23,8 @@ them. `data = "app"` shares them on purpose.
 Attach **empty** disks to the machine and reboot. The kernel takes them in this
 order: `/data`, `/files`, `/db`, and one more for
 [releases](INSTALL.md#disks). It formats a disk only if its beginning is zeros: a
-disk with partitions or a file system is never touched. `/files` and `/db` do
-not use NVMe disks, so on AWS Nitro only `/data` and an external store are left;
-virtio, SATA and the SCSI disks of clouds suit all three.
+disk with partitions or a file system is never touched. NVMe disks, so all disks of
+AWS Nitro, must be [named in the image](INSTALL.md#nvme-disks) instead.
 
 If `volume = true` and there is no disk, programs do not start: the machine is in
 recovery mode, because everything written would be lost.
