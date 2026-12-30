@@ -529,6 +529,10 @@ fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
     if all.is_empty() {
         return Ok(());
     }
+    // У копии с восстановленным описанием имени сервера нет: его помнят
+    // прежние.
+    let known = all.iter().rev().filter_map(|k| k.about.as_ref()).find(|a| !a.host.is_empty());
+    let from = known.map(|a| a.host.clone()).unwrap_or_default();
     let Some(last) = all.into_iter().rev().filter(|k| k.store() != Store::Unknown).find_map(|k| k.about) else {
         return Err(format!(
             "{}: the descriptions of the copies are lost, and it is not known which store and server they are of: use another directory",
@@ -545,11 +549,11 @@ fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
         ));
     }
     let host = machine(o.host);
-    if !o.moved && !last.host.is_empty() && last.host != host {
+    if !o.moved && !from.is_empty() && from != host {
         return Err(format!(
             "{} keeps copies of {}: use another directory for {host}, or add --moved if it took the place of that server",
             root.display(),
-            clean(&last.host)
+            clean(&from)
         ));
     }
     Ok(())

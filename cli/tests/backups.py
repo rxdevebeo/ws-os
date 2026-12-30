@@ -386,6 +386,19 @@ class Backups(unittest.TestCase):
         self.assertEqual(about.read_text(), text)
         self.assertIn("has changed", self.run_tool("verify", self.store).stderr)
 
+    def test_a_restored_description_does_not_hide_the_server(self):
+        self.archive({".apps/app/note": b"one"})
+        for name in ("20200101T000000Z", "20200102T000000Z"):
+            self.assertEqual(self.pull("--last", "9").returncode, 0)
+            self.age(next(n for n in self.names() if not n.startswith("2020")), name)
+        (self.store / "20200102T000000Z.json").unlink()
+        self.assertEqual(self.run_tool("verify", self.store).returncode, 0)
+        r = self.run_tool("pull", "other", self.store)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keeps copies of box", r.stderr)
+        self.assertEqual(len(self.names()), 2)
+        self.assertEqual(self.run_tool("pull", "other", self.store, "--moved").returncode, 0)
+
     def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
         """`wsos backup`: диск отказал при сбросе."""
         code, shim = self.root / "shim.c", self.root / "shim.so"
