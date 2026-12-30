@@ -1847,17 +1847,17 @@ impl Store {
         Ok(id)
     }
 
-    /// Убирает файлы, оставшиеся без имени; возвращает их номера.
-    pub fn erase(&mut self) -> Result<Vec<u32>, Error> {
+    /// Убирает файлы, оставшиеся без имени; их номера — в `gone`, и при ошибке
+    /// тоже: убранного до неё в хранилище уже нет, а повтор уберёт остальное.
+    pub fn erase(&mut self, gone: &mut Vec<u32>) -> Result<(), Error> {
         self.idle()?;
-        let mut gone = Vec::new();
-        room(&mut gone, self.nameless.len())?;
+        room(gone, self.nameless.len())?;
         while let Some(&id) = self.nameless.first() {
             self.unref(id)?;
             self.nameless.remove(&id);
             gone.push(id);
         }
-        Ok(gone)
+        Ok(())
     }
 
     /// Каталог убирают только пустым.

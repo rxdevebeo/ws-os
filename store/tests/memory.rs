@@ -207,3 +207,34 @@ fn a_refused_rename_keeps_the_target() {
     s.commit(&mut d, true).unwrap();
     s.verify(&mut d).unwrap();
 }
+
+/// Отказ в куче посреди удаления: убранное до него вызывающий узнаёт сразу —
+/// номер уже свободен, — а повтор убирает остальное.
+#[test]
+fn a_refused_erase_names_what_is_gone() {
+    let mut d = Sparse::default();
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    let mut files = Vec::new();
+    for (name, pages) in [("a", 1), ("b", 3000), ("c", 1)] {
+        let f = s.create(ROOT, name, Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, u64::from(pages) * BLOCK as u64).unwrap();
+        for i in 0..pages {
+            s.write_page(&mut d, f, i, &page(i, 0)).unwrap();
+        }
+        files.push(f);
+    }
+    for name in ["a", "b", "c"] {
+        s.unname(ROOT, name).unwrap();
+    }
+    let mut gone = Vec::new();
+    PASS.with(|p| p.set(0));
+    let refused = s.erase(&mut gone);
+    PASS.with(|p| p.set(NEVER));
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(gone, files[..1]);
+    assert_eq!(s.row(files[0]).err(), Some(Error::NotFound));
+    s.erase(&mut gone).unwrap();
+    assert_eq!(gone, files);
+    s.commit(&mut d, true).unwrap();
+    s.verify(&mut d).unwrap();
+}

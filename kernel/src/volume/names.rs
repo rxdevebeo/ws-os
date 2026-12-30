@@ -664,10 +664,15 @@ pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Writes, Error> 
             st.store.set_meta(id, mode, r.mtime, r.ctime)?;
         }
     }
-    for id in st.store.erase()? {
+    let mut gone = Vec::new();
+    let erased = st.store.erase(&mut gone);
+    // И при ошибке: номер уже свободен, и повтор искал бы по нему файл,
+    // которого в хранилище нет.
+    for id in gone {
         if let Some(m) = st.files.remove(&id) {
             m.set_id(0);
         }
     }
+    erased?;
     Ok(writes)
 }

@@ -98,7 +98,7 @@ fn a_commit_of_small_files_fits_its_estimate() {
                     s.write_page(&mut d, f, p, &data).unwrap();
                 }
             }
-            s.erase().unwrap();
+            s.erase(&mut Vec::new()).unwrap();
             s.commit(&mut d, true).unwrap();
             let peak = PEAK.with(Cell::get) - start;
             let each = peak / i64::from(FILES);

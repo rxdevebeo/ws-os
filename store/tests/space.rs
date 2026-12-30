@@ -182,7 +182,9 @@ fn names_change_places() {
         assert_eq!(refused, Err(Error::Invalid("file without a name")));
         s.link(a, ROOT, "b").unwrap();
         s.link(b, ROOT, "a").unwrap();
-        assert_eq!(s.erase(), Ok(vec![]));
+        let mut gone = Vec::new();
+        s.erase(&mut gone).unwrap();
+        assert_eq!(gone, []);
         s.commit(&mut d, false).unwrap();
         s.verify(&mut d).unwrap();
         let mut s = mount(&mut d);
@@ -193,7 +195,8 @@ fn names_change_places() {
         // Последнее имя снято, новых нет: место возвращается.
         s.unname(ROOT, "a").unwrap();
         s.unname(ROOT, "b").unwrap();
-        assert_eq!(s.erase(), Ok(vec![a]));
+        s.erase(&mut gone).unwrap();
+        assert_eq!(gone, [a]);
         assert_eq!(s.resolve("c"), Ok(b));
         while s.dirty() || s.reclaimable() {
             s.commit(&mut d, true).unwrap();
