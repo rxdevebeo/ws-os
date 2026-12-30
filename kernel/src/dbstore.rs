@@ -705,7 +705,7 @@ pub fn init() {
         return;
     }
     // Загрузка, оборванная перезагрузкой.
-    let _ = s.drop_new(usize::MAX);
+    let left = s.drop_new(usize::MAX);
     log!(
         "db",
         "{}: generation {}, {} files, {} of {} MiB used, cache {} MiB, mounted on {MOUNT}",
@@ -721,6 +721,10 @@ pub fn init() {
     *STATE.lock() = Some(s);
     MOUNTED.store(true, Ordering::Release);
     crate::executor::spawn(committer());
+    if let Err(e) = left {
+        log!("db", "WARNING: the files of an interrupted import are not removed yet (error {e}): trying again");
+        archive::clear_later();
+    }
 }
 
 impl State {

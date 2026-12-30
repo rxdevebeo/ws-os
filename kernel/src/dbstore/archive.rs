@@ -162,6 +162,14 @@ impl Drop for Turn {
     }
 }
 
+/// Каталог прерванной загрузки не убрался при монтировании: убирает его
+/// порциями, загрузка и выгрузка пока ждут.
+pub(super) fn clear_later() {
+    if !BUSY.swap(true, Ordering::AcqRel) {
+        drop(Turn { import: true, clean: false });
+    }
+}
+
 /// Имён за один раз под замком: прерывания на это время закрыты.
 const NAMES: usize = 256;
 
