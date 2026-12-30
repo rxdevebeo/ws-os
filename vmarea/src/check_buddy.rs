@@ -1,7 +1,7 @@
 //! Модельная проверка [`Buddy`] для фаззера и тестов: случайные выдачи и
 //! возвраты против простой карты «кадр занят».
 
-use crate::buddy::{Buddy, Frames, MAX_ORDER};
+use crate::buddy::{Buddy, FREE, Frames, MAX_ORDER};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -116,9 +116,12 @@ fn has_run(free: &[bool], count: u64) -> bool {
 
 /// Блоки покрывают ровно свободные кадры и слиты до конца.
 fn verify(buddy: &Buddy, ram: &Ram, free: &[bool]) {
+    for (at, mark) in ram.marks.iter().enumerate() {
+        assert_eq!(mark & FREE != 0, free[at], "the free bit of frame {at}");
+    }
     let mut at = 0;
     while at < KNOWN {
-        match ram.mark(at) {
+        match ram.mark(at) & !FREE {
             0 => {
                 assert!(!free[at as usize], "free frame {at} is lost");
                 at += 1;
@@ -133,7 +136,7 @@ fn verify(buddy: &Buddy, ram: &Ram, free: &[bool]) {
                 );
                 let half = at ^ (1 << order);
                 assert!(
-                    order == MAX_ORDER || half >= KNOWN || ram.mark(half) != mark,
+                    order == MAX_ORDER || half >= KNOWN || ram.mark(half) & !FREE != mark,
                     "halves {at} and {half} are not merged"
                 );
                 at += 1 << order;

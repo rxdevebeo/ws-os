@@ -1447,7 +1447,7 @@ pub fn init(boot_info: &'static BootInfo) {
         frames.ranges[i].1 -= size;
         let at = phys_to_virt(frames.ranges[i].1);
         // SAFETY: кадры только что исключены из свободных и доступны через
-        // отображение памяти; ноль — «блок здесь не начинается».
+        // отображение памяти; ноль — «занят, и блок здесь не начинается».
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, size as usize) };
         MARKS.store(at, Ordering::Relaxed);
         MARKED.store(marks, Ordering::Relaxed);
@@ -1677,12 +1677,20 @@ pub fn free_frames(start: u64, count: u64) {
 
 /// Кадры `[start, end)` — в свободные блоками.
 fn free_range(start: u64, end: u64) {
-    let mut free = FREE.lock();
-    let rest = free.buddy.free_range(&mut Physical, start / PAGE_SIZE, end / PAGE_SIZE);
-    for frame in rest..end / PAGE_SIZE {
-        free.push(frame * PAGE_SIZE);
+    // Порциями по наибольшему блоку: байт отмечается у каждого кадра, а
+    // прерывания всё это время закрыты.
+    const PART: u64 = 1 << buddy::MAX_ORDER;
+    let (mut at, end) = (start / PAGE_SIZE, end / PAGE_SIZE);
+    while at < end {
+        let stop = (at / PART * PART + PART).min(end);
+        let mut free = FREE.lock();
+        let rest = free.buddy.free_range(&mut Physical, at, stop);
+        for frame in rest..stop {
+            free.push(frame * PAGE_SIZE);
+        }
+        free.publish();
+        at = stop;
     }
-    free.publish();
 }
 
 /// Проверка `frag-test`: память курсора, кроме последних `keep` байт,
@@ -1820,6 +1828,13 @@ struct FreeList {
 
 impl FreeList {
     fn push(&mut self, frame: u64) {
+        // Кадр не из свободных: иначе его получили бы двое.
+        buddy::release(&mut Physical, frame / PAGE_SIZE, 1);
+        self.put(frame);
+    }
+
+    /// Уже свободный кадр — в список недавних.
+    fn put(&mut self, frame: u64) {
         // SAFETY: кадр свободен; в него пишется ссылка на следующий свободный.
         unsafe { (phys_to_virt(frame) as *mut u64).write(self.head) };
         self.head = frame;
@@ -1827,6 +1842,13 @@ impl FreeList {
     }
 
     fn pop(&mut self) -> Option<u64> {
+        let frame = self.next()?;
+        buddy::claim(&mut Physical, frame / PAGE_SIZE, 1);
+        Some(frame)
+    }
+
+    /// Кадр из списка недавних; он остаётся свободным.
+    fn next(&mut self) -> Option<u64> {
         if self.head == 0 {
             return None;
         }
@@ -1841,14 +1863,14 @@ impl FreeList {
     fn merge(&mut self, count: u64) {
         let (mut kept, mut n) = ([0u64; SETTLE as usize], 0);
         for _ in 0..count.min(SETTLE) {
-            let Some(frame) = self.pop() else { break };
-            if !self.buddy.free(&mut Physical, frame / PAGE_SIZE, 0) {
+            let Some(frame) = self.next() else { break };
+            if !self.buddy.insert(&mut Physical, frame / PAGE_SIZE, 0) {
                 kept[n] = frame;
                 n += 1;
             }
         }
         for &frame in &kept[..n] {
-            self.push(frame);
+            self.put(frame);
         }
     }
 

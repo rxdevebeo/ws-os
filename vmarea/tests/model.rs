@@ -64,11 +64,12 @@ fn edge_values() {
     }
 }
 
-/// Кадр внутри свободного блока, а не его начало, второй раз не принимается:
-/// иначе одну память выдали бы дважды.
+/// Свободный кадр второй раз не принимается, где бы он ни лежал: внутри
+/// свободного блока, среди возвращаемых или в списке недавних у вызывающего.
+/// Иначе одну память выдали бы дважды.
 #[test]
 fn a_frame_inside_a_free_block_is_not_freed_again() {
-    use wsos_vmarea::buddy::{Buddy, Frames, MAX_ORDER};
+    use wsos_vmarea::buddy::{Buddy, Frames, MAX_ORDER, claim, release};
     struct Map(Vec<(u64, u64)>, Vec<u8>);
     impl Frames for Map {
         fn links(&self, frame: u64) -> (u64, u64) {
@@ -108,6 +109,32 @@ fn a_frame_inside_a_free_block_is_not_freed_again() {
         assert!(!twice(block, start + (1 << block), 0), "сосед блока {block}");
     }
     assert!(twice(MAX_ORDER, start + 1, 0) && !twice(MAX_ORDER, 2 * start, 0));
+    // Возвращаемый блок больше свободного и содержит его.
+    for block in 0..MAX_ORDER {
+        assert!(twice(block, start, MAX_ORDER), "свободный блок {block} внутри");
+    }
+
+    let new = || (Map(vec![(0, 0); 4096], vec![0; 4096]), Buddy::new());
+    let recent = panic::catch_unwind(|| {
+        let (mut m, _) = new();
+        release(&mut m, start, 1);
+        release(&mut m, start, 1);
+    });
+    assert!(recent.is_err(), "дважды в список недавних");
+    let settled = panic::catch_unwind(|| {
+        let (mut m, mut b) = new();
+        release(&mut m, start, 1);
+        assert!(b.insert(&mut m, start, 0));
+        release(&mut m, start, 1);
+    });
+    assert!(settled.is_err(), "из списка — в блоки, и ещё раз");
+    let (mut m, mut b) = new();
+    for _ in 0..3 {
+        release(&mut m, start, 1);
+        claim(&mut m, start, 1);
+        assert!(b.free(&mut m, start, 0));
+        assert_eq!(b.take(&mut m, 0, MAX_ORDER), Some(start), "выданный возвращается снова");
+    }
 }
 
 /// Порция останавливается на таблицах, а не на пустом месте.
