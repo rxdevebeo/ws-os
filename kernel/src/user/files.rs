@@ -225,6 +225,11 @@ impl Drop for OpenFile {
 }
 
 impl OpenFile {
+    /// Дескрипторов на файл больше нет: новых вызовов с ним не будет.
+    pub fn unreferenced(&self) -> bool {
+        self.fds.load(Ordering::Relaxed) == 0
+    }
+
     pub fn nonblocking(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
     }
@@ -1337,7 +1342,7 @@ fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &mut [Arc<OpenFile>]) {
     // По порядку адресов: `close_range` закрывает тысячи дескрипторов сразу.
     closed.sort_unstable_by_key(Arc::as_ptr);
     let gone = |file: &Arc<OpenFile>| {
-        file.fds.load(Ordering::Relaxed) == 0
+        file.unreferenced()
             && closed.binary_search_by_key(&Arc::as_ptr(file), Arc::as_ptr).is_ok()
     };
     for ep in eps {
@@ -1362,18 +1367,25 @@ fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &mut [Arc<OpenFile>]) {
 /// процесса, поэтому только пока поток один, иначе `EINVAL`;
 /// CLOSE_RANGE_CLOEXEC (4) — не закрывать, а пометить close-on-exec (раньше
 /// флаг не смотрелся, и такой вызов закрывал все дескрипторы процесса).
-pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
+/// Закрытые файлы — вызывающему: недописанные из `/files` он допишет
+/// ([`stored::closed`]).
+pub fn close_range(
+    t: &mut Thread,
+    first: u64,
+    last: u64,
+    flags: u64,
+) -> Result<Vec<Arc<OpenFile>>, i64> {
     const UNSHARE: u64 = 2;
     const CLOEXEC: u64 = 4;
     if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
     if flags & UNSHARE != 0 && t.proc.threads() > 1 {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
     let end = last.min(MAX_FDS as u64 - 1);
     if first > end {
-        return 0;
+        return Ok(Vec::new());
     }
     if flags & CLOEXEC != 0 {
         let mut files = t.proc.files.lock();
@@ -1386,14 +1398,14 @@ pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
         {
             slot.cloexec = true;
         }
-        return 0;
+        return Ok(Vec::new());
     }
     let eps = t.proc.files.lock().epoll_files();
     let mut files = t.proc.files.lock();
     // Место — до первого закрытия: на полпути отказать уже нельзя.
     let open = (first..=end).filter(|&fd| files.get(fd).is_some()).count();
     let Some(mut closed) = crate::memory::try_with_capacity(open) else {
-        return -ENOMEM;
+        return Err(-ENOMEM);
     };
     for fd in first..=end {
         if let Some(f) = files.get(fd) {
@@ -1404,7 +1416,7 @@ pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
     }
     drop(files);
     forget_in_epoll(&eps, &mut closed);
-    0
+    Ok(closed)
 }
 
 /// Путь открытого файла (`mmap` запоминает его для отчёта о падении).
@@ -2785,42 +2797,51 @@ pub fn chdir(t: &mut Thread, path_addr: u64) -> i64 {
     }
 }
 
-pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloexec: bool) -> i64 {
+/// Второй номер файла `fd`: первый свободный.
+pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, cloexec: bool) -> i64 {
     let mut files = t.proc.files.lock();
     let Some(f) = files.get(fd) else {
         return -EBADF;
     };
-    match target {
-        Some(new) => {
-            if new as usize >= files.limit {
-                return -EBADF;
-            }
-            // `dup2(fd, fd)` ничего не закрывает: блокировки файла остаются
-            // (POSIX; аудит 2026-12-16, M11).
-            if new == fd {
-                return new as i64;
-            }
-            if let Err(e) = files.reserve(new as usize, &f) {
-                return e;
-            }
-            let replaced = files.get(new);
-            let eps = if replaced.is_some() {
-                files.epoll_files()
-            } else {
-                Vec::new()
-            };
-            files.set(new as usize, Some(Fd { file: f, cloexec }));
-            drop(files);
-            // Заменённый дескриптор закрыт: его блокировки и подписки epoll
-            // снимаются, как у `close`.
-            if let Some(old) = replaced {
-                super::locks::closed(&t.proc, &old);
-                forget_in_epoll(&eps, &mut [old]);
-            }
-            new as i64
-        }
-        None => files.install_at(min.unwrap_or(0) as usize, f, cloexec),
+    files.install_at(min.unwrap_or(0) as usize, f, cloexec)
+}
+
+/// dup2, dup3: номер `new`; файл, который был под ним, — вызывающему, как у
+/// [`close_range`].
+pub fn dup_to(
+    t: &mut Thread,
+    fd: u64,
+    new: u64,
+    cloexec: bool,
+) -> Result<Option<Arc<OpenFile>>, i64> {
+    let mut files = t.proc.files.lock();
+    let Some(f) = files.get(fd) else {
+        return Err(-EBADF);
+    };
+    if new as usize >= files.limit {
+        return Err(-EBADF);
     }
+    // `dup2(fd, fd)` ничего не закрывает: блокировки файла остаются
+    // (POSIX; аудит 2026-12-16, M11).
+    if new == fd {
+        return Ok(None);
+    }
+    files.reserve(new as usize, &f)?;
+    let replaced = files.get(new);
+    let eps = if replaced.is_some() {
+        files.epoll_files()
+    } else {
+        Vec::new()
+    };
+    files.set(new as usize, Some(Fd { file: f, cloexec }));
+    drop(files);
+    // Заменённый дескриптор закрыт: его блокировки и подписки epoll
+    // снимаются, как у `close`.
+    if let Some(old) = &replaced {
+        super::locks::closed(&t.proc, old);
+        forget_in_epoll(&eps, &mut [old.clone()]);
+    }
+    Ok(replaced)
 }
 
 const F_DUPFD: u64 = 0;
@@ -2864,8 +2885,8 @@ pub(super) fn set_status_flags(f: &OpenFile, arg: u64) -> i64 {
 
 pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
     match cmd {
-        F_DUPFD => dup(t, fd, Some(arg), None, false),
-        F_DUPFD_CLOEXEC => dup(t, fd, Some(arg), None, true),
+        F_DUPFD => dup(t, fd, Some(arg), false),
+        F_DUPFD_CLOEXEC => dup(t, fd, Some(arg), true),
         F_GETFD => t.proc.files.lock().cloexec(fd).map_or(-EBADF, i64::from),
         F_SETFD => match t.proc.files.lock().fds.get_mut(fd as usize) {
             Some(Some(f)) => {
@@ -3364,9 +3385,11 @@ pub fn fallocate(t: &mut Thread, fd: u64, mode: u64, off: u64, len: u64) -> i64 
         return -EOPNOTSUPP;
     }
     tri!(f.check_access(true, true));
-    // Место под файл хранилища занимает сама запись: подсказка о длине.
-    if matches!(f.kind, FileKind::Draft(_)) {
-        return 0;
+    // Место под файл хранилища занимает сама запись. Длину он растит только ею:
+    // успех без нулей на месте обещанного обманул бы программу.
+    if let FileKind::Draft(w) = &f.kind {
+        let kept = mode != 0 || off.checked_add(len).is_some_and(|end| end <= w.size());
+        return if kept { 0 } else { -EOPNOTSUPP };
     }
     if !matches!(f.kind, FileKind::Mem(_) | FileKind::Db(_)) {
         return -ENODEV;
@@ -3548,10 +3571,15 @@ pub fn utimens(
                     data_refused(t, &f.path);
                     return -EACCES;
                 }
-                let old = match f.kind {
-                    FileKind::Db(_) => old,
-                    _ => fs::Times::at(fs::now_ns()),
-                };
+                if let FileKind::Draft(w) = &f.kind {
+                    match mtime {
+                        NewTime::Keep => return 0,
+                        // Прежний файл останется как есть, и его время тоже: по
+                        // имени ответ такой же. `touch` (время «сейчас») проходит.
+                        NewTime::At(_) if w.untouched() => return -EPERM,
+                        _ => {}
+                    }
+                }
                 changes::wrote(t, &f);
                 return stored::set_times(&f, changed_times(old, mtime).mtime);
             }

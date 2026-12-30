@@ -318,10 +318,17 @@ impl FillGuard {
     /// отпускаются сразу, не дожидаясь конца тела.
     fn pass(&mut self) {
         count(Metric::CacheUncacheable);
+        self.leave(true);
+    }
+
+    /// Отдаёт право записи; `mark` — с пометкой «мимо кэша».
+    fn leave(&mut self, mark: bool) {
         if let Some(fill) = self.fill.take() {
             let hash = fill.hash();
             with(|c| {
-                c.cache.pass(&fill, clock::now_us());
+                if mark {
+                    c.cache.pass(&fill, clock::now_us());
+                }
                 (c.cache.finish(fill), Vec::new())
             });
             wake(hash);
@@ -349,6 +356,7 @@ impl wsos_gateway::Fill for FillGuard {
             self.pass();
             return None;
         }
+        let received_us = clock::now_us();
         let max_stale_s = CACHE.get().as_ref()?.max_stale_s;
         let fresh = freshness(response.status, response.fields(head), max_stale_s);
         let length = match response.body {
@@ -369,6 +377,13 @@ impl wsos_gateway::Fill for FillGuard {
             self.pass();
             return None;
         };
+        // Кэш сбросили, пока программа отвечала: сохранить уже нельзя, и ждать
+        // этого ответа другим незачем.
+        let fill = self.fill.as_ref()?;
+        if with(|c| (c.cache.outdated(fill), Vec::new()))? {
+            self.leave(false);
+            return None;
+        }
         // Ответ в сжатии, которого клиент не называл, другим с тем же набором
         // не отдать.
         if fresh.varies && !understood(response.fields(head), self.accepted) {
@@ -415,6 +430,7 @@ impl wsos_gateway::Fill for FillGuard {
             piece: 0,
             left: body,
             fresh,
+            received_us,
             open: length.is_none(),
         })
     }
@@ -429,9 +445,9 @@ impl wsos_gateway::Fill for FillGuard {
         let value = Rc::new(capture.stored);
         with(|c| {
             let now = clock::now_us();
-            let r = c
-                .cache
-                .insert(fill, &self.key, value, pages, capture.fresh, now);
+            let (fresh, received) = (capture.fresh, capture.received_us);
+            let cache = &mut c.cache;
+            let r = cache.insert_received(fill, &self.key, value, pages, fresh, received, now);
             c.changed = true;
             let gone = match r {
                 Insert::Stored { evicted } => {
@@ -458,6 +474,8 @@ pub struct Capture {
     piece: usize,
     left: usize,
     fresh: Freshness,
+    /// Когда пришёл заголовок: от него считаются сроки.
+    received_us: u64,
     /// Длина тела неизвестна (chunked): куски добавляются по мере прихода.
     open: bool,
 }
@@ -539,9 +557,40 @@ pub struct Hit {
     pub age_s: u32,
     /// Устаревший в окне `stale-while-revalidate` или вместо ошибки.
     pub stale: bool,
+    /// Копия на случай ошибки: её срок проверяется ещё раз, когда ошибка есть.
+    spare: Option<Spare>,
+}
+
+struct Spare {
+    key: Key,
+    found_us: u64,
+    until_us: u64,
+    epoch: u64,
 }
 
 impl Hit {
+    /// Программа ответила ошибкой: годится ли копия и сейчас. Ожидание могло
+    /// пережить её срок, а сброс — отменить её саму.
+    pub fn renew(&mut self) -> bool {
+        let Some(s) = &self.spare else { return true };
+        let now = clock::now_us();
+        let valid = now < s.until_us
+            && with(|c| {
+                // Сброс мог быть и о других адресах. Просто вытесненная копия
+                // остаётся годной.
+                let same = c.cache.epoch_of(&s.key) == s.epoch
+                    || (c.cache.fallback(&s.key, now)).is_some_and(|(v, _)| Rc::ptr_eq(&v, &self.stored));
+                (same, Vec::new())
+            })
+            .unwrap_or(false);
+        if valid {
+            let waited = u32::try_from((now - s.found_us) / 1_000_000).unwrap_or(u32::MAX);
+            self.age_s = self.age_s.saturating_add(waited);
+            self.spare = None;
+        }
+        valid
+    }
+
     /// Заголовок: сохранённый, `Age`, `X-Cache`, `Connection`.
     pub fn head(&self, keep: bool) -> Vec<u8> {
         let stored = &self.stored.head;
@@ -590,6 +639,7 @@ pub fn peek(ask: &Ask) -> Option<Hit> {
         stored,
         age_s,
         stale,
+        spare: None,
     })
 }
 
@@ -610,8 +660,19 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
             let found = c.cache.lookup(&key, now);
             let fallback = match found {
                 Lookup::Hit { .. } | Lookup::Stale { .. } => None,
-                _ => c.cache.fallback(&key, now),
+                _ => c.cache.fallback(&key, now).zip(c.cache.fallback_term(&key)),
             };
+            let fallback = fallback.map(|((stored, age_s), (until_us, epoch))| Hit {
+                stored,
+                age_s,
+                stale: true,
+                spare: Some(Spare {
+                    key: key.clone(),
+                    found_us: now,
+                    until_us,
+                    epoch,
+                }),
+            });
             ((found, key, fallback), Vec::new())
         }) else {
             return Found::Fetch {
@@ -619,11 +680,6 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                 fallback: None,
             };
         };
-        let fallback = fallback.map(|(stored, age_s)| Hit {
-            stored,
-            age_s,
-            stale: true,
-        });
         // Ответ ведущего оказался разным для разных сжатий — у этого клиента
         // теперь свой адрес, и его он ещё не ждал.
         let waited_here = waited.as_ref() == Some(&key);
@@ -640,6 +696,7 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                     stored: value,
                     age_s,
                     stale: false,
+                    spare: None,
                 });
             }
             Lookup::Stale {
@@ -655,6 +712,7 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                     stored: value,
                     age_s,
                     stale: true,
+                    spare: None,
                 });
             }
             Lookup::Miss(fill) => {
@@ -687,13 +745,16 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
                     count(Metric::CacheCoalesced);
                 }
                 waited = Some(key.clone());
+                // Ждать именно этого ведущего: пока задача просыпается, право
+                // мог взять уже другой запрос.
+                let awaited = || with(|c| (c.cache.awaited(&key), Vec::new())).flatten();
+                let Some(leader) = awaited() else { continue };
                 let waiting = Waiting::new();
                 let done = poll_fn(|cx| {
                     waiting.register(key.hash(), cx.waker());
-                    if with(|c| (c.cache.filling(&key), Vec::new())).unwrap_or(false) {
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(())
+                    match awaited() == Some(leader) {
+                        true => Poll::Pending,
+                        false => Poll::Ready(()),
                     }
                 });
                 let late = clock::sleep_until(deadline_us);

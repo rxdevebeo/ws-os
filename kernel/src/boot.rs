@@ -205,7 +205,7 @@ async fn count_start() -> Result<(), String> {
     let mut why = String::new();
     for left in (0..COUNT_TRIES).rev() {
         // Запись — отдельной задачей: срок её не обрывает на полпути.
-        match in_time(crate::executor::detached(save())).await {
+        match in_time(SAVE_WAIT_MS, crate::executor::detached(save())).await {
             Some(Ok(())) => return Ok(()),
             Some(Err(e)) => why = alloc::format!("error {e}"),
             None => return Err(String::from("the disk does not answer")),
@@ -974,19 +974,31 @@ async fn stop_clean() {
     let _ = save_data().await;
     if crate::volume::mounted() {
         STATE.lock().clean = true;
-        if let Err(e) = save().await {
-            log!("boot", "clean reboot mark not saved (error {e})");
-        }
-        crate::scans::save().await;
-        crate::logfile::flush().await;
-        crate::accesslog::flush().await;
-        if let Err(e) = crate::volume::sync().await {
-            log!("boot", "WARNING: the end of the log is not saved on the volume (error {e})");
+        // Замолчавший диск остановку не держит: иначе машина осталась бы без
+        // программ и без перезагрузки, пока её не выключат снаружи.
+        let last = crate::executor::detached(save_last());
+        if in_time(LAST_WAIT_MS, last).await.is_none() {
+            log!("boot", "WARNING: the disk of /data does not answer: stopping without the end of the log");
         }
     }
     crate::serial::flush();
 }
 
+/// Отметка `clean` и журналы: последние записи перед остановкой.
+async fn save_last() {
+    if let Err(e) = save().await {
+        log!("boot", "clean reboot mark not saved (error {e})");
+    }
+    crate::scans::save().await;
+    crate::logfile::flush().await;
+    crate::accesslog::flush().await;
+    if let Err(e) = crate::volume::sync().await {
+        log!("boot", "WARNING: the end of the log is not saved on the volume (error {e})");
+    }
+}
+
+/// Сколько ждать [`save_last`], мс.
+const LAST_WAIT_MS: u64 = 30_000;
 /// Сколько ждать ответа хранилищ в [`unsaved`], мс: диск может молчать.
 const SAVE_WAIT_MS: u64 = 10_000;
 /// Попыток записать данные перед остановкой и пауза между ними.
@@ -1004,20 +1016,28 @@ pub async fn unsaved() -> Vec<String> {
         None => lost.push(alloc::format!("{name} (the disk does not answer)")),
     };
     if volume::mounted() {
-        check("/data", in_time(volume::sync()).await);
+        check("/data", in_time(SAVE_WAIT_MS, volume::sync()).await);
     }
     if dbstore::mounted() {
-        check("/db", in_time(dbstore::commit(dbstore::Scope::All)).await);
+        check("/db", in_time(SAVE_WAIT_MS, dbstore::commit(dbstore::Scope::All)).await);
     }
     if filestore::mounted() {
-        check("/files", in_time(filestore::commit()).await);
+        check("/files", in_time(SAVE_WAIT_MS, filestore::commit()).await);
     }
     lost
 }
 
-async fn in_time<T>(work: impl Future<Output = T>) -> Option<T> {
+/// Файлы `/files`, часть которых диск мог потерять раньше, хотя сейчас он
+/// отвечает: общая фиксация о них молчит. Новой записью это не исправить, и
+/// пробу выпуска такая потеря не держит.
+pub fn doubtful() -> Option<String> {
+    let n = crate::filestore::doubtful();
+    (n > 0).then(|| alloc::format!("/files ({n} files written during a disk error)"))
+}
+
+async fn in_time<T>(ms: u64, work: impl Future<Output = T>) -> Option<T> {
     use embassy_futures::select::{Either, select};
-    match select(work, crate::timer::sleep_ms(SAVE_WAIT_MS)).await {
+    match select(work, crate::timer::sleep_ms(ms)).await {
         Either::First(r) => Some(r),
         Either::Second(()) => None,
     }
@@ -1029,11 +1049,12 @@ async fn save_data() -> bool {
     let mut lost = unsaved().await;
     for _ in 1..SAVE_TRIES {
         if lost.is_empty() {
-            return true;
+            break;
         }
         crate::timer::sleep_ms(SAVE_PAUSE_MS).await;
         lost = unsaved().await;
     }
+    lost.extend(doubtful());
     if lost.is_empty() {
         return true;
     }

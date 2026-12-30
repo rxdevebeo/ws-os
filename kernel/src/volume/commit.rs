@@ -411,12 +411,13 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
     let links = links.filter(|w| matches!(w.what, names::What::Link(_))).count() as u64;
     pages += links;
     // Данным программ — без запаса служебных файлов; удалениям — половина.
-    let reserve = match (kernel_only, pages) {
+    let whole = kernel_reserve(st.store.capacity().0);
+    let reserve = |pages| match (kernel_only, pages) {
         (true, _) => 0,
-        (_, 0) => kernel_reserve(st.store.capacity().0) / 2,
-        _ => kernel_reserve(st.store.capacity().0),
+        (_, 0) => whole / 2,
+        _ => whole,
     };
-    if !st.store.fits(pages + reserve, nodes, files, names) {
+    if !st.store.fits(pages + reserve(pages), nodes, files, names) {
         // Нули и дыры места не занимают: сосчитать точно.
         pages = links;
         for f in &c.files {
@@ -431,7 +432,7 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
                 crate::user::yield_now().await;
             }
         }
-        if !st.store.fits(pages + reserve, nodes, files, names) {
+        if !st.store.fits(pages + reserve(pages), nodes, files, names) {
             return Err(Error::NoSpace);
         }
     }

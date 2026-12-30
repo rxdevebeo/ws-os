@@ -43,6 +43,29 @@ fn the_oldest_go_first_and_the_newest_stays() {
     assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 2), [1]);
     assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 1), [1, 2]);
     assert_eq!(logfiles::excess(&[(9 * mib, 1)], 1), []);
+    // Пустой места не освободит.
+    assert_eq!(logfiles::excess(&[(0, 1), (mib, 2), (mib, 3), (0, 4)], 1), [1]);
+}
+
+#[test]
+fn a_tail_begins_with_a_whole_line() {
+    // Хвост файла из `keep` байт, прочитанный кусками по `step`.
+    let tail = |file: &[u8], keep: usize, step: usize| {
+        let start = file.len().saturating_sub(keep);
+        let mut cut = start > 0;
+        let mut out = Vec::new();
+        for piece in file[start.saturating_sub(1)..].chunks(step) {
+            out.extend_from_slice(logfiles::whole_lines(piece, &mut cut));
+        }
+        out
+    };
+    for step in 1..9 {
+        assert_eq!(tail(b"x\nabc\ndef\n", 8, step), b"abc\ndef\n");
+        assert_eq!(tail(b"x\nabc\ndef\n", 7, step), b"def\n");
+        assert_eq!(tail(b"x\nabc\ndef\n", 100, step), b"x\nabc\ndef\n");
+        assert_eq!(tail(b"one long line", 5, step), b"");
+        assert_eq!(tail(b"\n\n\n", 2, step), b"\n\n");
+    }
 }
 
 #[test]

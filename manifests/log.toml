@@ -11,3 +11,4 @@ profile = "unrestricted"
 port = 3000
 log_files = ["/data/log/*.log", "/data/link/*.log"]
 log_files_mib = 1
+data_mib = 4

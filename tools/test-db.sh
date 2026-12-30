@@ -447,7 +447,7 @@ with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
         t.addfile(d)
     for i in range(3000):
         f = tarfile.TarInfo(f"other/d{i % 7}/f{i}")
-        f.size, f.mtime = 5, 1_000_000_000 + i
+        f.size, f.mtime = 5, i and 1_000_000_000 + i  # у первого — начало эпохи
         t.addfile(f, io.BytesIO(b"%05d" % i))
 EOF
     out=$(head -c 3000000 "$work/many.tar" | restore --replace 2>&1) && fail "оборванный архив загружен: $out"
@@ -466,7 +466,7 @@ with tarfile.open(sys.argv[1]) as t:
     assert len(files) == 3000, len(files)
     for m in files:
         i = int(t.extractfile(m).read())
-        assert m.name == f"other/d{i % 7}/f{i}" and m.mtime == 1_000_000_000 + i, (m.name, m.mtime)
+        assert m.name == f"other/d{i % 7}/f{i}" and m.mtime == (i and 1_000_000_000 + i), (m.name, m.mtime)
 EOF
     clean
     echo "ok   загрузка 3000 имён: оборванная убрана, время файлов сохранено"

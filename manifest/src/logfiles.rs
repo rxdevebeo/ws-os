@@ -50,12 +50,14 @@ pub fn longest(mib: u32) -> u64 {
 
 /// Какие файлы удалить, чтобы вместе они занимали не больше `mib`: самые
 /// старые. `files` — длина и время изменения. Последний изменённый остаётся: в
-/// него пишут.
+/// него пишут. Пустые — тоже: места они не занимают, а открытый программой файл
+/// без имени рос бы дальше невидимым.
 pub fn excess(files: &[(u64, i64)], mib: u32) -> Vec<usize> {
     let mut total: u64 = files.iter().map(|f| f.0).sum();
     let mut order: Vec<usize> = (0..files.len()).collect();
     order.sort_by_key(|&i| files[i].1);
     order.pop();
+    order.retain(|&i| files[i].0 > 0);
     let mut out = Vec::new();
     for i in order {
         if total <= u64::from(mib) << 20 {
@@ -65,6 +67,22 @@ pub fn excess(files: &[(u64, i64)], mib: u32) -> Vec<usize> {
         out.push(i);
     }
     out
+}
+
+/// Кусок хвоста лога без начала разрезанной строки. `cut` — её конец ещё не
+/// встретился: хвост читают с байта перед ним, и строка, которая кончилась ровно
+/// там, целой следующей не лишает.
+pub fn whole_lines<'a>(piece: &'a [u8], cut: &mut bool) -> &'a [u8] {
+    if !*cut {
+        return piece;
+    }
+    match piece.iter().position(|&b| b == b'\n') {
+        Some(i) => {
+            *cut = false;
+            &piece[i + 1..]
+        }
+        None => &[],
+    }
 }
 
 /// Разбор списка ключа.

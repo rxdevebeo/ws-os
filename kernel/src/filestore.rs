@@ -73,6 +73,8 @@ const ENOMEM: i64 = -12;
 const EXDEV: i64 = -18;
 const EMFILE: i64 = -24;
 const EFBIG: i64 = -27;
+/// Под именем уже не тот файл, который заменяли ([`Writer::only_replaced`]).
+pub const ESTALE: i64 = -116;
 const ENOSPC: i64 = -28;
 
 /// Занятое областью программы и её пределы.
@@ -657,6 +659,18 @@ pub fn sure(file: &Arc<File>) -> bool {
     with(|s| !s.unsure.iter().any(|u| u.file.as_ptr() == Arc::as_ptr(file))).unwrap_or(false)
 }
 
+/// Сколько файлов с именем диск мог потерять в прошлой ошибке: [`sync`]
+/// каждого из них ответит `EIO`, а [`commit`] — нет.
+pub fn doubtful() -> usize {
+    let lost = LOST.load(Ordering::Relaxed);
+    let bad = |s: &mut State| {
+        let named = |f: Arc<File>| !s.store.unnamed(&f);
+        let bad = s.unsure.iter().filter(|u| u.since != lost);
+        bad.filter_map(|u| u.file.upgrade()).filter(|f| named(f.clone())).count()
+    };
+    with(bad).unwrap_or(0)
+}
+
 async fn committer() {
     loop {
         let wanted = poll_fn(|cx| {
@@ -731,7 +745,8 @@ async fn write_changes() -> Result<bool, Error> {
     // Суммы — без замка: у большого каталога это миллисекунды.
     let mut plan = plan.seal();
     let lost = LOST.load(Ordering::Relaxed);
-    let mut written = write_plan(&mut plan).await;
+    let mut sent = false;
+    let mut written = write_plan(&mut plan, &mut sent).await;
     // Пока план писался, не записалась порция чьего-то файла: вместе с ней диск
     // мог забыть и блоки каталога.
     if written.is_ok() && LOST.load(Ordering::Relaxed) != lost {
@@ -746,13 +761,15 @@ async fn write_changes() -> Result<bool, Error> {
                 i > named || u.since != lost
             });
         }
-        Err(_) => s.store.failed(plan),
+        Err(_) if sent => s.store.failed(plan),
+        Err(_) => s.store.unsent(plan),
     })
     .map_err(|_| Error::Io)?;
     written.map(|()| true)
 }
 
-async fn write_plan(plan: &mut wsos_files::Plan) -> Result<(), Error> {
+/// Пишет план; `sent` — суперблок отправлен, и дошёл ли он, при ошибке неизвестно.
+async fn write_plan(plan: &mut wsos_files::Plan, sent: &mut bool) -> Result<(), Error> {
     let blocks = plan.writes.iter().map(|(_, data)| data.len() / BLOCK).sum();
     let mut items: Vec<(u64, Slice)> = Vec::new();
     items
@@ -771,6 +788,7 @@ async fn write_plan(plan: &mut wsos_files::Plan) -> Result<(), Error> {
     let mut head: Vec<(u64, Slice)> = blocks_of(at, &mut plan.superblock)
         .chain(blocks_of(copy_at, &mut copy))
         .collect();
+    *sent = true;
     io(Op::Write, &mut head).await?;
     flush().await
 }
@@ -856,7 +874,10 @@ pub async fn settle(path: &str, dir: bool) {
         while !w.ended() {
             let now = uptime_ms();
             let idle = now - w.touched.load(Ordering::Relaxed).min(now);
-            if !w.was_closed() && (idle >= window || now - start >= window) {
+            // Закрыт один из дубликатов — ждать без срока нельзя: остальные
+            // может держать сам ждущий поток.
+            let ending = w.ending.load(Ordering::Relaxed);
+            if !ending && (idle >= window || now - start >= window) {
                 break;
             }
             crate::timer::sleep_ms(1).await;
@@ -1533,11 +1554,16 @@ pub struct Writer {
     replace: bool,
     /// Файл, который был под этим именем при открытии.
     replaced: Option<Weak<File>>,
+    /// Заменить только его: другому файлу под этим именем — [`ESTALE`].
+    exact: AtomicBool,
     /// Прежний файл открыли без `O_TRUNC`: его длина.
     old: Option<u64>,
     /// Программа закрыла дескриптор: файл дописывается, даже если последний
     /// дескриптор уйдёт сам.
     closed: AtomicBool,
+    /// Дескрипторов больше нет, и файл уже дописывают: [`Self::ended`] наступит
+    /// само, без программы.
+    ending: AtomicBool,
     /// Когда открыт или записан, мс с загрузки.
     touched: AtomicU64,
     /// Записи в один файл — по очереди.
@@ -1570,8 +1596,10 @@ impl Writer {
             cipher,
             replace,
             replaced,
+            exact: AtomicBool::new(false),
             old,
             closed: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
             touched: AtomicU64::new(uptime_ms()),
             turn: AsyncLock::new("files write"),
             body: IrqMutex::new(
@@ -1609,12 +1637,31 @@ impl Writer {
         sum_blocks(size, self.cipher.is_some())
     }
 
+    /// Имя получит этот файл, только если под ним всё ещё то же, что при
+    /// открытии: загрузка архива не затирает записанное программой за это время.
+    pub fn only_replaced(&self) {
+        self.exact.store(true, Ordering::Relaxed);
+    }
+
+    fn unchanged(&self, s: &State) -> bool {
+        match (s.store.get(&self.path), &self.replaced) {
+            (Some(Node::File(f)), Some(old)) => old.as_ptr() == Arc::as_ptr(f),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn mark_closed(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
 
     pub fn was_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Берётся дописать файл без дескрипторов; `false` — его уже дописывают.
+    pub fn begin_end(&self) -> bool {
+        !self.ending.swap(true, Ordering::Relaxed)
     }
 
     pub fn ended(&self) -> bool {
@@ -1847,6 +1894,21 @@ impl Writer {
         .await
     }
 
+    /// Последний дескриптор закрыт: дописывает файл. Нетронутый
+    /// ([`Self::untouched`]) бросает: прежний остаётся, а ждущие имени узнают
+    /// об этом сразу, хотя сами держат ссылку на черновик.
+    pub async fn close(self: &Arc<Self>) -> Result<(), i64> {
+        {
+            let _turn = self.turn.lock().await;
+            if self.untouched() {
+                self.abandon();
+                self.body.lock().end = Some(Err(EPERM));
+                return Ok(());
+            }
+        }
+        self.finish().await.map(drop)
+    }
+
     /// Дописан: имя появляется в каталоге, файл с этого момента неизменяем.
     /// Ждёт фиксации. Зовётся отдельной задачей: ожидание не обрывается.
     pub async fn finish(self: &Arc<Self>) -> Result<Arc<File>, i64> {
@@ -1867,8 +1929,10 @@ impl Writer {
             // Место освобождается, когда в него уже никто не пишет.
             let _ = self.drained(0).await;
             self.abandon();
-            // EPERM — ошибка самой программы, а не потеря.
-            if let Some(old) = self.replaced.as_ref().filter(|_| e != EPERM) {
+            // EPERM — ошибка самой программы, а не потеря; ESTALE — прежнего
+            // файла под этим именем уже нет.
+            let lost = e != EPERM && e != ESTALE;
+            if let Some(old) = self.replaced.as_ref().filter(|_| lost) {
                 let _ = with(|s| s.keep(old, e));
             }
         }
@@ -1941,6 +2005,9 @@ impl Writer {
             return Err(EIO);
         }
         with_names(&self.path, |s| {
+            if self.exact.load(Ordering::Relaxed) && !self.unchanged(s) {
+                return Err(ESTALE);
+            }
             s.unsure.try_reserve(1).map_err(|_| ENOMEM)?;
             let file = File {
                 id: self.id,

@@ -440,6 +440,9 @@ pub trait Env {
     ) -> impl Future<Output = Option<Found<Self::Hit, Self::Fill>>>;
     fn hit_head(&self, hit: &Self::Hit, keep: bool) -> Vec<u8>;
     fn hit_body<'a>(&self, hit: &'a Self::Hit) -> impl Iterator<Item = &'a [u8]>;
+    /// Программа ответила ошибкой: годится ли копия из [`Found::Fetch`] и
+    /// сейчас. Её возраст с поиска пересчитан.
+    fn hit_renew(&self, hit: &mut Self::Hit) -> bool;
 
     // Программа.
     /// Место туннеля WebSocket: `Err(код)` — 429 или 503.
@@ -1625,7 +1628,9 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         // закрывается, как после ответа об ошибке.
         macro_rules! rescue {
             ($result:expr) => {
-                if let (Err(Stop::Error(500..=599, ..)), Some((hit, asked))) = ($result, &fallback)
+                if let (Err(Stop::Error(500..=599, ..)), Some((hit, asked))) =
+                    ($result, &mut fallback)
+                    && env.hit_renew(hit)
                 {
                     let answer = write_hit(env, wr, &request, asked, hit, false, &site, context);
                     let status = answer.await?;
@@ -1765,7 +1770,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     asked: asked.as_deref(),
                     sandbox: env.sandboxes(target),
                     send: &mut send,
-                    spare: fallback.is_some(),
+                    spare: fallback.as_mut().map(|(hit, _)| hit),
                     reused,
                     upload,
                     room: &mut room,
@@ -1893,7 +1898,7 @@ struct Flow<'a, 'e, E: Env> {
     /// Ответ файлом хранилища вместо ответа программы.
     send: &'a mut Option<accel::Send<E::File>>,
     /// Есть прежний ответ из кэша: ошибку программы клиент не увидит.
-    spare: bool,
+    spare: Option<&'a mut E::Hit>,
     /// Соединение с программой уже служило другим запросам.
     reused: bool,
     /// Запрос допущен, пока его тело ещё шло от клиента.
@@ -2249,7 +2254,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
     if response.status >= 500 {
         env.count(Metric::Responses5xx);
         // Те ошибки, ради которых и есть `stale-if-error` (RFC 5861, 4).
-        if flow.spare && matches!(response.status, 500 | 502..=504) {
+        // Копия, срок которой за время ответа вышел, его не заменяет.
+        if matches!(response.status, 500 | 502..=504)
+            && flow.spare.as_mut().is_some_and(|hit| env.hit_renew(hit))
+        {
             return Err(bad());
         }
     }

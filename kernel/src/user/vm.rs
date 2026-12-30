@@ -222,7 +222,7 @@ impl SharedMap {
         payer: Option<Reader>,
         charge: FileCharge,
     ) -> Self {
-        file.map_added();
+        file.map_added(writable);
         Self(file, writable, payer, charge)
     }
 
@@ -264,7 +264,7 @@ impl Source for Backing {
 
 impl Drop for SharedMap {
     fn drop(&mut self) {
-        self.0.map_removed();
+        self.0.map_removed(self.1);
     }
 }
 

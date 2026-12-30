@@ -98,34 +98,48 @@ impl Dirty {
         }
     }
 
-    /// Сколько изменённых среди первых `pages` страниц — не меньше, чем есть.
+    /// Сколько изменённых среди первых `pages` страниц.
     pub fn count(&self, pages: u64) -> u64 {
-        let bits: u64 = self
-            .chunks
-            .values()
-            .flatten()
-            .map(|w| u64::from(w.count_ones()))
-            .sum();
-        (bits + self.cut.1.min(pages).saturating_sub(self.cut.0)).min(pages)
+        // Биты слова с первой страницей `base`, которые раньше страницы `end`.
+        let below = |base: u64, end: u64| match end.saturating_sub(base) {
+            n if n >= 64 => u64::MAX,
+            n => (1 << n) - 1,
+        };
+        let mut n = self.cut.1.min(pages).saturating_sub(self.cut.0);
+        for (&chunk, words) in &self.chunks {
+            for (i, w) in (0u64..).zip(words) {
+                let base = u64::from(chunk) * CHUNK + i * 64;
+                // Снятое усечением уже сосчитано.
+                let cut = below(base, self.cut.1) & !below(base, self.cut.0);
+                n += u64::from((w & below(base, pages) & !cut).count_ones());
+            }
+        }
+        n
     }
 
-    /// Добавляет изменённое в `other`; `Err` — нет памяти под карту.
-    pub fn merge(&mut self, other: Self) -> Result<(), ()> {
+    /// Добавляет изменённое в `other`. Ответ — сколько страниц записаны и там,
+    /// и тут; `Err` — то же, но памяти под всю карту не хватило.
+    pub fn merge(&mut self, other: Self) -> Result<u64, u64> {
         self.set_range(other.cut.0, other.cut.1);
         if self.chunks.is_empty() {
             self.chunks = other.chunks;
-            return Ok(());
+            return Ok(0);
         }
+        let mut both = 0;
+        let mut whole = true;
         for (n, bits) in other.chunks {
             if let Some(c) = self.chunks.get_mut(&n) {
-                c.iter_mut().zip(bits).for_each(|(a, b)| *a |= b);
+                for (a, b) in c.iter_mut().zip(bits) {
+                    both += u64::from((*a & b).count_ones());
+                    *a |= b;
+                }
             } else if crate::memory::heap_allows(2048) {
                 self.chunks.insert(n, bits);
             } else {
-                return Err(());
+                whole = false;
             }
         }
-        Ok(())
+        if whole { Ok(both) } else { Err(both) }
     }
 
     /// Кусков карты: сколько памяти она занимает.
@@ -192,6 +206,28 @@ mod tests {
         assert_eq!(d.count(500), 1);
     }
 
+    /// Записанное за новым концом в файл не входит, а записанное и снятое
+    /// усечением — одна страница, а не две.
+    #[test]
+    fn counts_only_pages_inside() {
+        let _guard = crate::testing::setup();
+        crate::memory::reset();
+        let mut d = Dirty::new();
+        for i in 8192..16384 {
+            d.set(i).unwrap();
+        }
+        d.set_range(8192, 16384);
+        assert_eq!((d.count(8192), d.next(0)), (0, Some(8192)));
+        assert_eq!(d.count(8193), 1);
+        assert_eq!(d.count(8260), 68);
+        assert_eq!(d.count(u64::MAX), 8192);
+        d.set(8190).unwrap();
+        d.set(16384).unwrap();
+        for pages in [0, 1, 63, 64, 8190, 8191, 8192, 8200, 16383, 16384, 16385, 20000] {
+            assert_eq!(d.count(pages), all(&d, pages).len() as u64, "{pages}");
+        }
+    }
+
     /// Память — по кускам, где есть изменения, а не по длине файла.
     #[test]
     fn a_far_page_costs_one_chunk() {
@@ -213,8 +249,15 @@ mod tests {
         b.set(2).unwrap();
         b.set(5000).unwrap();
         b.set_range(9000, 9002);
-        a.merge(b).unwrap();
+        assert_eq!(a.merge(b), Ok(0));
         assert_eq!(all(&a, u64::MAX), [1, 2, 600, 5000, 9000, 9001]);
+        // Общие страницы считаются один раз.
+        let mut again = Dirty::new();
+        for i in [2, 3, 600, 7000] {
+            again.set(i).unwrap();
+        }
+        assert_eq!(a.merge(again), Ok(2));
+        assert_eq!(a.merge(Dirty::new()), Ok(0));
     }
 
     #[test]
@@ -224,10 +267,11 @@ mod tests {
         let (mut d, mut other) = (Dirty::new(), Dirty::new());
         d.set(1).unwrap();
         other.set(5000).unwrap();
+        other.set(1).unwrap();
         crate::memory::set_heap(1024, 0, false);
         assert_eq!(d.set(2), Ok(true));
         assert_eq!(d.set(1000), Err(()));
-        assert_eq!(d.merge(other), Err(()));
+        assert_eq!(d.merge(other), Err(1));
         crate::memory::reset();
     }
 }

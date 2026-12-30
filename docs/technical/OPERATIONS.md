@@ -59,8 +59,11 @@ log_files_mib = 32
 
 Every 30 seconds a file longer than a quarter of `log_files_mib` is moved to
 `NAME.1` and begun anew, and while all of them take more than `log_files_mib`, the
-oldest are deleted. The program does not have to reopen the file, but must open it
-for appending, as loggers do. `wsos init` sets this for Laravel and Symfony. Look
+oldest are deleted, except empty ones. The program does not have to reopen the file,
+but must open it for appending, as loggers do. A file that the program renames at that
+moment, or keeps mapped for writing (`mmap`), is left as it is until the next time.
+When `/data` has no room for the new `NAME.1`, the old one goes first, then the lines
+of the file too, with a warning in the log. `wsos init` sets this for Laravel and Symfony. Look
 into a file with `tools/wsos data HOST app /data/log/app.log`.
 
 **Charts and alerts in Prometheus and Grafana.** Counters are never served to

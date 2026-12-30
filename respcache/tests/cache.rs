@@ -913,3 +913,87 @@ fn purge_work_is_bounded() {
     assert_eq!(c.owned(1).1, 1);
     c.check().unwrap();
 }
+
+/// Обновление принесло ответ, который хранить нельзя: до срока пометки старый
+/// отдаётся без новых запросов к приложению.
+#[test]
+fn a_pass_mark_holds_back_refreshes() {
+    let mut c = cache(8);
+    let k = key("/a");
+    fill(&mut c, &k, 1, 1, 0);
+    let Lookup::Stale { refresh: Some(f), .. } = c.lookup(&k, 11 * S) else {
+        panic!("refresh expected")
+    };
+    c.pass(&f, 11 * S);
+    c.finish(f);
+    assert!(matches!(c.lookup(&k, 12 * S), Lookup::Stale { value: 1, refresh: None, .. }));
+}
+
+/// Ответ на запрос до инвалидации не помечает адрес после неё.
+#[test]
+fn an_old_request_does_not_mark_a_purged_address() {
+    let mut c = cache(8);
+    let k = key("/a");
+    let Lookup::Miss(old) = c.lookup(&k, 0) else { panic!() };
+    c.purge(Purge::All, None, 0);
+    assert!(c.outdated(&old));
+    c.pass(&old, S);
+    c.finish(old);
+    assert!(matches!(c.lookup(&k, S), Lookup::Miss(_)));
+}
+
+/// Сроки идут от заголовка ответа, а не от конца его тела.
+#[test]
+fn a_slow_body_counts_in_the_age() {
+    let mut c = cache(8);
+    let k = key("/a");
+    let Lookup::Miss(f) = c.lookup(&k, 0) else { panic!() };
+    let stored = c.insert_received(&f, &k, 1, 1, FRESH, S, 8 * S);
+    assert!(matches!(stored, Insert::Stored { .. }));
+    c.finish(f);
+    assert_eq!(c.lookup(&k, 8 * S), Lookup::Hit { value: 1, age_s: 7 });
+    assert!(matches!(c.lookup(&k, 11 * S), Lookup::Stale { age_s: 10, .. }));
+    // Пока тело шло, вышли и срок, и окно устаревшего: хранить нечего.
+    let k = key("/b");
+    let Lookup::Miss(f) = c.lookup(&k, 0) else { panic!() };
+    let late = c.insert_received(&f, &k, 2, 1, FRESH, 0, 15 * S);
+    assert_eq!(late, Insert::Outdated(2));
+    c.finish(f);
+    c.check().unwrap();
+}
+
+/// Ждут одного запроса: и другой по тому же адресу, и пометка «мимо кэша»
+/// ожидание кончают.
+#[test]
+fn a_wait_is_for_one_request() {
+    let mut c = cache(8);
+    let k = key("/a");
+    let Lookup::Miss(first) = c.lookup(&k, 0) else { panic!() };
+    let awaited = c.awaited(&k);
+    assert!(awaited.is_some());
+    c.finish(first);
+    assert_eq!(c.awaited(&k), None);
+    let Lookup::Miss(second) = c.lookup(&k, 0) else { panic!() };
+    assert!(c.awaited(&k).is_some() && c.awaited(&k) != awaited);
+    // Ведущий ещё держит право (копия на случай ошибки), а ждать уже нечего.
+    c.pass(&second, 0);
+    assert_eq!(c.awaited(&k), None);
+    assert_eq!(c.lookup(&k, 0), Lookup::Pass);
+    c.finish(second);
+}
+
+/// Срок копии на случай ошибки и эпоха, при которой она нашлась.
+#[test]
+fn the_term_of_a_spare_copy() {
+    let mut c = cache(8);
+    let k = key("/a");
+    let Lookup::Miss(f) = c.lookup(&k, 0) else { panic!() };
+    let fresh = Freshness { ttl_s: 10, sie_s: 60, ..PLAIN };
+    c.insert(&f, &k, 7, 1, fresh, 0);
+    c.finish(f);
+    let (until, epoch) = c.fallback_term(&k).unwrap();
+    assert_eq!((until, epoch), (70 * S, c.epoch_of(&k)));
+    c.purge(Purge::Path(b"/a"), None, S);
+    assert_eq!(c.fallback_term(&k), None);
+    assert_ne!(c.epoch_of(&k), epoch);
+}

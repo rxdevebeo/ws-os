@@ -1398,6 +1398,8 @@ impl Handle {
     }
 
     pub fn set_mtime(&self, ns: i64) {
+        // 0 в хранилище — «времени нет»: начало эпохи — наносекундой позже.
+        let ns = if ns == 0 { 1 } else { ns };
         let _ = with(|s| s.inode(self.ino).map(|i| (i.mtime, i.resized) = (ns, true)));
     }
 
@@ -1589,7 +1591,9 @@ impl State {
                 None => {}
             }
         }
-        self.inode(ino)?.mtime = crate::fs::now_ns();
+        let i = self.inode(ino)?;
+        // Время меняется и у усечения до прежней длины.
+        (i.mtime, i.resized) = (crate::fs::now_ns(), true);
         if len != old {
             self.count(ino, len)?;
         }

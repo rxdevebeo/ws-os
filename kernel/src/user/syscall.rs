@@ -426,7 +426,13 @@ pub async fn dispatch(t: &mut Thread) {
         }
         SYS_CLOSE if t.proc.policy.files.is_some() => stored::close(t, a0).await,
         SYS_CLOSE => files::close(t, a0),
-        SYS_CLOSE_RANGE => files::close_range(t, a0, a1, a2),
+        SYS_CLOSE_RANGE => match files::close_range(t, a0, a1, a2) {
+            Ok(closed) => {
+                stored::closed(t, closed).await;
+                0
+            }
+            Err(e) => e,
+        },
         SYS_STAT => files::fstatat(t, AT_FDCWD, a0, a1, 0),
         SYS_LSTAT => files::fstatat(t, AT_FDCWD, a0, a1, 0x100),
         SYS_FSTAT => files::fstat(t, a0, a1),
@@ -445,12 +451,12 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETDENTS64 => files::getdents64(t, a0, a1, a2),
         SYS_GETCWD => files::getcwd(t, a0, a1),
         SYS_CHDIR => files::chdir(t, a0),
-        SYS_DUP => files::dup(t, a0, None, None, false),
-        SYS_DUP2 => files::dup(t, a0, None, Some(a1), false),
+        SYS_DUP => files::dup(t, a0, None, false),
+        SYS_DUP2 => dup_to(t, a0, a1, false).await,
         // dup3 на тот же номер — EINVAL (Linux), а не тихий dup2.
         SYS_DUP3 if a0 == a1 => -EINVAL,
         SYS_DUP3 if a2 as u32 & !0o2000000 != 0 => -EINVAL,
-        SYS_DUP3 => files::dup(t, a0, None, Some(a1), a2 & 0o2000000 != 0),
+        SYS_DUP3 => dup_to(t, a0, a1, a2 & 0o2000000 != 0).await,
         SYS_FCNTL => match super::locks::fcntl(t, a0, a1, a2).await {
             Some(r) => r,
             None => files::fcntl(t, a0, a1, a2),
@@ -1026,6 +1032,20 @@ async fn splice(
 const MAX_RW: u64 = 0x7fff_f000;
 /// Порция копирования: между порциями исполнитель идёт к другим задачам.
 const PIECE: u64 = 1 << 20;
+
+/// dup2 и dup3. Недописанный файл `/files`, который был под номером `new`,
+/// закрыт этим вызовом.
+async fn dup_to(t: &mut Thread, fd: u64, new: u64, cloexec: bool) -> i64 {
+    match files::dup_to(t, fd, new, cloexec) {
+        Ok(replaced) => {
+            if let Some(f) = replaced {
+                stored::closed(t, alloc::vec![f]).await;
+            }
+            new as i64
+        }
+        Err(e) => e,
+    }
+}
 
 /// write и pwrite64.
 async fn write(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {

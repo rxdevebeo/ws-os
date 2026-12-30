@@ -4,8 +4,10 @@
 //! Файл не переименовывается: программа держит его открытым и писала бы дальше
 //! в прежний. Хвост копируется в `ИМЯ.1`, а сам файл обрезается до нуля — под
 //! очередью записей, поэтому между копией и обрезкой ни строки не теряется.
+//! Обе правки видны разом. Файл, который программа за это время переименовала,
+//! заменила или держит отображённым на запись, остаётся целым до другого раза.
 
-use crate::fs::{self, MemFile};
+use crate::fs::{self, MemFile, Restart, Tree};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -54,34 +56,75 @@ fn find(area: &str, pattern: &str) -> Vec<Found> {
     .unwrap_or_default()
 }
 
-/// Удаляет файл, если под этим именем всё ещё он.
-fn remove(f: &Found) -> bool {
-    fs::with(0, |t| {
-        let same = t
-            .get(&f.path)
-            .is_some_and(|n| matches!(&n.kind, Kind::Mem(m) if Arc::ptr_eq(m, &f.file)));
-        same && t.remove(&f.path, false).is_ok()
-    })
-    .unwrap_or(false)
+/// Под этим именем всё ещё он.
+fn in_place(t: &mut Tree, f: &Found) -> bool {
+    t.get(&f.path)
+        .is_some_and(|n| matches!(&n.kind, Kind::Mem(m) if Arc::ptr_eq(m, &f.file)))
 }
 
+fn remove(f: &Found) -> bool {
+    fs::with(0, |t| in_place(t, f) && t.remove(&f.path, false).is_ok()).unwrap_or(false)
+}
+
+const EBUSY: i64 = -16;
+const ENOSPC: i64 = -28;
+
+/// `EBUSY` — файлом сейчас занята программа, и он прежний.
 async fn shorten(f: &Found, longest: u64) -> Result<(), i64> {
     let old = alloc::format!("{}{}", f.path, logfiles::OLD);
-    // Сначала прежняя часть: у области может не быть места на обе.
-    let _ = fs::with(0, |t| t.remove(&old, false));
-    let copy = f.file.drain_tail(longest).await?;
-    fs::with(0, |t| t.insert(old, Kind::Mem(copy), f.mode).map(|_| ()))?
+    let number = |t: &mut Tree| t.get(&old).map(|n| n.ino);
+    let before = fs::with(0, number)?;
+    let place = |copy: Arc<MemFile>, restart: Restart| {
+        fs::with(0, |t| {
+            if !in_place(t, f) || number(t) != before || !restart.ready() {
+                return Err(EBUSY);
+            }
+            if before.is_some() {
+                t.remove(&old, false)?;
+            }
+            t.insert(old.clone(), Kind::Mem(copy), f.mode)?;
+            if !restart.begin() {
+                t.remove(&old, false)?;
+                return Err(EBUSY);
+            }
+            Ok(())
+        })?
+    };
+    f.file.drain_tail(longest, place).await
+}
+
+/// Места на копию нет: уходит прежняя часть, а не поможет и это — весь файл,
+/// иначе он забрал бы место у данных. `Ok(false)` — строки потеряны.
+async fn squeeze(f: &Found, longest: u64) -> Result<bool, i64> {
+    let old = alloc::format!("{}{}", f.path, logfiles::OLD);
+    if fs::with(0, |t| t.remove(&old, false).is_ok()).unwrap_or(false) {
+        match shorten(f, longest).await {
+            Err(ENOSPC) => {}
+            done => return done.map(|()| true),
+        }
+    }
+    let place = |_, restart: Restart| {
+        let begun = fs::with(0, |t| in_place(t, f) && restart.begin())?;
+        begun.then_some(()).ok_or(EBUSY)
+    };
+    f.file.drain_tail(0, place).await.map(|()| false)
 }
 
 async fn keep(p: &Process) {
     let longest = logfiles::longest(p.log_files_mib);
-    let (mut short, mut gone, mut lost) = (0, 0, None);
+    let (mut short, mut gone, mut lost, mut failed) = (0, 0, 0, None);
     for pattern in &p.log_files {
         for f in find(&p.area, pattern) {
             if !f.old && f.file.len() > longest {
-                match shorten(&f, longest).await {
-                    Ok(()) => short += 1,
-                    Err(e) => lost = Some(e),
+                let done = match shorten(&f, longest).await {
+                    Err(ENOSPC) => squeeze(&f, longest).await,
+                    done => done.map(|()| true),
+                };
+                match done {
+                    Ok(true) => short += 1,
+                    Ok(false) => lost += 1,
+                    Err(EBUSY) => {}
+                    Err(e) => failed = Some(e),
                 }
             }
         }
@@ -103,8 +146,11 @@ async fn keep(p: &Process) {
     if short + gone > 0 {
         log!("user", "{name}: log_files: {short} files moved to {}, {gone} old ones deleted", logfiles::OLD);
     }
-    if let Some(e) = lost {
-        log!("user", "WARNING: {name}: log_files: no room to keep the old part of a log file, it is lost (error {e})");
+    if lost > 0 {
+        log!("user", "WARNING: {name}: log_files: no room to keep the old part of {lost} log files, it is lost");
+    }
+    if let Some(e) = failed {
+        log!("user", "WARNING: {name}: log_files: a log file is not moved to {} (error {e})", logfiles::OLD);
     }
 }
 

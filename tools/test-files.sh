@@ -2,6 +2,8 @@
 # Хранилище файлов /files (этап 17) в QEMU, manifests/files.toml:
 #   - правила: имя при закрытии, неизменяемость, замена, коды ошибок;
 #   - области программ: у соседа свой каталог и предел, без права /files нет;
+#   - закрытие без close и во время записи, размер и время недописанного файла
+#     (userland/c/stored-close.c);
 #   - загрузка через Bun больше, чем памяти под файлы, всеми способами записи,
 #     чтение потоком и отдача (sendfile) десятков файлов сразу;
 #   - сброс машины посреди записи: закрытые файлы целы, незакрытых нет.
@@ -24,9 +26,14 @@ work=$(mktemp -d out/test-files.XXXXXX)
 keys=$(mktemp -d)
 for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
 cp "$keys/client.pub" "$keys/authorized_keys"
+gcc -Wall -Wextra -Werror -static -O2 userland/c/stored-close.c -o "$rootfs/bin/stored-close" -pthread
+{
+    cat manifests/files.toml
+    printf '\n[job.closes]\ncommand = ["/bin/stored-close"]\nprofile = "unrestricted"\nthreads = 4\ndata = "app"\nfiles = true\nconsole = true\n'
+} >"$work/files.toml"
 truncate -s 160M "$work/data.img"
 truncate -s $((total * 2 + 256))M "$work/files.img"
-export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/files.toml MEMORY=${MEMORY:-1G} CPU=max \
+export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=$work/files.toml MEMORY=${MEMORY:-1G} CPU=max \
     TIMEOUT=300 APP_PORT=3000 DATA_DISK=$work/data.img FILES_DISK=$work/files.img MACHINE=q35
 if [[ $FILES_BUS == nvme ]]; then
     export SECRETS=$work/config
@@ -105,6 +112,18 @@ out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | 
 log_has "readonly: /files/shared.txt only reads" || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
 get "/fs?op=unlink&a=/files/shared.txt" >/dev/null || fail "удаление shared.txt"
 echo "ok   $FILES_BUS: data_read_only: задание читает чужой файл, а изменить /files не может"
+
+# Медленный диск: запись ждёт его, и close успевает прийти посреди неё.
+throttle() {
+    qmp block_set_io_throttle "{\"device\": \"files\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
+        fail "block_set_io_throttle"
+}
+throttle $((32 << 20))
+out=$(console run closes) || true # какие проверки не прошли, видно в логе
+log_has "stored: done" 200 || fail "closes: $out; $(grep -a 'stored:' "$log" | tail -3)"
+throttle 0
+log_has "stored: every close kept its file" 1 || fail "closes: $(grep -ao 'stored: .*' "$log" | sort | uniq -c)"
+echo "ok   $FILES_BUS: close_range, dup2 и close во время записи сохраняют файл или сообщают об отказе"
 
 # Загрузки: всеми способами, файлы разной длины; сверка — по sha256.
 ways=(write writer stream sync copy temp)

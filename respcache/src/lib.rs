@@ -154,8 +154,9 @@ struct Entry<V> {
     canonical: u64,
     plain: bool,
     frames: usize,
+    /// Когда получен заголовок ответа.
     stored_us: u64,
-    /// Возраст при сохранении ([`Freshness::age_s`]).
+    /// Возраст при получении ([`Freshness::age_s`]).
     age_s: u32,
     fresh_until_us: u64,
     stale_until_us: u64,
@@ -220,7 +221,8 @@ pub enum Insert<V> {
     Rejected { value: V, evicted: Vec<V> },
     /// Больше предела записи или всего бюджета.
     TooLarge(V),
-    /// Была инвалидация после начала запроса к приложению.
+    /// Была инвалидация после начала запроса к приложению, или сроки ответа
+    /// вышли, пока он передавался.
     Outdated(V),
 }
 
@@ -421,6 +423,20 @@ impl<V: Clone> Cache<V> {
         self.fills.iter().any(|f| f.0 == key.hash)
     }
 
+    /// Номер запроса, которого ждать по этому адресу; `None` — ждать нечего:
+    /// он кончился или его ответ другим не достанется.
+    pub fn awaited(&self, key: &Key) -> Option<u64> {
+        if self.pass.get(key).is_some() {
+            return None;
+        }
+        self.fills.iter().find(|f| f.0 == key.hash).map(|f| f.1)
+    }
+
+    /// Была инвалидация после начала запроса: его ответ не сохранить.
+    pub fn outdated(&self, fill: &Fill) -> bool {
+        fill.epoch != self.epoch(fill.owner)
+    }
+
     fn fill(&mut self, key: &Key) -> Fill {
         self.next_fill += 1;
         self.fills.push((key.hash, self.next_fill, key.owner));
@@ -452,6 +468,8 @@ impl<V: Clone> Cache<V> {
     /// Ищет ответ по ключу и отмечает обращение (частота для допуска).
     pub fn lookup(&mut self, key: &Key, now_us: u64) -> Lookup<V> {
         self.sketch.increment(key.hash);
+        let pass = self.pass.get(key).copied();
+        let passing = pass.is_some_and(|until| now_us < until);
         if let Some(i) = self.find(key) {
             let e = self.slots[i].as_mut().expect("live slot");
             let age_s = e.age_at(now_us);
@@ -465,7 +483,9 @@ impl<V: Clone> Cache<V> {
             if now_us < e.stale_until_us {
                 e.referenced = true;
                 let value = e.value.clone();
-                let refresh = if self.filling(key) {
+                // Прошлое обновление принесло ответ, который не хранится:
+                // до срока пометки новых не начинать.
+                let refresh = if passing || self.filling(key) {
                     None
                 } else {
                     Some(self.fill(key))
@@ -481,7 +501,6 @@ impl<V: Clone> Cache<V> {
         // только сохранением ответа: после её срока один запрос идёт к
         // приложению ведущим (проверка, не стал ли ответ кэшируемым), а
         // одновременные с ним — мимо кэша.
-        let pass = self.pass.get(key).copied();
         if self.filling(key) {
             return if pass.is_some() {
                 Lookup::Pass
@@ -489,7 +508,7 @@ impl<V: Clone> Cache<V> {
                 Lookup::Wait
             };
         }
-        if pass.is_some_and(|until| now_us < until) {
+        if passing {
             return Lookup::Pass;
         }
         Lookup::Miss(self.fill(key))
@@ -526,6 +545,18 @@ impl<V: Clone> Cache<V> {
         (now_us < e.error_until_us).then(|| (e.value.clone(), e.age_at(now_us)))
     }
 
+    /// До какого времени годится ответ [`Cache::fallback`] и при какой эпохе
+    /// инвалидаций: к ошибке приложения пройти могло и то и другое.
+    pub fn fallback_term(&self, key: &Key) -> Option<(u64, u64)> {
+        let e = self.slots[self.find(key)?].as_ref()?;
+        Some((e.error_until_us, self.epoch(key.owner)))
+    }
+
+    /// Эпоха инвалидаций программы, которой принадлежит адрес.
+    pub fn epoch_of(&self, key: &Key) -> u64 {
+        self.epoch(key.owner)
+    }
+
     /// Ответ, который ещё можно отдать, — без права записи и без отметки об
     /// обращении: `HEAD` по адресу `GET`. `true` — устаревший.
     pub fn peek(&self, key: &Key, now_us: u64) -> Option<(V, u32, bool)> {
@@ -539,8 +570,12 @@ impl<V: Clone> Cache<V> {
         self.fills.retain(|f| f.1 != fill.id);
     }
 
-    /// Ответ по адресу хранить нельзя: на `pass_us` — мимо кэша.
+    /// Ответ по адресу хранить нельзя: на `pass_us` — мимо кэша. Ответ на
+    /// запрос до инвалидации о нынешнем состоянии не говорит.
     pub fn pass(&mut self, fill: &Fill, now_us: u64) {
+        if self.outdated(fill) {
+            return;
+        }
         let (limit, until) = (self.marks(), now_us + self.cfg.pass_us);
         self.pass.set(fill.owner, fill.hash, until, limit, |&until| until <= now_us);
     }
@@ -558,11 +593,35 @@ impl<V: Clone> Cache<V> {
         fresh: Freshness,
         now_us: u64,
     ) -> Insert<V> {
+        self.insert_received(fill, key, value, frames, fresh, now_us, now_us)
+    }
+
+    /// [`Cache::insert`] для ответа, заголовок которого пришёл в `received_us`:
+    /// сроки и возраст идут оттуда, сколько бы ни передавалось тело. Все сроки
+    /// уже вышли — не сохраняется.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_received(
+        &mut self,
+        fill: &Fill,
+        key: &Key,
+        value: V,
+        frames: usize,
+        fresh: Freshness,
+        received_us: u64,
+        now_us: u64,
+    ) -> Insert<V> {
         let frames = frames.max(1);
         if frames > self.cfg.max_object_frames {
             return Insert::TooLarge(value);
         }
         if fill.epoch != self.epoch(key.owner) || fill.hash != key.hash {
+            return Insert::Outdated(value);
+        }
+        let fresh_until_us = received_us + u64::from(fresh.ttl_s) * 1_000_000;
+        let stale_until_us = fresh_until_us + u64::from(fresh.swr_s) * 1_000_000;
+        let error_until_us =
+            stale_until_us.max(fresh_until_us + u64::from(fresh.sie_s) * 1_000_000);
+        if error_until_us <= now_us {
             return Insert::Outdated(value);
         }
         // Копия на случай ошибки (`directives::spare`): адрес остаётся «мимо
@@ -580,20 +639,17 @@ impl<V: Clone> Cache<V> {
         for i in old.into_iter().chain(victims) {
             evicted.push(self.remove(i));
         }
-        let fresh_until_us = now_us + u64::from(fresh.ttl_s) * 1_000_000;
-        let stale_until_us = fresh_until_us + u64::from(fresh.swr_s) * 1_000_000;
         let path = canonical(key.path());
         let entry = Entry {
             key: key.clone(),
             canonical: path_hash(&path),
             plain: path == key.path(),
             frames,
-            stored_us: now_us,
+            stored_us: received_us,
             age_s: fresh.age_s,
             fresh_until_us,
             stale_until_us,
-            error_until_us: stale_until_us
-                .max(fresh_until_us + u64::from(fresh.sie_s) * 1_000_000),
+            error_until_us,
             strict: fresh.strict,
             referenced: false,
             value,

@@ -570,6 +570,20 @@ pub async fn write(
     }
     // Прерванная запись началась бы заново и легла бы в файл второй раз.
     t.sig.shield(true);
+    let _whole = f.turn.lock().await;
+    write_part(t, f, buf, len, at).await
+}
+
+/// Одна часть записи. Очередь `OpenFile::turn` держит вызывающий, от первой
+/// порции до последней: закрытие в другом потоке ждёт весь вызов ([`finish`]),
+/// а не встаёт между порциями.
+async fn write_part(
+    t: &mut Thread,
+    f: &Arc<OpenFile>,
+    buf: u64,
+    len: u64,
+    at: Option<u64>,
+) -> i64 {
     // Сколько записали прежние части writev.
     let before = t.written;
     let len = len.min(MAX_WRITE);
@@ -616,6 +630,11 @@ pub async fn writev(
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = f.check_access(true, at.is_some()) {
+        return e;
+    }
+    t.sig.shield(true);
+    let _whole = f.turn.lock().await;
     let mut total = 0u64;
     for (base, len) in parts {
         let len = len.min(MAX_WRITE - total);
@@ -623,7 +642,7 @@ pub async fn writev(
             continue;
         }
         let place = at.map(|a| a.saturating_add(total));
-        let r = write(t, f, base, len, place).await;
+        let r = write_part(t, f, base, len, place).await;
         if r < 0 {
             return if total == 0 { r } else { total as i64 };
         }
@@ -654,6 +673,7 @@ pub async fn copy(
         let len = len.min(COPY);
         let _held = hold(t, input, Some(from), len).await?;
         t.sig.shield(true);
+        let _whole = out.turn.lock().await;
         let (data, _heap) = t.proc.heap.disk_buffer(len as usize).ok_or(-ENOMEM)?;
         let mut data = files::copied(&source, data);
         let n = files::read_into(&source, &mut data, Some(from))?;
@@ -690,7 +710,8 @@ pub async fn truncate(t: &Thread, f: &OpenFile, len: u64) -> i64 {
     }
 }
 
-/// Дописывает файл отдельной задачей: конец программы её не оборвёт.
+/// Дописывает файл отдельной задачей: конец программы её не оборвёт. Сначала
+/// — записи, которые уже начаты в других потоках.
 async fn finish(t: &Thread, f: Arc<OpenFile>) -> i64 {
     // Закрытый дескриптор второй раз не закрыть, поэтому сигнал подождёт.
     t.sig.shield(true);
@@ -698,6 +719,7 @@ async fn finish(t: &Thread, f: Arc<OpenFile>) -> i64 {
         let FileKind::Draft(w) = &f.kind else {
             return 0;
         };
+        let _whole = f.turn.lock().await;
         if w.untouched() {
             return 0;
         }
@@ -718,21 +740,59 @@ pub async fn close(t: &mut Thread, fd: u64) -> i64 {
     let Some(f) = open.filter(|_| r == 0) else {
         return r;
     };
-    if let FileKind::Draft(w) = &f.kind {
-        w.mark_closed();
+    match last(&f) {
+        true => end(t, alloc::vec![f]).await,
+        false => 0,
     }
-    // Есть ещё дескриптор (`dup`, порождённый процесс): допишет последний.
-    if Arc::strong_count(&f) > 1 {
-        return 0;
-    }
-    let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-    finish(t, f).await
 }
 
-/// Последний дескриптор ушёл не через [`close`] (`dup2`, конец процесса,
-/// запуск программы): если файл уже закрывали под другим номером, он дописан.
+/// Дескриптор файла `f` закрыт; последний ли он и дописывать ли файл нам.
+/// Считаются дескрипторы, а не ссылки: ссылку держит и начатая запись.
+fn last(f: &OpenFile) -> bool {
+    let FileKind::Draft(w) = &f.kind else {
+        return false;
+    };
+    w.mark_closed();
+    f.unreferenced() && w.begin_end()
+}
+
+/// Дописывает файлы без дескрипторов; ответ — первая ошибка. Всё — одной
+/// отдельной задачей: конец программы не бросит ни один из них.
+async fn end(t: &Thread, files: Vec<Arc<OpenFile>>) -> i64 {
+    // Закрытый дескриптор второй раз не закрыть, поэтому сигнал подождёт.
+    t.sig.shield(true);
+    let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
+    crate::executor::detached(async move {
+        let mut first = 0;
+        for f in files {
+            if let FileKind::Draft(w) = &f.kind {
+                let _whole = f.turn.lock().await;
+                if let Err(e) = w.close().await
+                    && first == 0
+                {
+                    first = e;
+                }
+            }
+        }
+        first
+    })
+    .await
+}
+
+/// Файлы, которые закрыли `close_range`, `dup2` и `dup3`: недописанные —
+/// дописать. Ошибку эти вызовы не возвращают, как в Linux; она в логе.
+pub async fn closed(t: &Thread, mut files: Vec<Arc<OpenFile>>) {
+    // Остальное (сокеты) закрывается сразу, не дожидаясь диска.
+    files.retain(|f| last(f));
+    if !files.is_empty() {
+        end(t, files).await;
+    }
+}
+
+/// Последний дескриптор ушёл не через вызов программы (её конец, запуск
+/// другой): если файл уже закрывали под другим номером, он дописан.
 pub fn released(w: &Arc<Writer>) {
-    if w.was_closed() && !w.ended() && !w.untouched() {
+    if w.was_closed() && !w.ended() && !w.untouched() && w.begin_end() {
         let w = w.clone();
         crate::executor::spawn(async move {
             if let Err(e) = w.finish().await {

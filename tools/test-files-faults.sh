@@ -161,14 +161,14 @@ sleep 1
 ctl fail flush 1 >/dev/null
 out=$(import "$work/again.tar") && fail "files import при ошибке диска: $out"
 hit "сброс при files import"
-[[ $out == *"app/again: "*"0 files are in place"* ]] || fail "ошибка диска не говорит, сколько файлов на месте: $out"
+[[ $out == *"app/again: "*"0 files of the archive are in place"* ]] || fail "ошибка диска не говорит, сколько файлов на месте: $out"
 out=$(import "$work/again.tar") || fail "повтор files import: $out"
 out=$(get /saved/again)
 [[ $out == ok ]] && same again "$work/small" || fail "повтор files import не записал файл заново: $out"
 out=$(import "$work/over.tar") && fail "каталог поверх файла: $out"
-[[ $out == *"app/again: a directory in the archive, but a file here"*"1 files are in place"* ]] || fail "каталог поверх файла: $out"
+[[ $out == *"app/again: a directory in the archive, but a file here"*"1 files of the archive are in place"* ]] || fail "каталог поверх файла: $out"
 out=$(import "$work/bad.tar") && fail "испорченный архив: $out"
-[[ $out == *"bad archive"*"1 files are in place"* ]] || fail "испорченный архив: $out"
+[[ $out == *"bad archive"*"1 files of the archive are in place"* ]] || fail "испорченный архив: $out"
 same first "$work/small" && same second "$work/small" || fail "файлы до отказа не на месте"
 echo "ok   $FILES_BUS: files import: повтор после ошибки диска пишет заново, отказ называет, сколько файлов на месте"
 

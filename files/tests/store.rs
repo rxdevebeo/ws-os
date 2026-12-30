@@ -504,6 +504,42 @@ fn full_disk_refuses_and_still_deletes() {
     assert_eq!(mount(&mut d).count(), 0);
 }
 
+/// Диск отказывает до суперблока: место записей свободно сразу, и сколько бы
+/// раз фиксация ни повторялась, после починки каталог записывается.
+#[test]
+fn plans_that_were_not_sent_take_no_space() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = format_disk(&mut d).unwrap();
+    store_file(&mut s, &mut d, "kept", &pattern(1, 5000)).unwrap();
+    s.commit(&mut d).unwrap();
+    s.mkdir("new").unwrap();
+    let free = s.free();
+    for _ in 0..10_000 {
+        let plan = s.prepare().unwrap().expect("a plan").seal();
+        s.unsent(plan);
+        assert_eq!(s.free(), free);
+    }
+    assert!(s.commit(&mut d).unwrap());
+    let back = mount(&mut d);
+    assert!(back.get("new").is_some() && back.get("kept").is_some());
+}
+
+/// Удалённый, но ещё открытый файл отличим от файла с именем.
+#[test]
+fn an_open_file_without_a_name_is_told_apart() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = format_disk(&mut d).unwrap();
+    let a = store_file(&mut s, &mut d, "a", b"1").unwrap();
+    let b = store_file(&mut s, &mut d, "b", b"2").unwrap();
+    s.rename("a", "c", false, MOST).unwrap();
+    assert!(!s.unnamed(&a) && !s.unnamed(&b));
+    s.rename("c", "b", true, MOST).unwrap();
+    assert!(!s.unnamed(&a) && s.unnamed(&b));
+    s.commit(&mut d).unwrap();
+    s.remove("b", false).unwrap();
+    assert!(s.unnamed(&a) && s.unnamed(&b));
+}
+
 /// Фиксации на полном диске не съедают запас, которым записывается удаление.
 #[test]
 fn full_disk_survives_any_number_of_commits() {

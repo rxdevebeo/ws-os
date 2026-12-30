@@ -287,6 +287,8 @@ print(len([json.loads(l) for l in sys.stdin]))') == 10 ]] || fail "стеки в
     cat "$work/old-part" "$work/new-part" | awk '$1 != "line" || NR > 1 && $2 + 0 != p + 1 { bad++ } { p = $2 + 0 } END { exit bad || p != 60 * 8 * 16 - 1 }' ||
         fail "в укороченном файле потеряны строки"
     (($(wc -c <"$work/new-part") < 300000)) || fail "файл не укорочен"
+    # Самый старый, но пустой: место он не освобождает.
+    app "/make?kib=0&name=log/idle.log"
     for name in one two three four; do
         app "/make?kib=250&name=log/$name.log"
         sleep 1.1
@@ -298,7 +300,21 @@ print(len([json.loads(l) for l in sys.stdin]))') == 10 ]] || fail "стеки в
     for name in log/notes.txt keep/linked.log; do
         (($(console volume get ".apps/app/$name" | wc -c) == 300 * 1024)) || fail "$name изменён"
     done
+    grep -q 'idle.log' "$work/files" || fail "пустой лог удалён: $(cat "$work/files")"
     echo "ok   логи в /data в пределе, строки не потеряны, чужие файлы целы"
+
+    # В области программы нет места на прежнюю часть: лог всё равно
+    # укорачивается, машина и программа работают.
+    for ((n = 0; n < 80; n++)); do
+        curl -sf --max-time 60 -o /dev/null "http://127.0.0.1:$((HOST_PORT + 2))/make?kib=64&name=keep/f$n" || break
+    done
+    ((n > 6 && n < 80)) || fail "место в /data не кончилось: $n файлов"
+    for ((n = 0; n < 6; n++)); do app "/make?kib=1&name=keep/f$n"; done
+    app "/make?kib=300&name=log/full.log"
+    log_has 'no room to keep the old part of 1 log files' 60 || fail "лог без места на копию"
+    [[ $(console volume get .apps/app/log/full.log | wc -c) == 0 ]] || fail "лог без места не укорочен"
+    app "/make?kib=8&name=log/full.log"
+    echo "ok   без места на прежнюю часть лог укорачивается с предупреждением"
 
     long=/long$(printf 'x%.0s' {1..300})
     app "$long?token=secretword"

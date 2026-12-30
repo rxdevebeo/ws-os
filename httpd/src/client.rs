@@ -713,6 +713,10 @@ impl wsos_gateway::Env for Env {
         hit.body()
     }
 
+    fn hit_renew(&self, hit: &mut Hit) -> bool {
+        hit.renew()
+    }
+
     /// Проверено на серверах этих сред; у `python`, `native` и прочих сервер
     /// может быть любым (`http.server` тело не дочитывает).
     fn drains(&self, target: u16) -> bool {

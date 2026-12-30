@@ -212,6 +212,9 @@ struct World {
     stream_alive_override: Option<bool>,
     #[cfg(test)]
     cache_mode_override: Option<u8>,
+    /// Срок копии на случай ошибки вышел, пока программа отвечала.
+    #[cfg(test)]
+    spare_over: bool,
     #[cfg(test)]
     idle_fail_override: Option<u8>,
     #[cfg(test)]
@@ -1528,6 +1531,14 @@ impl<'w> Env for Sim<'w> {
         hit.iter().map(|v| &v[..])
     }
 
+    fn hit_renew(&self, _hit: &mut Vec<Vec<u8>>) -> bool {
+        #[cfg(test)]
+        if self.0.spare_over {
+            return false;
+        }
+        true
+    }
+
     fn websocket(&self, _client: IpAddr) -> Result<SimSlot<'w>, u16> {
         #[cfg(test)]
         if let Some(code) = self.0.websocket_fail_override {
@@ -1933,6 +1944,8 @@ fn world(data: &[u8]) -> World {
         stream_alive_override: None,
         #[cfg(test)]
         cache_mode_override: None,
+        #[cfg(test)]
+        spare_over: false,
         #[cfg(test)]
         idle_fail_override: None,
         #[cfg(test)]
@@ -2870,6 +2883,23 @@ fn cache_hit_conditional_fill_and_retry() {
         let out = client_bytes(&model);
         assert!(out.starts_with(starts.as_bytes()), "{}", out.escape_ascii());
         assert_eq!(out.ends_with(b"\r\n\r\nhit\n"), old, "{}", out.escape_ascii());
+    }
+
+    // Срок прежнего ответа вышел, пока программа отвечала: её ошибка доходит.
+    for (raw, starts) in [
+        (&b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy"[..], "HTTP/1.1 503 Busy"),
+        (b"", "HTTP/1.1 502"),
+    ] {
+        let (model, _) = driven(get, peer_conn(false), |m| {
+            m.cache = true;
+            m.cache_mode_override = Some(3);
+            m.spare_over = true;
+            m.test_response = RefCell::new(Some(raw.to_vec()));
+            m.test_response_close = true;
+        });
+        let out = client_bytes(&model);
+        assert!(out.starts_with(starts.as_bytes()), "{}", out.escape_ascii());
+        assert!(!out.ends_with(b"hit\n"), "{}", out.escape_ascii());
     }
 
     // Повтор на новом соединении после закрытия свободного (запись или чтение).

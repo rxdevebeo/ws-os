@@ -533,11 +533,13 @@ disks open after the reboot that follows. Without the spare key their data is lo
    to change all the names at once, the old files stay: delete some of them first.
    An archive that has the same file twice is refused.
    Files keep their modification time, to the second.
-   `files import` skips a file that has the same size and time as the one in the
-   archive. To repair a damaged file, delete it before the import. It stores the files
-   one by one: after an error the answer says how many are in place, and the same
-   command continues. A file that a disk error may have damaged is written again. A
-   directory of the archive does not replace a file with that name.
+   `files import` compares a file that has the same size and time with the one in the
+   archive, and writes it again when the content differs, cannot be read, or may be
+   damaged by a disk error. It stores the files one by one: after an error the answer
+   says how many files of the archive are in place, and the same command continues.
+   A file that a program replaces while the same file is imported stays as the program
+   wrote it, and the import ends with an error that names it. A directory of the
+   archive does not replace a file with that name.
 4. Deploy the application and check it.
 
 In tests on a small cloud server the first two cases took about two to three

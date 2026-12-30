@@ -992,6 +992,11 @@ impl Store {
         Ok(())
     }
 
+    /// Имя файла удалено или занято другим, а сам он ещё открыт.
+    pub fn unnamed(&self, file: &Arc<File>) -> bool {
+        self.limbo.iter().any(|l| Arc::ptr_eq(&l.file, file))
+    }
+
     /// Освобождает место удалённых файлов, которые никто не читает. Зовётся
     /// после фиксации и при закрытии последнего дескриптора.
     pub fn reap(&mut self) {
@@ -1131,6 +1136,17 @@ impl Store {
         self.writing = false;
         self.rewrite = true;
         self.stale.extend(plan.links);
+    }
+
+    /// План не записан, и суперблок на диск ещё не отправляли: на его записи
+    /// никто не ссылается, место свободно сразу. Иначе повторы на сбоящем диске
+    /// заняли бы всё место, и после его починки каталог было бы не записать.
+    pub fn unsent(&mut self, plan: Plan) {
+        self.writing = false;
+        self.rewrite = true;
+        for l in &plan.links {
+            self.space.give(l.start, l.blocks());
+        }
     }
 
     /// Фиксация сразу: тесты.

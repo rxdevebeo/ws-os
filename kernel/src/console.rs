@@ -64,7 +64,8 @@ commands:
   files grow   take the new space after its disk was enlarged (a reboot does it too)
   files list   every name: ID-SUM-SIZE, bytes, time, path (for copies, tools/files-backup.py)
   files export [--since N] [--by-key]  tar of the files: ssh HOST files export > files.tar;
-               --since: only with an ID above N, --by-key: names are ID-SUM-SIZE
+               --since: only with an ID above N (a file gets its ID when its writing begins:
+               compare files list, not the largest ID); --by-key: names are ID-SUM-SIZE
   files import tar from files export, over the present files: ssh HOST files import < files.tar
   db [status]  the database store /db: space, areas of the programs, cache
   db grow      take the new space after its disk was enlarged (a reboot does it too)
@@ -1159,7 +1160,8 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             crate::audit::record("boot", "reboot from the console");
             log!("boot", "reboot from the console");
             // Перезагрузка бывает и лечением диска: не отказ, а предупреждение.
-            let lost = crate::boot::unsaved().await;
+            let mut lost = crate::boot::unsaved().await;
+            lost.extend(crate::boot::doubtful());
             if !lost.is_empty() {
                 let _ = writeln!(
                     text,

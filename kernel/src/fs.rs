@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use dirty::Dirty;
 pub use wsos_tmpfs::{
-    EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, S_IFCHR, S_IFDIR,
+    EBUSY, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, S_IFCHR, S_IFDIR,
     S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Times, normalize, wants_dir,
 };
 
@@ -56,6 +56,9 @@ pub struct MemFile {
     pub turn: AsyncLock,
     pages: IrqMutex<Pages>,
     maps: AtomicU64,
+    /// Из них те, через которые можно писать, и сколько таких было всего.
+    writers: AtomicU64,
+    writers_ever: AtomicU64,
     /// Метки времени, наносекунды Unix: меняются записью и усечением.
     mtime: AtomicI64,
     ctime: AtomicI64,
@@ -123,6 +126,9 @@ struct Pages {
     /// Усечение ещё не убрало страницы за концом файла до этой (0 — убрало):
     /// в них прежние данные, и вырасти поверх них файл не должен.
     tail: u64,
+    /// [`Pages::drop_tail`] не сработал из-за снимка: повторит
+    /// [`MemFile::thaw`].
+    late: bool,
 }
 
 /// Содержимое файла на момент снимка. Страницы копирует фиксация, а программы
@@ -181,6 +187,33 @@ impl Drop for Frozen {
         for &frame in self.saved.values().filter(|&&f| f != 0) {
             crate::memory::free_frame(frame);
         }
+    }
+}
+
+/// Право начать файл заново: копия его хвоста готова ([`MemFile::drain_tail`]).
+pub struct Restart<'a> {
+    file: &'a MemFile,
+    writers: u64,
+}
+
+impl Restart<'_> {
+    /// Отображений на запись за время копирования не было.
+    pub fn ready(&self) -> bool {
+        self.file.written_by_maps() == Some(self.writers)
+    }
+
+    /// Длина — ноль; `false` — за время копирования файл отображали на запись,
+    /// и он прежний. Страницы освободит [`MemFile::drain_tail`].
+    pub fn begin(self) -> bool {
+        // Под замком: страницу за концом отображение уже не получит, а
+        // отображённая раньше в счёте есть.
+        let mut pages = self.file.pages.lock();
+        if !self.ready() {
+            return false;
+        }
+        self.file.touch();
+        self.file.resize(&mut pages, 0);
+        true
     }
 }
 
@@ -510,7 +543,8 @@ impl Pages {
     /// через [`buried`]. Пока снимок ждёт страниц, оставляет их до
     /// [`MemFile::thaw`].
     fn drop_tail(&mut self) {
-        if self.frozen.is_some() {
+        self.late = self.frozen.is_some();
+        if self.late {
             return;
         }
         let from = self.len.div_ceil(PAGE);
@@ -585,9 +619,12 @@ impl MemFile {
                     held: 0,
                     guests: Vec::new(),
                     tail: 0,
+                    late: false,
                 },
             ),
             maps: AtomicU64::new(0),
+            writers: AtomicU64::new(0),
+            writers_ever: AtomicU64::new(0),
             mtime: AtomicI64::new(0),
             ctime: AtomicI64::new(0),
             id: AtomicU32::new(0),
@@ -742,7 +779,6 @@ impl MemFile {
         if bytes.is_empty() {
             return Ok(start);
         }
-        self.touch();
         if start > pages.len {
             pages.clear_tail();
         }
@@ -768,6 +804,10 @@ impl MemFile {
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), page_ptr(frame).add(off), k)
             };
+            // Отказ до первого байта файла не меняет — и его времени тоже.
+            if done == 0 {
+                self.touch();
+            }
             done += k;
         }
         pages.len = pages.len.max(end);
@@ -783,37 +823,53 @@ impl MemFile {
         self.shorten(len).await
     }
 
-    /// Переносит последние `keep` байт, с начала строки, в новый файл того же
-    /// владельца и обрезает этот до нуля. Записи программы ждут: между копией
-    /// и обрезкой ничего не теряется. Нет места на копию — файл всё равно
-    /// обрезан.
-    pub async fn drain_tail(&self, keep: u64) -> Result<Arc<Self>, i64> {
-        const PIECE: usize = 64 * 1024;
+    /// Начинает файл заново, оставив последние `keep` байт, с начала строки, в
+    /// новом файле того же владельца. Записи программы ждут: между копией и
+    /// обрезкой ничего не теряется. Копию принимает `place`: он ставит её под
+    /// имя и зовёт [`Restart::begin`] — без уступок между ними, иначе фиксация
+    /// тома застала бы одно без другого. Не принял — файл прежний.
+    pub async fn drain_tail(
+        &self,
+        keep: u64,
+        place: impl FnOnce(Arc<Self>, Restart) -> Result<(), i64>,
+    ) -> Result<(), i64> {
         let _turn = self.turn.lock().await;
+        // Через отображение пишут мимо очереди: правка скопированной строки
+        // пропала бы.
+        let writers = self.written_by_maps().ok_or(-EBUSY)?;
+        let copy = self.copy_tail(keep).await?;
+        place(copy, Restart { file: self, writers })?;
+        self.finish_cut().await;
+        Ok(())
+    }
+
+    /// Последние `keep` байт целыми строками; одна строка длиннее — её конец.
+    async fn copy_tail(&self, keep: u64) -> Result<Arc<Self>, i64> {
+        const PIECE: usize = 64 * 1024;
         let owner = self.data_owner();
-        let copied = async {
-            let copy = Self::new(&[])?;
-            if let Some(owner) = &owner {
-                copy.adopt(owner);
-            }
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(PIECE).map_err(|_| -ENOSPC)?;
-            buf.resize(PIECE, 0);
-            let len = self.len();
-            let mut at = len.saturating_sub(keep);
-            let mut cut = at > 0;
+        let copy = Self::new(&[])?;
+        if let Some(owner) = &owner {
+            copy.adopt(owner);
+        }
+        if keep == 0 {
+            return Ok(copy);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(PIECE).map_err(|_| -ENOSPC)?;
+        buf.resize(PIECE, 0);
+        let len = self.len();
+        let start = len.saturating_sub(keep);
+        // Байт перед хвостом скажет, с начала ли строки хвост.
+        let (mut at, mut cut) = (start.saturating_sub(1), start > 0);
+        for whole in [true, false] {
             while at < len {
                 let n = self.read_at(at, &mut buf);
                 if n == 0 {
                     break;
                 }
-                let from = if core::mem::take(&mut cut) {
-                    buf[..n].iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
-                } else {
-                    0
-                };
-                let end = copy.len() + (n - from) as u64;
-                if copy.write_at(None, &buf[from..n])? != end {
+                let part = wsos_manifest::logfiles::whole_lines(&buf[..n], &mut cut);
+                let end = copy.len() + part.len() as u64;
+                if copy.write_at(None, part)? != end {
                     return Err(-ENOSPC);
                 }
                 at += n as u64;
@@ -822,11 +878,13 @@ impl MemFile {
                 }
                 crate::user::yield_now().await;
             }
-            Ok(copy)
+            if copy.len() > 0 || !whole {
+                break;
+            }
+            // Весь хвост — кусок одной строки.
+            (at, cut) = (start, false);
         }
-        .await;
-        self.shorten(0).await?;
-        copied
+        Ok(copy)
     }
 
     async fn shorten(&self, len: u64) -> Result<(), i64> {
@@ -891,7 +949,11 @@ impl MemFile {
             return Err(-EFBIG);
         }
         self.touch();
-        let mut pages = self.pages.lock();
+        Ok(self.resize(&mut self.pages.lock(), len))
+    }
+
+    /// [`MemFile::cut`] под замком страниц; длина в пределе.
+    fn resize(&self, pages: &mut Pages, len: u64) -> bool {
         let shrunk = len < pages.len;
         if len > pages.len {
             pages.clear_tail();
@@ -915,7 +977,7 @@ impl MemFile {
             self.damaged.store(false, Ordering::Release);
         }
         self.list();
-        Ok(shrunk)
+        shrunk
     }
 
     /// Копирует страницу `index` (с нулями за концом файла) в `dst`
@@ -959,9 +1021,10 @@ impl MemFile {
         let frozen = {
             let mut pages = self.pages.lock();
             let frozen = pages.frozen.take();
+            let late = core::mem::take(&mut pages.late);
             let left = match pages.tail {
-                0 => pages.past_end(),
-                _ => idle,
+                0 => late || pages.past_end(),
+                _ => late || idle,
             };
             if !self.mapped() && left {
                 pages.drop_tail();
@@ -1133,21 +1196,43 @@ impl MemFile {
     /// Вернуть изменения снимка (фиксация не удалась).
     fn restore_dirty(&self, dirty: Dirty, mapped: bool) {
         let mut pages = self.pages.lock();
-        let lost = pages.dirty.merge(dirty).is_err();
-        pages.mapped |= mapped | lost;
+        let merged = pages.dirty.merge(dirty);
+        pages.mapped |= mapped | merged.is_err();
+        // Страницы, записанные снова, посчитаны и в снимке, и после него, а
+        // [`restore_fresh`] вернёт всё взятое снимком.
+        let (Ok(both) | Err(both)) = merged;
+        if both > 0
+            && let Some(Owner::Data(o)) = &pages.owner
+        {
+            let less = |n: u64| Some(n.saturating_sub(both));
+            let _ = o.fresh.try_update(Ordering::Relaxed, Ordering::Relaxed, less);
+        }
         self.list();
     }
 
     /// Учёт отображений MAP_SHARED (см. `SharedMap` в `user/vm.rs`).
-    pub fn map_added(&self) {
+    pub fn map_added(&self, writable: bool) {
         self.maps.fetch_add(1, Ordering::AcqRel);
+        if writable {
+            self.writers.fetch_add(1, Ordering::AcqRel);
+            self.writers_ever.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Сколько отображений на запись было у файла; `None` — есть и сейчас.
+    fn written_by_maps(&self) -> Option<u64> {
+        let ever = self.writers_ever.load(Ordering::Acquire);
+        (self.writers.load(Ordering::Acquire) == 0).then_some(ever)
     }
 
     /// Страницы снятого отображения в таблицах уже не должны быть: с
     /// последним отображением уходят кадры за концом файла, которые оставило
     /// усечение ([`MemFile::truncate`]).
-    pub fn map_removed(&self) {
+    pub fn map_removed(&self, writable: bool) {
         let mut pages = self.pages.lock();
+        if writable {
+            self.writers.fetch_sub(1, Ordering::AcqRel);
+        }
         if self.maps.fetch_sub(1, Ordering::AcqRel) == 1 {
             pages.drop_tail();
         }
