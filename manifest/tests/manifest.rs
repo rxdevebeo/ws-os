@@ -637,6 +637,28 @@ fn tls_profile_is_narrow() {
     }
 }
 
+/// Программы WS-OS с потоками и файлами: без исполняемой памяти, процессов и
+/// анонимных файлов.
+#[test]
+fn wsos_profile_has_threads_and_files_but_no_code() {
+    let p = Profile::named("wsos", false).unwrap();
+    let tls = Profile::named("tls", false).unwrap();
+    assert!(!p.exec && !p.exec_files);
+    assert!(tls.numbers().all(|n| p.contains(n)));
+    let nr = |n: &str| u64::from(profile::number(n).unwrap());
+    for n in profile::WSOS {
+        assert!(p.contains(nr(n)) && !tls.contains(nr(n)), "{n}");
+    }
+    for n in ["execve", "fork", "vfork", "memfd_create", "ptrace", "kill", "pwrite64", "symlink", "link", "io_uring_setup"] {
+        assert!(!p.contains(nr(n)), "{n}");
+    }
+    let sealed = p.sealed().unwrap();
+    assert!(!sealed.exec && !sealed.contains(nr("listen")));
+    for n in ["clone3", "rseq", "set_robust_list", "bind", "poll", "rename"] {
+        assert!(sealed.contains(nr(n)), "{n}: нужен и после старта");
+    }
+}
+
 #[test]
 fn names_table_is_consistent() {
     let mut seen = std::collections::HashSet::new();

@@ -775,6 +775,53 @@ fn config_section(spec: &Spec) -> Result<Option<String>, String> {
     Ok((!files.is_empty()).then(|| wsos_manifest::configs::section(&files)))
 }
 
+/// Файлы в памяти программ: в выпуске их нет.
+struct NoMem;
+
+impl wsos_tmpfs::FileData for NoMem {
+    fn len(&self) -> u64 {
+        0
+    }
+}
+
+/// Файлы шлюза `wsos-out` ([`wsos_manifest::gateway::paths`]) и их содержимое,
+/// как их увидит программа: слои по порядку, ссылки раскрыты. `None` — файла в
+/// выпуске нет.
+pub fn gateway_files<'a>(m: &Manifest, layers: &[&'a [u8]]) -> Vec<(String, Option<&'a [u8]>)> {
+    let paths = wsos_manifest::gateway::paths(m);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let (tree, _) = wsos_tmpfs::Tree::<NoMem>::from_layers(layers, 0, |_| true);
+    let read = |path: &str| match tree.lookup("/", path, true) {
+        Ok((_, node)) => match node.kind {
+            wsos_tmpfs::Kind::File(data) => Some(data),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    paths.into_iter().map(|p| (p.to_string(), read(p))).collect()
+}
+
+/// Суммы [`gateway_files`].
+pub fn gateway_sums(files: &[(String, Option<&[u8]>)]) -> Vec<(String, [u8; 32])> {
+    let sum = |data: &Option<&[u8]>| data.map_or(wsos_manifest::configs::GONE, |d| Sha256::digest(d).into());
+    files.iter().map(|(p, d)| (p.clone(), sum(d))).collect()
+}
+
+/// Раздел с суммами файлов шлюза: без него сервер не примет выпуск ключа
+/// только для кода. `None` — шлюза нет или базы нет под рукой.
+fn gateway_section(spec: &Spec) -> Option<String> {
+    let section = |name| spec.sections.iter().find(|(n, _)| *n == name).map(|(_, d)| d.as_slice());
+    let m = Manifest::parse(std::str::from_utf8(section("manifest")?).ok()?).ok()?;
+    if spec.base.is_none() && section("base").is_some() {
+        return None;
+    }
+    let layers: Vec<&[u8]> = spec.base.as_deref().into_iter().chain(section("rootfs")).collect();
+    let files = gateway_files(&m, &layers);
+    (!files.is_empty()).then(|| wsos_manifest::configs::section(&gateway_sums(&files)))
+}
+
 /// Ссылка на архив базы — текст раздела `base`.
 pub fn base_ref(archive: &[u8]) -> Vec<u8> {
     format!("{} {}", hex(&Sha256::digest(archive)), archive.len()).into_bytes()
@@ -939,6 +986,9 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
     if let Some(text) = config_section(&spec)? {
         spec.add(wsos_manifest::configs::SECTION, text.into_bytes());
     }
+    if let Some(text) = gateway_section(&spec) {
+        spec.add(wsos_manifest::gateway::SECTION, text.into_bytes());
+    }
     // Секреты в контейнере — файл только для владельца (аудит 2026-12-17,
     // P2-H7); база секретов не несёт.
     let private = spec.sections.iter().any(|(n, _)| *n == "secrets");
@@ -1042,6 +1092,53 @@ mod tests {
         // База известна только ссылкой.
         spec.base = None;
         assert_eq!(config_section(&spec).unwrap(), None);
+    }
+
+    #[test]
+    fn files_of_the_gateway_are_summed_as_the_program_sees_them() {
+        let manifest = b"[program.out]\ncommand = [\"/bin/wsos-out\", \"/app/out.toml\"]\nprofile = \"wsos\"\nlisten = [\"7001\"]\nenv = [\"OUT_CA_FILE=/run/secrets/ca\"]\n";
+        let cpio = |files: &[(&str, u32, &str)]| {
+            let mut c = Cpio::new();
+            for (name, mode, data) in files {
+                c.entry(name.as_bytes(), *mode, data.as_bytes());
+            }
+            c.finish()
+        };
+        let (file, link) = (0o100_644, 0o120_777);
+        let base = Base {
+            archive: cpio(&[("bin", link, "usr/bin"), ("usr/bin/wsos-out", file, "elf"), ("app/out.toml", file, "old")]),
+            times: Vec::new(),
+            components: None,
+        };
+        let of = |layer: Vec<u8>, base: Option<&Base>| {
+            let mut spec = Spec::default();
+            spec.add("manifest", manifest.to_vec());
+            spec.add("rootfs", layer);
+            if let Some(b) = base {
+                spec.set_base(Base { archive: b.archive.clone(), times: Vec::new(), components: None });
+            }
+            wsos_manifest::configs::parse_section(gateway_section(&spec).unwrap().as_bytes()).unwrap()
+        };
+        let sha = |d: &str| -> [u8; 32] { Sha256::digest(d.as_bytes()).into() };
+        let want = |rules: [u8; 32]| {
+            vec![
+                ("/bin/wsos-out".to_string(), sha("elf")),
+                ("/app/out.toml".to_string(), rules),
+                ("/run/secrets/ca".to_string(), [0; 32]),
+            ]
+        };
+        assert_eq!(of(cpio(&[("app/out.toml", file, "new")]), Some(&base)), want(sha("new")));
+        assert_eq!(of(cpio(&[("app/x", file, "")]), Some(&base)), want(sha("old")));
+        // Правила за ссылкой на том — уже не файл выпуска.
+        assert_eq!(of(cpio(&[("app/out.toml", link, "/data/out.toml")]), Some(&base)), want([0; 32]));
+        // База известна только ссылкой, или шлюза нет.
+        let mut spec = Spec::default();
+        spec.add("manifest", manifest.to_vec());
+        spec.add("base", b"x".to_vec());
+        assert_eq!(gateway_section(&spec), None);
+        let mut spec = Spec::default();
+        spec.add("manifest", b"[program.a]\ncommand = [\"/bin/a\"]\nprofile = \"go\"\n".to_vec());
+        assert_eq!(gateway_section(&spec), None);
     }
 
     #[test]

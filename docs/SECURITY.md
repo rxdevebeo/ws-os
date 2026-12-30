@@ -53,7 +53,9 @@ different machines.
 - [ ] `outbound` by name and port, never `"*:443"` with `"dns:*"`. Calls to outside
       services go through the [outbound gateway](technical/EGRESS.md), which holds the
       keys and enforces limits.
-- [ ] `memory_mib` and `cpu_percent` for every program.
+- [ ] `memory_mib` and `cpu_percent` for every program. Without `cpu_percent` a captured
+      program can compute on almost the whole machine.
+- [ ] `outbound_kib_s`, `outbound_conns` and `response_kib_s`: without them there is no limit.
 - [ ] An own program for what needs other rights: an admin panel, image processing, the
       gateway for payments.
 - [ ] `code` when several applications share a machine.

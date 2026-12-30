@@ -616,6 +616,76 @@ pub fn rights(console: &Console, new: &wsos_manifest::Manifest) -> Option<Vec<St
     Some(running_manifest(console)?.rights_diff(new))
 }
 
+/// Наибольшая таблица сравнения правил ([`wsos_manifest::configs::diff`]).
+const DIFF_CELLS: usize = 4 << 20;
+
+/// Что выпуск меняет в файлах шлюза `wsos-out` против работающего на сервере:
+/// строки в духе [`rights`], у правил — с самой разницей. `read` — файл шлюза
+/// на сервере. Смена самой программы шлюза — не права: только в `notes`.
+fn gateway_changes(
+    m: &wsos_manifest::Manifest,
+    old: &[(String, [u8; 32])],
+    new: &[(String, Option<&[u8]>)],
+    read: impl Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<String>) {
+    use wsos_manifest::{configs, gateway};
+    let sums = bundle::gateway_sums(new);
+    let rules = gateway::rules(m);
+    let (mut lines, mut notes) = (Vec::new(), Vec::new());
+    for path in gateway::changed(old, &sums) {
+        let now = new.iter().find(|(p, _)| p == path).and_then(|(_, d)| *d);
+        if !rules.contains(&path) {
+            let line = format!("~ {path}: a file of {} changes", gateway::BINARY);
+            if path.ends_with(gateway::BINARY) { notes.push(line) } else { lines.push(line) }
+            continue;
+        }
+        let mut line = format!("~ {path}: the rules of {} change", gateway::BINARY);
+        let was = old.iter().any(|(p, s)| p == path && *s != configs::GONE).then(|| read(path));
+        match (was, now.map(String::from_utf8_lossy)) {
+            (None, _) => line.push_str(" (new)"),
+            (_, None) => line.push_str(" (removed)"),
+            (Some(None), _) => line.push_str(" (the server does not show the old ones)"),
+            (Some(Some(was)), Some(now)) => {
+                for l in configs::diff(&was, &now, DIFF_CELLS).lines() {
+                    line.push_str("\n      ");
+                    // Управляющие знаки файла терминалу не показываются.
+                    line.extend(l.chars().map(|c| if c.is_control() && c != '\t' { '?' } else { c }));
+                }
+            }
+        }
+        lines.push(line);
+    }
+    (lines, notes)
+}
+
+/// [`gateway_changes`] против сервера. Пусто и без слов, если шлюза в выпуске
+/// нет; сервер с прежним ядром правил не показывает — об этом строка.
+/// `whole` — слои выпуска все; иначе сверяются только найденные в них файлы.
+pub fn gateway_diff(
+    console: &Console,
+    m: &wsos_manifest::Manifest,
+    layers: &[&[u8]],
+    whole: bool,
+) -> Vec<String> {
+    let mut files = bundle::gateway_files(m, layers);
+    files.retain(|(_, d)| whole || d.is_some());
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let old = console.output(&["release", "gateway"]).ok();
+    let Some(mut old) = old.and_then(|t| wsos_manifest::configs::parse_section(t.as_bytes())) else {
+        note!("the server does not show the rules of its wsos-out (an older kernel or no answer): not compared");
+        return Vec::new();
+    };
+    old.retain(|(p, _)| whole || files.iter().any(|(f, _)| f == p));
+    let read = |path: &str| console.output(&["release", "gateway", path]).ok();
+    let (lines, notes) = gateway_changes(m, &old, &files, read);
+    for n in notes {
+        note!("{n}");
+    }
+    lines
+}
+
 /// Куда ssh пойдёт с этими параметрами (`ssh -G`).
 #[derive(Debug, PartialEq)]
 struct SshTarget {
@@ -726,7 +796,12 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
             ));
         }
     }
-    show_rights(host, d, old.map(|old| old.rights_diff(&new)).as_deref())?;
+    let base = bundle::base_archive(d.base)?;
+    let mut diff = old.map(|old| old.rights_diff(&new));
+    if let Some(diff) = &mut diff {
+        diff.extend(gateway_diff(&console, &new, &[&base.archive, &layer], true));
+    }
+    show_rights(host, d, diff.as_deref())?;
     fs::create_dir_all(&d.work).map_err(|e| format!("{}: {e}", d.work.display()))?;
     let img = d.work.join("release.img");
     for p in [
@@ -748,7 +823,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         spec.set_kernel(kernel)?;
     }
     spec.add("manifest", text.clone().into_bytes());
-    spec.set_base(bundle::base_archive(d.base)?);
+    spec.set_base(base);
     spec.add_components(&components);
     spec.add_needs(&text)?;
     let w = bundle::write(&img, spec)?;
@@ -1136,6 +1211,34 @@ mod tests {
 
     /// Имён столько же, сколько показывает `tar -tf` (длинные имена GNU и pax
     /// — одно имя); оборванный архив — ошибка, как у `tar`.
+    #[test]
+    fn changes_of_the_gateway_rules_are_shown() {
+        let m = wsos_manifest::Manifest::parse(
+            "[program.out]\ncommand = [\"/bin/wsos-out\", \"/app/out.toml\"]\nprofile = \"wsos\"\nlisten = [\"7001\"]\nenv = [\"OUT_CA_FILE=/app/ca.pem\"]\n",
+        )
+        .unwrap();
+        let files = |elf: &'static str, rules: Option<&'static str>, ca: &'static str| {
+            vec![
+                ("/bin/wsos-out".to_string(), Some(elf.as_bytes())),
+                ("/app/out.toml".to_string(), rules.map(str::as_bytes)),
+                ("/app/ca.pem".to_string(), Some(ca.as_bytes())),
+            ]
+        };
+        let old = bundle::gateway_sums(&files("elf", Some("a = 1\nb = 2\n"), "ca"));
+        let was = |_: &str| Some("a = 1\nb = 2\n".to_string());
+        let of = |new: &[(String, Option<&[u8]>)]| gateway_changes(&m, &old, new, was);
+        assert_eq!(of(&files("elf", Some("a = 1\nb = 2\n"), "ca")), (vec![], vec![]));
+        let (lines, notes) = of(&files("elf", Some("a = 1\nb = 3\x1b[2J\n"), "ca"));
+        assert!(notes.is_empty() && lines.len() == 1, "{lines:?}");
+        assert!(lines[0].starts_with("~ /app/out.toml: the rules of wsos-out change\n"), "{lines:?}");
+        assert!(lines[0].contains("-b = 2") && lines[0].contains("+b = 3?[2J"), "{lines:?}");
+        assert!(of(&files("elf", None, "ca")).0[0].ends_with("(removed)"));
+        // Корни доверия — тоже права, новая сборка шлюза — нет.
+        assert_eq!(of(&files("elf", Some("a = 1\nb = 2\n"), "x")).0, ["~ /app/ca.pem: a file of wsos-out changes"]);
+        let (lines, notes) = of(&files("new", Some("a = 1\nb = 2\n"), "ca"));
+        assert!(lines.is_empty() && notes.len() == 1);
+    }
+
     #[test]
     fn tar_names_like_tar_tf() {
         let d = std::env::temp_dir().join(format!("wsos-cli-tar-{}", std::process::id()));

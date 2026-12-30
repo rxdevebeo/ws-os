@@ -48,7 +48,7 @@ seal = true
 
 [program.acme]
 command = ["/bin/wsos-acme"]
-profile = "bun"
+profile = "wsos"
 port = 3900
 acme = true
 memory_mib = 64
@@ -116,8 +116,9 @@ the code. `WSOS_INSTANCE` is the number of the instance.
 ### Profile
 
 `profile` names the set of system calls of the runtime: `bun`, `node`, `python`,
-`php`, `ruby`, `go`, `cgo`, `native`, `frankenphp`, `mariadb` or `tls`. A call
-outside it kills the process with code 159. While a release is on trial such a
+`php`, `ruby`, `go`, `cgo`, `native`, `frankenphp`, `mariadb`, `tls` or `wsos`. The last
+two are for the programs of WS-OS: `tls` for `wsos-tls`, `wsos` for `wsos-out` and
+`wsos-acme`. They allow no executable memory. A call outside it kills the process with code 159. While a release is on trial such a
 call only fails and is logged, and the release waits for your decision.
 
 `unrestricted` turns the protection off. Use it only to find out what a new
@@ -208,13 +209,13 @@ that. `cpu_percent` is for a hard cap.
 ## Rights in a review
 
 ```bash
-wsos rights HOST --manifest wsos.toml
+wsos rights HOST --manifest wsos.toml --app .
 ```
 
 prints only the changes: `+` wider, `-` narrower, `~` other. `wsos deploy` shows
-the same before it signs, and asks if rights grow. The rules file of the
-[outbound gateway](technical/EGRESS.md) is not part of this list: review it in
-the ordinary code diff.
+the same before it signs, and asks if rights grow. With `--app` the list also has the
+changed lines of the rules file of the [outbound gateway](technical/EGRESS.md)
+(`out.toml`).
 
 ## Growing a manifest
 

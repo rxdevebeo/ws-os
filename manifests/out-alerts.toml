@@ -15,7 +15,7 @@ fds = 64
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
-profile = "bun"
+profile = "wsos"
 notify = true
 memory_mib = 64
 secrets = ["hook_url", "ca", "log_key"]

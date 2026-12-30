@@ -28,7 +28,7 @@ outbound = ["127.0.0.1:7001"]        # the gateway port only
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
-profile = "bun"
+profile = "wsos"
 listen = ["7001"]
 notify = true                        # kernel log and owner commands
 memory_mib = 64
@@ -130,8 +130,10 @@ per_day = 1000
 ```
 
 The file is part of the application and is signed with the release, so a
-captured program cannot change it. `wsos rights` **does not show** edits to this
-file: review them in the ordinary code diff. An unknown key is a startup error,
+captured program cannot change it. `wsos deploy` and `wsos rights HOST --manifest
+wsos.toml --app .` show the changed lines, `--same-rights` refuses them, and a release
+of the [code-only key](../DEPLOY.md#what-a-code-only-key-cannot-change) cannot change
+them. `ssh HOST release gateway /app/out.toml` prints the rules in effect. An unknown key is a startup error,
 so a typo in a limit does not remove the limit. The file is named as a command
 argument, not in a variable, so a new release restarts the gateway.
 

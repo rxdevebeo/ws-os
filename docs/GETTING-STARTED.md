@@ -51,7 +51,9 @@ $WSOS/tools/wsos init
 
 `init` asks for the runtime, domain, database, outside services and memory, and
 writes `wsos.toml`, the [manifest](MANIFEST.md). It never changes files that
-exist. In an empty directory it adds a small application that answers.
+exist. In an empty directory it adds a small application that answers. The manifest
+turns on the volume and the [signed journal](MONITORING.md#the-signed-journal); before the
+first deployment [fill in `ssh_allow`](INSTALL.md#the-first-application).
 
 Without questions:
 

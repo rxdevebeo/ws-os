@@ -34,6 +34,8 @@ pub struct Ramdisk {
     pub needs: Option<&'static [u8]>,
     /// Состав выпуска (`wsos_manifest::components`).
     pub components: Option<&'static [u8]>,
+    /// Суммы файлов шлюза `wsos-out` (`wsos_manifest::gateway`).
+    pub gateway: Option<&'static [u8]>,
     /// Отпечаток содержимого контейнера (SHA-256 разделов, hex; `boot.rs`).
     pub id: Option<&'static [u8]>,
     /// Слой базы (архив cpio за контейнером), проверенный по ссылке.
@@ -65,6 +67,7 @@ impl Ramdisk {
             kernel_ref: None,
             needs: None,
             components: None,
+            gateway: None,
             id: None,
             base: None,
             base_error: None,
@@ -154,6 +157,9 @@ pub fn sections(addr: u64, len: u64) -> Ramdisk {
             }
             wsos_manifest::components::SECTION => {
                 out.components = Some(&bytes[off as usize..(off + size) as usize]);
+            }
+            wsos_manifest::gateway::SECTION => {
+                out.gateway = Some(&bytes[off as usize..(off + size) as usize]);
             }
             BASE_TIMES => out.base_times = &bytes[off as usize..(off + size) as usize],
             "base" | wsos_manifest::configs::SECTION => {}

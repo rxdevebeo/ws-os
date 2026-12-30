@@ -78,7 +78,7 @@ kernel_heap_kib = 49152
 
 [program.acme]
 command = ["/bin/wsos-acme"]
-profile = "bun"
+profile = "wsos"
 port = 3900
 acme = true
 outbound = ["dns", "acme-staging-v02.api.letsencrypt.org:443"]

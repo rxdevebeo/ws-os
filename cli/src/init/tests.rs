@@ -63,7 +63,7 @@ fn every_choice_is_a_valid_manifest() {
                     };
                     run(&o, None).unwrap_or_else(|e| panic!("{name} {database} {domain}: {e}"));
                     let m = s.manifest();
-                    assert!(m.volume);
+                    assert!(m.volume && m.audit);
                     let app = m.programs.iter().find(|p| p.process.name == "app");
                     assert_eq!(app.is_some(), *scenario != Scenario::Static);
                     if let Some(p) = app {
@@ -79,6 +79,23 @@ fn every_choice_is_a_valid_manifest() {
         }
     }
     assert_eq!(seen, 2 + 4 * (3 + 2 + 3 + 2 + 2 + 1));
+}
+
+/// Первая выкатка заменяет `install.toml` из docs/INSTALL.md: журнал остаётся
+/// включённым, а `ssh_allow` ждёт сети владельца и, раскрытый, годен как есть.
+#[test]
+fn the_first_deployment_keeps_the_settings_of_the_image() {
+    let image = Manifest::parse("volume = true\naudit = true\n").unwrap();
+    let s = Scratch::new();
+    run(&options(&s), None).unwrap();
+    let m = s.manifest();
+    let lost = image.rights_diff(&m);
+    assert!(!lost.iter().any(|l| l.contains("audit")), "{lost:?}");
+    assert!(m.ssh_allow.is_empty());
+    let text = s.read("wsos.toml");
+    let filled = text.replace("\n# ssh_allow", "\nssh_allow");
+    assert_ne!(text, filled);
+    assert_eq!(Manifest::parse(&filled).unwrap().ssh_allow.len(), 1);
 }
 
 /// HTTPS — только через шлюз; программе достаются остальные адреса.

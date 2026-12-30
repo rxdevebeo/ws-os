@@ -29,7 +29,7 @@ Windows without WSL2 it is [`tools\wsos.cmd`](GETTING-STARTED.md#windows).
 | Command | What it does | More |
 | --- | --- | --- |
 | `wsos deploy` | Builds, signs, uploads and starts a release | [Deploying](DEPLOY.md) |
-| `wsos rights` | How a manifest changes the rights | [Manifest](MANIFEST.md#rights-in-a-review) |
+| `wsos rights` | How a manifest and the rules of `wsos-out` change the rights | [Manifest](MANIFEST.md#rights-in-a-review) |
 | `wsos confirm`, `wsos rollback` | Keep a release, or return to the previous one | [Deploying](DEPLOY.md#trial-confirmation-rollback) |
 | `wsos update` | The same release on a new base | [Deploying](DEPLOY.md#updating-the-system) |
 | `wsos audit` | Known vulnerabilities in what runs | [Monitoring](MONITORING.md#known-vulnerabilities) |

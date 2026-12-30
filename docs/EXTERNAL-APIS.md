@@ -27,7 +27,7 @@ outbound = ["127.0.0.1:7001"]        # the gateway only
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
-profile = "bun"
+profile = "wsos"
 listen = ["7001"]
 memory_mib = 64
 secrets = ["telegram_token", "discord_token"]
@@ -35,7 +35,12 @@ outbound = ["dns", "api.telegram.org:443", "discord.com:443"]
 ```
 
 The rules are in `out.toml`, next to the application code. They are signed with
-the release, so the application cannot change them.
+the release, so the application cannot change them. A deployment shows their changed
+lines before it signs, and a [code-only key](DEPLOY.md#what-a-code-only-key-cannot-change)
+cannot change them.
+
+With `profile = "wsos"` the gateway gets no executable memory. `profile = "bun"` from
+older manifests also works, but allows it: change the line.
 
 ## Where the service expects its key
 

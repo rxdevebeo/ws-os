@@ -8,6 +8,9 @@
 #     загружается; отзыв переживает перезагрузку;
 #   - ключ только для кода (release/code.pub): те же права — принят и
 #     работает, другой манифест — отказ с перечнем, отзыв — отдельно;
+#   - правила шлюза wsos-out и сам он: ключу кода — отказ, рабочему — строка
+#     в ответе; выпуск, чей раздел gateway лжёт о файлах, не запускается ни на
+#     ходу, ни после перезагрузки;
 #   - то же при загрузке: на диск выпусков записал другой образ, у которого
 #     ключ кода — рабочий; слот не загружен, работает образ;
 #   - то же со своим ядром в выпуске и испорченным томом, где лежит список
@@ -69,6 +72,17 @@ profile = "unrestricted"
 restart = false
 EOF
 done
+# Шлюз исходящего HTTP: вместо него hello, важны только имя и файлы.
+cat >>"$work/v2.toml" <<EOF
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "unrestricted"
+restart = false
+EOF
+mkdir -p "$work/rel/app"
+cp "$hello" "$work/rel/bin/wsos-out"
+echo "limit = 1" >"$work/rel/app/out.toml"
 wsos_bundle "$work/v2.img" --rootfs "$work/rel" --manifest "$work/v2.toml" >/dev/null
 wsos_bundle "$work/v3.img" --rootfs "$work/rel" --manifest "$work/v3.toml" >/dev/null
 sign() { # sign КЛЮЧ ФАЙЛ → ФАЙЛ.КЛЮЧ.sig
@@ -83,15 +97,25 @@ sign release "$work/v2.img"
 sign release "$work/v3.img"
 sign spare "$work/v3.img"
 # Тот же манифест, что у v2, но другие файлы; и v3 — с другой программой.
-mkdir -p "$work/code/bin"
-cp "$hello" "$work/code/bin/hello"
+mkdir -p "$work/code"
+cp -r "$work/rel/bin" "$work/rel/app" "$work/code/"
 echo new >"$work/code/marker"
 wsos_bundle "$work/code.img" --rootfs "$work/code" --manifest "$work/v2.toml" >/dev/null
 sed 's/^restart = false/&\nmemory_mib = 2000/' "$work/v2.toml" >"$work/wider.toml"
 wsos_bundle "$work/wider.img" --rootfs "$work/code" --manifest "$work/wider.toml" >/dev/null
 sed '1i release_epoch = 7' "$work/v2.toml" >"$work/epoch.toml"
 wsos_bundle "$work/epoch.img" --rootfs "$work/code" --manifest "$work/epoch.toml" >/dev/null
-for name in v3 code wider epoch; do sign code "$work/$name.img"; done
+# Те же правила словами раздела, но не на деле: правлен готовый контейнер.
+LC_ALL=C sed 's/limit = 1$/limit = 9/' "$work/code.img" >"$work/lie.img"
+cmp -s "$work/code.img" "$work/lie.img" && fail "lie.img не отличается от code.img"
+cp -r "$work/code" "$work/looser"
+echo "limit = 9" >"$work/looser/app/out.toml"
+wsos_bundle "$work/rules.img" --rootfs "$work/looser" --manifest "$work/v2.toml" >/dev/null
+cp "$work/code/app/out.toml" "$work/looser/app/out.toml"
+echo >>"$work/looser/bin/wsos-out"
+wsos_bundle "$work/gate.img" --rootfs "$work/looser" --manifest "$work/v2.toml" >/dev/null
+for name in v3 code wider epoch lie rules gate; do sign code "$work/$name.img"; done
+sign release "$work/rules.img"
 
 export ROOTFS=$work/rootfs SECRETS=$secrets MANIFEST=$work/factory.toml MEMORY=1G TIMEOUT=300 RELEASE_DISK=$releases DATA_DISK=$work/data.img
 console() {
@@ -147,6 +171,31 @@ refused() { # refused ИМЯ ЧТО-В-ОТВЕТЕ: ключ кода не за
 refused v3 "+ program v3"
 refused wider "memory_mib v2"
 refused epoch "~ release_epoch: None -> Some(7)"
+refused rules "the files or rules of wsos-out change: /app/out.toml"
+refused gate "the files or rules of wsos-out change: /bin/wsos-out"
+[[ $(console release gateway /app/out.toml </dev/null) == "limit = 1" ]] || fail "release gateway не показал правил"
+grep -q "^$(sha256sum "$work/rel/app/out.toml" | cut -d' ' -f1) /app/out.toml$" <<<"$(console release gateway </dev/null)" ||
+    fail "release gateway: $(console release gateway </dev/null)"
+# То же до подписи: wsos показывает строки правил, --same-rights отказывает.
+mkdir -p "$work/newapp"
+echo "limit = 9" >"$work/newapp/out.toml"
+cli() {
+    WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 \
+        timeout 120 "$WSOS_TARGET_DIR/host/release/wsos" "$@" 2>&1 </dev/null
+}
+out=$(cli rights wsos@127.0.0.1 --manifest "$work/v2.toml" --app "$work/newapp") || fail "wsos rights: $out"
+grep -q "^~ /app/out.toml: the rules of wsos-out change$" <<<"$out" && grep -q "^ *-limit = 1$" <<<"$out" &&
+    grep -q "^ *+limit = 9$" <<<"$out" || fail "wsos rights не показал правил: $out"
+grep -q "/bin/wsos-out" <<<"$out" && fail "wsos rights без базы судит о самом шлюзе: $out"
+out=$(cli rights wsos@127.0.0.1 --manifest "$work/v2.toml" --app "$work/code/app") || fail "wsos rights: $out"
+[[ $out == "rights: the same" ]] || fail "wsos rights, правила те же: $out"
+out=$(cli deploy wsos@127.0.0.1 --untested --manifest "$work/v2.toml" --base "$work/rel" --app "$work/newapp" \
+    --key "$keys/release" --no-reboot --same-rights --work "$work/deploy") && fail "--same-rights: новые правила выкачены: $out"
+grep -q -- "--same-rights: not signed" <<<"$out" && grep -q "+limit = 9" <<<"$out" || fail "--same-rights, правила: $out"
+echo "ok   wsos rights и deploy показывают строки правил wsos-out, --same-rights отказывает"
+store rules release || fail "новые правила рабочим ключом: $out"
+grep -q "~ the files or rules of wsos-out change: /app/out.toml" <<<"$out" || fail "смена правил не названа: $out"
+echo "ok   правила и файл шлюза wsos-out: ключу кода — отказ, рабочему — строка в ответе"
 store code code || fail "выпуск ключом кода: $out"
 grep -q "rights change" <<<"$out" && fail "у выпуска ключом кода изменились права: $out"
 reboot
@@ -154,6 +203,21 @@ wait_log "release: slot B: release .*trial boot 1 of 2 .*signature ok" 30 || fai
 runs v2 || fail "программа выпуска, подписанного ключом кода, не запущена"
 out=$(console release confirm </dev/null) || fail "release confirm после ключа кода: $out"
 echo "ok   ключ только для кода: тот же манифест — принят и работает, другая программа, бюджет и эпоха — отказ"
+
+# Раздел gateway называет прежние правила, а в выпуске другие.
+why="the files or rules of wsos-out change: /app/out.toml"
+store lie code || fail "release set lie: $out"
+out=$(console release live </dev/null) && fail "выпуск с чужими правилами запущен на ходу: $out"
+grep -q "$why" <<<"$out" || fail "release live, чужие правила: $out"
+store lie code || fail "release set lie: $out"
+WSOS_EXPECT_ERROR=$why reboot
+wait_log "apps: ERROR: $why: no programs started" 60 || fail "чужие правила после перезагрузки: $(grep -a 'release\|apps' "$log")"
+grep -aq "user: \(v2\|out\)\[" "$log" && fail "запущена программа выпуска с чужими правилами"
+out=$(console release cancel </dev/null) || fail "release cancel lie: $out"
+reboot
+wait_log "release: slot B: release .*signature ok" 30 || fail "после отмены работает не слот B: $(grep -a 'release' "$log")"
+runs v2 || fail "после отмены программа не запущена"
+echo "ok   выпуск, чей раздел gateway не сходится с файлами, не запускается"
 
 # Диск выпусков переписан мимо release set этого сервера. Копии дисков: дальше
 # тест идёт с прежних.

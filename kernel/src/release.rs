@@ -1052,6 +1052,7 @@ pub fn choose(
                     kernel_ref: r.kernel_ref,
                     needs: r.needs,
                     components: r.components,
+                    gateway: r.gateway,
                 };
                 st.running = Some((slot, trial));
                 st.running_sha256 = Some(sha256);
@@ -1431,11 +1432,24 @@ pub struct Staged {
     pub manifest: Option<crate::apps::Parsed>,
     /// Состав выпуска: копия, чтобы ответ консоли не держал его кадры.
     pub components: Option<alloc::sync::Arc<[u8]>>,
+    /// Подписан ключом только для кода.
+    only_code: bool,
+    /// Раздел с суммами файлов шлюза, в кадрах выпуска.
+    gateway: Option<&'static [u8]>,
     base: u64,
     pages: u64,
 }
 
 impl Staged {
+    /// Почему файлы поколения `generation` (этого выпуска) не те, что
+    /// сверил `release set`.
+    pub async fn gateway_refusal(&self, generation: u32, m: &wsos_manifest::Manifest) -> Option<String> {
+        if !self.only_code {
+            return None;
+        }
+        policy::gateway_differs(self.gateway, &policy::gateway_files(generation, m).await)
+    }
+
     /// Кадры назад. Вызывающий гарантирует, что срезов `layers` больше нет
     /// ни в дереве, ни в отображениях процессов.
     pub fn free(self) {
@@ -1478,11 +1492,13 @@ pub async fn stage() -> Result<Staged, Refusal> {
     let only_code = key.keys.only_code(&sig.0.key);
     let r = stage_in(&mut dev, &sig, only_code, start, base, pages, app_len).await;
     match r {
-        Ok((layers, sha256, manifest)) if want.is_none_or(|w| w == sha256) => Ok(Staged {
+        Ok((layers, sha256, manifest, gateway)) if want.is_none_or(|w| w == sha256) => Ok(Staged {
             slot,
             components: layers.components.map(alloc::sync::Arc::from),
             layers,
             manifest,
+            only_code,
+            gateway,
             id: String::from(rel::short(&full_id)),
             full_id,
             sha256,
@@ -1591,6 +1607,7 @@ async fn stage_in(
         crate::bundle::Layers,
         [u8; 32],
         Option<crate::apps::Parsed>,
+        Option<&'static [u8]>,
     ),
     Refusal,
 > {
@@ -1633,7 +1650,7 @@ async fn stage_in(
         }
     }
     r.rootfs.ok_or("no rootfs in the release")?;
-    Ok((r.layers(), sha256, manifest))
+    Ok((r.layers(), sha256, manifest, r.gateway))
 }
 
 /// Выпуск из слота работает с подмены на ходу (`swap.rs`): как пробная
@@ -2905,6 +2922,7 @@ impl Writer {
                 "kernel.ref" => "kernel.ref",
                 wsos_manifest::needs::SECTION => wsos_manifest::needs::SECTION,
                 wsos_manifest::configs::SECTION => wsos_manifest::configs::SECTION,
+                wsos_manifest::gateway::SECTION => wsos_manifest::gateway::SECTION,
                 wsos_manifest::components::SECTION
                     if s.len > wsos_manifest::components::MAX_SECTION =>
                 {
@@ -2923,6 +2941,7 @@ impl Writer {
             let most = match name {
                 "manifest" => MAX_MANIFEST,
                 wsos_manifest::configs::SECTION => wsos_manifest::configs::MAX_SECTION,
+                wsos_manifest::gateway::SECTION => wsos_manifest::gateway::MAX_SECTION,
                 _ => bnd::MAX_BASE_REF,
             };
             if s.len > most {
@@ -3247,6 +3266,7 @@ pub async fn set_held(
     let fit = Fit::of(manifest.as_ref(), kernel.is_some());
     // Ключ только для кода: права и ядро меняет человек полным ключом.
     let only_code = key.keys.only_code(&sig.0.key);
+    let gateway = policy::gateway_change(manifest.as_ref(), w.section(wsos_manifest::gateway::SECTION)).await;
     if only_code {
         let running = RUNNING_PARTS.lock().0;
         let same = match &manifest {
@@ -3258,7 +3278,7 @@ pub async fn set_held(
             Ok(()) if kernel != running_kernel => {
                 Some(String::from("the kernel differs from the running one"))
             }
-            Ok(()) => None,
+            Ok(()) => gateway.as_ref().err().cloned(),
         };
         if let Some(why) = why {
             let short = why.replace("\n  ", "; ");
@@ -3271,7 +3291,7 @@ pub async fn set_held(
     // Загрузка узнает принятое по записи на томе.
     if only_code && !fit.as_image && !crate::volume::mounted() {
         return Err(Code::BadRelease.with(
-            "signed by the code-only key (release/code.pub), but the manifest or the kernel is not the one of the image, and without a data volume this server cannot remember that it accepted the release\na person signs it with the working key: the release is not stored",
+            "signed by the code-only key (release/code.pub), but the manifest or the kernel is not the one of the image, or it has wsos-out, and without a data volume this server cannot remember that it accepted the release\na person signs it with the working key: the release is not stored",
         ));
     }
     // Правки конфигов с консоли, которых новый выпуск не знает.
@@ -3282,7 +3302,10 @@ pub async fn set_held(
     crate::configs::fits(&configs)?;
     // Что новый манифест меняет в правах — в ответ и журнал (аудит
     // 2026-12-14, п. 3.4: раньше `release set` молчал).
-    let rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));
+    let mut rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));
+    if let Err(why) = &gateway {
+        let _ = write!(rights, "\n  ~ {why}");
+    }
     // Границы — в заголовок: откат к этому выпуску потом проверяется заранее.
     let floors = floors_of(manifest.as_ref(), os_epoch);
     // Откуда база: прислана следом, уже в конце слота или есть в памяти.

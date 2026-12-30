@@ -176,7 +176,7 @@
 //!
 //! [program.out]
 //! command = ["/bin/wsos-out", "/app/out.toml"] # шлюз исходящего HTTP
-//! profile = "bun"
+//! profile = "wsos"
 //! notify = true                     # читает весь лог (/run/wsos/log)
 //! secrets = ["alerts_url"]
 //! outbound = ["dns", "hooks.example.com:443"]
@@ -246,6 +246,7 @@ pub mod envset;
 pub mod fields;
 pub mod files;
 pub mod firstboot;
+pub mod gateway;
 pub mod json;
 pub mod hardware;
 pub mod keys;

@@ -10,7 +10,7 @@ to get the data back.
 | For | Small databases, settings, sessions | Uploads, media, reports | Databases and other changing files larger than memory | Temporary files |
 | Where it lives | In memory, written to the data volume | On its own disk | On its own disk | In memory |
 | Size | Up to a quarter of the machine's memory, together with `/tmp` | The disk | The disk, 128 MiB to 4 TiB | See `/data` |
-| Writing | Anything | A whole file from beginning to end, then read-only | Anything except shared `mmap` | Anything |
+| Writing | Anything | A whole file from beginning to end, then read-only | Anything except `mmap`; the `-shm` file of SQLite works | Anything |
 | Turned on by | `volume = true` | `files = true` | `db = true` | always there |
 | Snapshots | Yes | No | No | No |
 | Copies | `wsos backup` | `ssh HOST files export` | `ssh HOST db export` | none |
@@ -555,5 +555,5 @@ A snapshot of the disk is like a power cut at that moment: safe. A server with a
 notices that its volume is an older copy and asks for the
 [spare vault key](SECRETS.md#tpm). A machine
 returned from a snapshot **with memory** notices it where the hypervisor tells it
-(VMGENID), changes its random numbers and reboots. Never run two clones with one
+(VMGENID, understood only on QEMU and KVM), changes its random numbers and reboots. Never run two clones with one
 address and one disk.

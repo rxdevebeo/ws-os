@@ -68,7 +68,7 @@ seal = true
 
 [program.acme]
 command = ["/bin/wsos-acme"]
-profile = "bun"
+profile = "wsos"
 port = 3900
 acme = true
 outbound = ["dns", "acme-staging-v02.api.letsencrypt.org:443"]
@@ -660,7 +660,7 @@ fn rejects_server_mistakes() {
         ),
         (
             format!(
-                "{ok}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"bun\"\nport = 3900\nacme = true\n"
+                "{ok}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"wsos\"\nport = 3900\nacme = true\n"
             ),
             (
                 0,
@@ -669,7 +669,7 @@ fn rejects_server_mistakes() {
         ),
         (
             format!(
-                "{app}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"bun\"\nacme = true\n"
+                "{app}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"wsos\"\nacme = true\n"
             ),
             (
                 5,

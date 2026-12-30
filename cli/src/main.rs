@@ -204,8 +204,8 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       session) without a refused syscall: on the server that is a killed
       process. --untested deploys without it.
       Before signing it shows what the manifest changes in the rights of
-      programs (outbound, ports, profile, seal_keep, budgets) against the
-      running release, and in a terminal asks if they grow. --same-rights:
+      programs (outbound, ports, profile, seal_keep, budgets) and the
+      app in the rules of wsos-out (out.toml) against the running release, and in a terminal asks if they grow. --same-rights:
       refuse any such change (for CI and agents).
       Native npm modules (.node) without a build for the libc of the base
       stop the deployment; --skip-native-check: deploy them anyway (unused
@@ -235,8 +235,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       previous release returns. A base with an older package is
       refused (--allow-older). tools/wsos update builds the base when --base is
       missing. Packages of the application are updated with wsos deploy
-  wsos rights HOST|OLD.toml --manifest M.toml
-      only the changes of rights: + wider, - narrower, ~ other
+  wsos rights HOST|OLD.toml --manifest M.toml [--app DIR]
+      only the changes of rights: + wider, - narrower, ~ other. --app DIR (with
+      HOST): also the changes of the rules of wsos-out (out.toml) in it
   wsos status HOST [--json]            slots, what runs, programs; --json: summary for
                                        scripts (health, problems with codes)
   wsos top HOST [--interval 2] [--once]  live screen: CPU and memory of each program
@@ -516,7 +517,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 "untested",
             ],
         )?),
-        "rights" => rights(&Args::parse(rest, &["manifest"])?),
+        "rights" => rights(&Args::parse(rest, &["manifest", "app"])?),
         "dev" if rest.first().is_some_and(|r| r == "test") => dev_test(&Args::parse_with(
             &rest[1..],
             &[
@@ -1279,10 +1280,19 @@ fn rights(a: &Args) -> Result<(), Failure> {
     let new = read(path)?;
     let old = a.one("HOST or the old manifest")?;
     let diff = if Path::new(old).is_file() {
+        if a.flag("app").is_some() {
+            return Err(usage("rights: --app needs HOST, not a file: the rules are compared with the running ones"));
+        }
         read(old)?.rights_diff(&new)
     } else {
-        console::rights(&console::Console::new(old), &new)
-            .ok_or_else(|| format!("{old} does not show its manifest"))?
+        let console = console::Console::new(old);
+        let mut diff = console::rights(&console, &new)
+            .ok_or_else(|| format!("{old} does not show its manifest"))?;
+        if let Some(app) = a.flag("app") {
+            let layer = bundle::app_layer(Path::new(app), &new)?;
+            diff.extend(console::gateway_diff(&console, &new, &[&layer], false));
+        }
+        diff
     };
     if diff.is_empty() {
         println!("rights: the same");

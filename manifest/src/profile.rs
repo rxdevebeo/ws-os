@@ -814,6 +814,26 @@ pub const TLS_STARTUP_ONLY: &[&str] = &[
     "epoll_create1",
 ];
 
+/// Что программам WS-OS `wsos-out` и `wsos-acme` нужно сверх [`TLS`]: потоки и
+/// свои файлы на томе. Список — по трассе самих программ и их тестов на Linux
+/// (`userland/tls-rs`, 30 декабря 2026); исполняемой памяти они не создают.
+pub const WSOS: &[&str] = &[
+    "clone",
+    "clone3",
+    "fsync",
+    "fdatasync",
+    "getdents64",
+    "mkdir",
+    "rename",
+    "unlink",
+    "unlinkat",
+    "rmdir",
+];
+
+/// Вызовы профиля `wsos`, которые запечатывание снимает. Остальное из
+/// [`TLS_STARTUP_ONLY`] нужно каждому новому потоку и каждому запросу DNS.
+pub const WSOS_STARTUP_ONLY: &[&str] = &["arch_prctl", "set_tid_address", "listen"];
+
 /// Вызовы профиля `python` — CPython 3.12 под glibc (`tools/py-rootfs.sh`).
 /// Трасса на Linux: `tools/py-trace.sh` (потоки, `sqlite3`, `asyncio`,
 /// `http.server`), `tools/pylibs-trace.sh` (FastAPI на uvicorn с uvloop и
@@ -2396,10 +2416,11 @@ impl Profile {
     /// Профиль по имени из манифеста.
     pub fn named(name: &str, file_locks: bool) -> Option<Self> {
         match name {
-            "bun" | "tls" | "python" | "node" | "php" | "go" | "cgo" | "native" | "frankenphp" | "ruby"
+            "bun" | "tls" | "wsos" | "python" | "node" | "php" | "go" | "cgo" | "native" | "frankenphp" | "ruby"
             | "mariadb" => {
                 let (name, list, quiet) = match name {
                     "tls" => ("tls", TLS, &[][..]),
+                    "wsos" => ("wsos", TLS, &[][..]),
                     "python" => ("python", PYTHON, PYTHON_QUIET),
                     "node" => ("node", NODE, NODE_QUIET),
                     "php" => ("php", PHP, PHP_QUIET),
@@ -2412,7 +2433,9 @@ impl Profile {
                     _ => ("bun", BUN, BUN_QUIET),
                 };
                 let (mut allowed, mut quiet) = (bits(list), bits(quiet));
-                if name != "tls" {
+                if name == "wsos" {
+                    allowed.iter_mut().zip(bits(WSOS)).for_each(|(a, b)| *a |= b);
+                } else if name != "tls" {
                     for more in [bits(READ_HINTS), bits(WATCHES)] {
                         allowed.iter_mut().zip(more).for_each(|(a, b)| *a |= b);
                     }
@@ -2432,7 +2455,7 @@ impl Profile {
                     name,
                     allowed: Some(allowed),
                     file_locks,
-                    exec: !matches!(name, "tls" | "go" | "cgo" | "native"),
+                    exec: !matches!(name, "tls" | "wsos" | "go" | "cgo" | "native"),
                     exec_files: name == "cgo",
                     quiet,
                 })
@@ -2500,6 +2523,7 @@ impl Profile {
         match self.name {
             "bun" => BUN_STARTUP_ONLY,
             "tls" => TLS_STARTUP_ONLY,
+            "wsos" => WSOS_STARTUP_ONLY,
             "python" => PYTHON_STARTUP_ONLY,
             "node" => NODE_STARTUP_ONLY,
             "php" => PHP_STARTUP_ONLY,

@@ -1555,7 +1555,7 @@ tls = true
 
 [program.acme]
 command = [\"/bin/wsos-acme\"]
-profile = \"bun\"
+profile = \"wsos\"
 port = 3900
 acme = true
 

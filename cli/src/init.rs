@@ -251,7 +251,14 @@ impl Answers {
             "# Every key: wsos schema. Check this file: wsos check wsos.toml\n\
              \n\
              # Data, logs and releases live on the volume and survive restarts.\n\
-             volume = true\n",
+             volume = true\n\
+             # Signed journal of logins, commands and refusals. wsos dev makes the key itself;\n\
+             # a server takes audit/key of its image or ssh HOST audit rekey.\n\
+             audit = true\n\
+             # Networks that may reach the SSH console. Without the line: every address, also\n\
+             # when the image of the server had a list. Fill it in before the first deployment;\n\
+             # wsos dev also needs \"10.0.2.2/32\" in it.\n\
+             # ssh_allow = [\"203.0.113.0/24\"]\n",
         );
         if self.scenario != Scenario::Static {
             self.program(&mut t);
@@ -269,7 +276,7 @@ impl Answers {
                  # and with which key is in out.toml. The app itself never has the keys.\n\
                  [program.out]\n\
                  command = [\"/bin/wsos-out\", \"/app/out.toml\"]\n\
-                 profile = \"bun\"\n\
+                 profile = \"wsos\"\n\
                  listen = [\"{GATEWAY_PORT}\"]\n\
                  memory_mib = 64\n\
                  outbound = {}\n",
@@ -423,7 +430,7 @@ impl Answers {
                  # 443 open. wsos dev uses a certificate of its own and asks nobody.\n\
                  [program.acme]\n\
                  command = [\"/bin/wsos-acme\"]\n\
-                 profile = \"bun\"\n\
+                 profile = \"wsos\"\n\
                  port = 3900\n\
                  acme = true\n\
                  memory_mib = 64\n\

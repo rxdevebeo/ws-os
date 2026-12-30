@@ -39,6 +39,7 @@ fails, the previous version stays.
 | Live | Only through a reboot |
 | --- | --- |
 | Code, commands, profiles, `env`, `outbound`, budgets, `instances`, jobs | The base: another version of the runtime or its libraries |
+| Secrets that already have a value | A new secret in the manifest that has no value yet: reboot, then `secret set` |
 | New and removed programs, a new public port | The TLS terminator and `tls_port`; a removed public port |
 | Sites, locations, certificates of new sites | The first site appears or the last one disappears |
 | Limits of the gateway, `ssh_allow`, `trusted_proxies`, signals | `volume`, network, `ntp`, `log_mib`, `access_log_mib`, `cache_mib`, `audit`, `rules_reset`, the first `files` or `db` |
@@ -116,7 +117,7 @@ machine. With more data use a compatible migration.
 | --- | --- | --- |
 | Working | `release/ed25519.pub` | You |
 | Spare | `release/spare.pub` | Offline, for the day the working one leaks |
-| Code only | `release/code.pub` | CI or an AI agent: accepted only if the manifest and the kernel are the same as the running ones |
+| Code only | `release/code.pub` | CI or an AI agent: accepted only if the manifest, the kernel and the [files of `wsos-out`](#what-a-code-only-key-cannot-change) are the same as the running ones |
 
 - `wsos` looks for the private key in `--key`, `WSOS_RELEASE_KEY`, then
   `~/.config/wsos/release/ed25519`.
@@ -126,10 +127,22 @@ machine. With more data use a compatible migration.
   then sign with the spare key: `WSOS_RELEASE_KEY=/path/to/spare wsos deploy …`. The
   leaked key can never be used again on this server.
 
+### What a code-only key cannot change
+
+- The manifest and the kernel.
+- The [outbound gateway](EXTERNAL-APIS.md): the program `wsos-out`, its rules
+  (`out.toml`) and files of the release named in its `OUT_*` variables. This works when
+  `command` of the program starts `wsos-out` directly, not through a script. A new base
+  with another build of `wsos-out` therefore also needs the working key.
+
+`wsos` writes the SHA-256 of these files into the release. `release set` compares them
+with the running ones, and before the programs start the kernel compares them with the
+files themselves. A release built by an older `wsos` has no such list: the server refuses
+it if the manifest has `wsos-out`.
+
 A code-only key is not a review of the code: bad code gets all the rights that the
-program already has. Every file of the release except the manifest and the kernel is
-code: also a script of a `before` job and `out.toml` with the rules of the outbound
-gateway.
+program already has. Every other file of the release is code, also a script of a
+`before` job.
 
 The server remembers which releases of this key it accepted: in the TPM if there is one,
 otherwise only on the data disk. A release that it does not remember does not start: the

@@ -1393,6 +1393,7 @@ dependencies = [
  "wsos-elf",
  "wsos-manifest",
  "wsos-tar",
+ "wsos-tmpfs",
  "wsos-vault",
 ]
 

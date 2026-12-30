@@ -459,6 +459,13 @@ pub async fn apply_held(
             crate::release::cancel_note()
         )));
     }
+    if let Some(why) = staged.gateway_refusal(generation, target).await {
+        crate::fs::remove_generation(generation).await;
+        staged.free();
+        crate::release::staged_failed().await;
+        crate::audit::record("release", &alloc::format!("refused: code-only key: {why}"));
+        return Err(Code::BadRelease.with(alloc::format!("{why}\n{}", crate::release::cancel_note())));
+    }
     let alone = exclusive || crate::migrate::exclusive_in(target);
     if alone
         && crate::migrate::has_jobs(target)

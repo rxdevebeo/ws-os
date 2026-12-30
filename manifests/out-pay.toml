@@ -21,7 +21,7 @@ port = 3100
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
-profile = "bun"
+profile = "wsos"
 listen = ["7001"]
 memory_mib = 64
 secrets = ["pay_key", "account_key", "aws_key", "client_pem", "provider_ca"]

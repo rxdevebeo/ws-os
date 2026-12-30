@@ -111,6 +111,9 @@ audit = true
 ssh_allow = ["203.0.113.0/24"]        # your network; leave the line out to allow all
 ```
 
+The first deployment replaces this manifest with `wsos.toml` of the application. Repeat
+these lines there: see [The first application](#the-first-application).
+
 On a machine with a TPM decide now whether to
 [encrypt the disks](SECRETS.md#encrypted-disks): the first boot formats them, and later
 only blank ones can become encrypted.
@@ -279,7 +282,8 @@ powershell -ExecutionPolicy Bypass -File tools\wsos-vm.ps1
 ```
 
 The site answers at `http://127.0.0.1:8080/` and the console at port 2222. For
-development `wsos dev` is better.
+development `wsos dev` is better. This is a test build with an HTTP server in the
+kernel: do not put it on a server.
 
 ## The first login
 
@@ -308,22 +312,28 @@ volume.
 
 ## The first application
 
-1. From the project, through a reboot, because sites and TLS appear for the first
+1. Compare the top of `wsos.toml` with `install.toml`: the new manifest replaces the
+   old one as a whole. `wsos init` writes `volume` and `audit`, and `ssh_allow` as a
+   comment, because it does not know your network. Fill it in, and add `tpm`, `encrypt`,
+   `ssh_keys` and `[network]` if `install.toml` has them. Without `ssh_allow` the console
+   opens to every address. The deployment prints `~ ssh_allow` or
+   `~ audit journal is turned off` if something was lost.
+2. From the project, through a reboot, because sites and TLS appear for the first
    time:
 
    ```bash
    wsos deploy HOST --manifest wsos.toml --app .
    ```
 
-2. Send the secrets the manifest names. Programs wait for them:
+3. Send the secrets the manifest names. Programs wait for them:
 
    ```bash
    ssh HOST secret set app db_password < password.txt
    ```
 
-3. Point DNS to the server. Certificates arrive by themselves within minutes:
+4. Point DNS to the server. Certificates arrive by themselves within minutes:
    `ssh HOST tls`.
-4. Check and confirm:
+5. Check and confirm:
 
    ```bash
    wsos status HOST

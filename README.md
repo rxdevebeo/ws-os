@@ -10,7 +10,7 @@ binary, or Java and C# compiled ahead of time) run in ring 3 on a layer
 compatible with Linux system calls.
 
 **Your application may be hacked one day. WS-OS leaves the attacker little to use:**
-no shell, no connections outside the manifest, no changes to code, a fixed CPU budget.
+no shell, no connections outside the manifest, no changes to code, a CPU budget you can cap.
 
 [Site](https://ws-os.org/en/) · [Try it](#quick-start) ·
 [Documentation](docs/README.md) · [What it does not protect against](#what-it-does-not-protect-against)
@@ -83,8 +83,10 @@ buy, configure and keep in step:
   is also its security policy. There are no separate firewall, sandbox and
   monitoring configurations to keep in agreement.
 - **Safe defaults need no expertise.** System call profiles for each runtime,
-  outbound restrictions, budgets, read-only code and the signed journal work
-  without tuning.
+  no outbound connections, memory budgets and read-only code work without tuning.
+  `wsos init` also turns on `seal` for your program and the signed journal. Hard caps
+  on CPU and traffic, `noexec` and the list of addresses for SSH are yours to set:
+  [the checklist](docs/SECURITY.md#a-narrow-manifest).
 - **A capture costs the attacker more than the owner.** When nobody watches the
   server around the clock, a captured program still cannot earn, spread or
   stay, and the owner meets the attack with a short list of console commands:
@@ -152,7 +154,7 @@ change of rights is never silent.
 | Change | Procedure |
 | --- | --- |
 | Code, manifest, rights | A signed release: written to a spare slot, tried, confirmed or rolled back automatically. Old releases with known vulnerabilities cannot come back (`release_epoch`) |
-| Data format | A migration job with a volume snapshot taken before it; code and data roll back together |
+| Data format | A migration job with a snapshot of `/data` taken before it; until the release is confirmed, code and `/data` can go back together. `/db` and `/files` have no snapshot ([details](docs/DEPLOY.md#migrations)) |
 | Ordinary settings | `env set` from the console, applied on restart. Variables that load code or change trust (`LD_*`, `NODE_OPTIONS`, proxies, roots) are set only by the release |
 | Config files of applications | Only the files that the manifest names, with `wsos config edit` or `config set`: checked by the application's own command, then applied on restart; the previous file returns if the program does not come up. The program itself cannot write them |
 | Secrets | `secret set` over SSH; they never enter the image if the machine has a TPM |
@@ -169,8 +171,9 @@ Each procedure is recorded in the signed journal.
 - **HTTP is parsed in ring 3.** The web gateway, TLS termination and the SSH
   protocol each run as separate processes with narrow profiles. The TLS
   terminator has 62 system calls and no executable memory; each SSH connection
-  gets its own process with six calls and no files or network. The kernel parses
-  no client protocols except TCP/IP.
+  gets its own process with six calls and no files or network. The kernel of a server
+  parses no client protocols except TCP/IP; only test builds (`PROFILE=dev`,
+  `tools/vm-image.sh`) have a small HTTP server in the kernel, on port 8080.
 - **Gateway limits.** Per-address limits, SYN cookies, overload protection and
   address decisions (`bans`) apply before a request reaches a program.
 - **Programs are filtered by system call.** Each runtime has a profile built from
@@ -179,7 +182,10 @@ Each procedure is recorded in the signed journal.
   it needs while running.
 - **No new processes.** `fork`, `execve`, `ptrace` and `io_uring` are in no
   profile. Several processes are instances and jobs declared in the manifest.
-- **Memory protection.** W^X for programs, SMEP, SMAP and UMIP, a randomized
+- **Memory protection.** No new executable memory for programs with the profiles `go`,
+  `native`, `tls` and `wsos`, and only files of the release as code with `cgo`. Runtimes with a
+  JIT (Bun, Node.js, PHP) and Python, Ruby and MariaDB may have memory that is writable
+  and executable at once. SMEP, SMAP and UMIP, a randomized
   kernel address on every boot, and speculative-execution mitigations chosen per
   CPU. On the measured servers they cost 1–3 % or less.
 
@@ -187,12 +193,12 @@ Each procedure is recorded in the signed journal.
 
 | What an attacker wants | What stops it |
 | --- | --- |
-| Mining, long computations | A CPU budget shared by all instances, threads and generations of the program; a restart does not refill it. The kernel and system programs keep a reserve |
-| A proxy, scanner, botnet node | No outbound connections except the addresses in the manifest; DNS answers only names from those rules; limits on connections and bytes per program |
+| Mining, long computations | A CPU budget shared by all instances, threads and generations of the program; a restart does not refill it. The kernel and system programs keep a reserve. Without `cpu_percent` the budget is almost the whole machine: set it for a hard cap |
+| A proxy, scanner, botnet node | No outbound connections except the addresses in the manifest; DNS answers only names from those rules; optional limits on connections and bytes per program |
 | Spam, payments, paid APIs | Outbound HTTP only through `wsos-out`: named channels, recipients, amounts and rates fixed in signed rules. The application holds no keys |
 | Keys and other programs' data | Private `/data` and `/tmp` per program; code of other programs is invisible (`code`); secrets are delivered only to the program named in the manifest |
 | Persistence | Release files are read-only; with `noexec` a library written by the program will not load; `/tmp` is cleared on restart |
-| Hosting its own content | Limits on response size and rate; quarantine replaces the program's answers with a maintenance page |
+| Hosting its own content | An optional limit on the response rate (`response_kib_s`); quarantine replaces the program's answers with a maintenance page |
 | Mass damage to data | Write quotas, snapshots and migration snapshots outside the program's control |
 | Taking down neighbours | Budgets for memory, kernel heap, threads, descriptors and disk; one program reaching its limit does not stop the others |
 
@@ -206,8 +212,9 @@ Each procedure is recorded in the signed journal.
   when one client keeps causing it in new places: honest programs do it too.
 - **Signed journal.** Boots, manifests, SSH logins and commands, restarts,
   refusals and address decisions form a hash chain whose key moves forward every
-  64 records or 10 minutes. Records that have left the machine cannot be
-  rewritten afterwards. Visitor addresses are stored only as salted HMACs.
+  64 records or 10 minutes. After `audit rekey` with a key that was never on the
+  server, records that have left the machine cannot be forged afterwards; the first
+  key, from the image, does not give this. Visitor addresses are stored only as salted HMACs.
 - **Tripwires in the kernel.** Every CPU regularly compares its control
   registers, IDT and GDT with a reference, and the kernel code and read-only data
   are re-hashed every few seconds. A mismatch ends in a crash report and a
@@ -228,8 +235,9 @@ Each procedure is recorded in the signed journal.
 - `noexec NAME` forbids running files the program wrote, from the console.
 - `release rollback --data` returns code and `/data` to the snapshot made before
   a migration; per-program data comes back from volume snapshots.
-- A cloned or snapshot-restored machine notices it (ACPI VMGENID), reseeds its
-  random number generator, closes the network and reboots.
+- On QEMU and KVM, a machine that was cloned or restored from a snapshot with memory
+  notices it (ACPI VMGENID), reseeds its random number generator, closes the network and
+  reboots. The kernel does not understand the VMGENID device of other hypervisors.
 
 ### Secrets and keys
 
@@ -242,16 +250,17 @@ Each procedure is recorded in the signed journal.
   an older copy of the volume locks the secrets until the owner enters the spare key.
 - **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
   touch per release. A code-only key for CI or an AI agent can change program
-  files but not the manifest or the kernel. Everything a program runs or reads
-  from the image is a program file: a script of a `before` job and the rules of
-  `wsos-out` (`out.toml`) too. A release can be bound to named
+  files but not the manifest, the kernel, or `wsos-out` and its rules (`out.toml`).
+  Everything else a program runs or reads from the release is a program file: a script
+  of a `before` job too. A release can be bound to named
   servers (`release_target`). The same rules apply when a release is stored and when
   it is booted, so a rewritten release disk alone does not get around them. A server
   with a TPM keeps the list of accepted code-only releases in it. Without a TPM the
   list is only on the data disk: whoever can rewrite both disks and also holds a
   code-only key can start their release.
-- **The console has no shell.** Login is by key only. Each key has rights, an
-  expiry, allowed addresses and hourly rate limits. A key can only propose an
+- **The console has no shell.** Login is by key only. A key can have limited rights, an
+  expiry and allowed addresses; such a key also has hourly rate limits, an administrator
+  key has none. A key can only propose an
   action it has no right to perform; another key confirms it. A stolen console
   key cannot open new outbound addresses for a captured program.
 
@@ -321,7 +330,8 @@ not start: Gitea needs the `git` program.
 
 The versions and the remarks for each application are on
 [ws-os.org](https://ws-os.org/en/development/#application-support).
-The recipes are in [`tools/apps/recipes/`](tools/apps/recipes).
+The recipes of the 116 applications of the full scenario are in
+[`tools/apps/recipes/`](tools/apps/recipes).
 
 ## Limits
 

@@ -193,7 +193,7 @@ volume = true
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
-profile = "bun"
+profile = "wsos"
 notify = true
 memory_mib = 64
 secrets = ["alerts_url"]
@@ -230,8 +230,13 @@ A machine that is dead sends nothing: watch `/.wsos/healthz` from outside too.
 
 `audit = true` and the image secret `audit/key` turn on a journal of boots, logins,
 commands, refusals, restarts and decisions. Every record is signed together with the
-previous one, and the key moves forward and is erased, so records that left the
-machine cannot be rewritten later, even by someone who controls it.
+previous one, and the key moves forward and is erased. `wsos init` writes `audit = true`;
+without a key the log says so and the journal stays off until `audit rekey`.
+
+**Replace the first key.** `audit/key` stays in the image, so whoever controls the
+machine can compute the keys of all past records from it. After `audit rekey` below the
+first key is not on the server, and records that left the machine cannot be forged
+later, even by someone who controls it.
 
 Commands that change something are always recorded. Commands that only read are
 recorded up to 60 a minute and refused ones up to 20; the rest are counted in one record,

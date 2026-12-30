@@ -6,7 +6,8 @@
 //!
 //! - выпуск назначен этому серверу (`release_target`);
 //! - `profile = "unrestricted"` приносит только образ;
-//! - ключ только для кода (`release/code.pub`) не меняет прав и ядра;
+//! - ключ только для кода (`release/code.pub`) не меняет прав, ядра и файлов
+//!   шлюза `wsos-out` ([`gateway_change`]);
 //! - ядро выпуска не старее записанной на томе эпохи безопасности;
 //! - ядро выпуска не подписано ключом, отозванным на томе ([`REVOKED_FILE`]).
 //!
@@ -34,7 +35,10 @@ use crate::sync::IrqMutex;
 use crate::volume::Early;
 use alloc::string::String;
 use alloc::vec::Vec;
-use wsos_manifest::Manifest;
+use sha2::Digest as _;
+use wsos_manifest::commands::{Code, Refusal};
+use wsos_manifest::configs::{self, Sha};
+use wsos_manifest::{Manifest, gateway};
 
 /// SHA-256 принятых выпусков, подписанных ключом только для кода, по одному в
 /// строке. Остаются записи о том, что лежит в слотах.
@@ -154,9 +158,10 @@ fn unrestricted(m: &Manifest) -> Option<&str> {
     all.find(|p| p.profile.is_unrestricted()).map(|p| p.name.as_str())
 }
 
-/// Повторяет ли выпуск образ: тот же манифест и ядро образа.
+/// Повторяет ли выпуск образ: тот же манифест и ядро образа. Выпуск со шлюзом
+/// `wsos-out` может отличаться его правилами: о нём решает `release set`.
 pub(super) fn as_image(m: &Manifest, own_kernel: bool) -> bool {
-    !own_kernel && wsos_manifest::rights::code_only(*IMAGE.lock(), m).is_ok()
+    !own_kernel && gateway::paths(m).is_empty() && wsos_manifest::rights::code_only(*IMAGE.lock(), m).is_ok()
 }
 
 /// Выпуск, прочитанный из слота.
@@ -315,6 +320,138 @@ pub(super) async fn accept(sha256: [u8; 32]) -> Result<(), String> {
     Ok(())
 }
 
+/// Раздел `gateway` выпуска, с которым ядро загрузилось.
+static GATEWAY: IrqMutex<Option<&'static [u8]>> = IrqMutex::new("release gateway", None);
+
+pub fn set_running_gateway(section: Option<&'static [u8]>) {
+    *GATEWAY.lock() = section;
+}
+
+/// Сколько байт файла хешируется под замком дерева: доли миллисекунды.
+const SLICE: usize = 128 * 1024;
+
+/// Кусок файла выпуска под хеш; `false` — дальше ничего. Файлом выпуска не
+/// считается то, чего в нём нет: том, секреты, созданное программой.
+fn hash_slice(generation: u32, path: &str, at: &mut usize, h: &mut sha2::Sha256) -> Option<bool> {
+    // Срез живёт, пока поколение в дереве: наружу он не выходит.
+    crate::fs::with(generation, |t| match t.lookup("/", path, true) {
+        Ok((_, node)) => match node.kind {
+            wsos_tmpfs::Kind::File(data) => {
+                let end = data.len().min(*at + SLICE);
+                h.update(data.get(*at..end)?);
+                *at = end;
+                Some(end < data.len())
+            }
+            _ => None,
+        },
+        Err(_) => None,
+    })
+    .ok()
+    .flatten()
+}
+
+/// Суммы файлов шлюза ([`gateway::paths`]) в поколении.
+pub(super) async fn gateway_files(generation: u32, m: &Manifest) -> Vec<(String, Sha)> {
+    let mut out = Vec::new();
+    for path in gateway::paths(m) {
+        let (mut at, mut h) = (0, sha2::Sha256::new());
+        let sha = loop {
+            match hash_slice(generation, path, &mut at, &mut h) {
+                Some(true) => crate::user::yield_now().await,
+                Some(false) => break h.finalize().into(),
+                None => break configs::GONE,
+            }
+        };
+        out.push((String::from(path), sha));
+    }
+    out
+}
+
+/// Чем раздел выпуска расходится с файлами `have`. Без шлюза раздел не нужен.
+pub(super) fn gateway_differs(section: Option<&[u8]>, have: &[(String, Sha)]) -> Option<String> {
+    if have.is_empty() {
+        return None;
+    }
+    let Some(named) = section.and_then(configs::parse_section) else {
+        return Some(String::from(
+            "the release does not list the files of wsos-out: build it with a newer wsos",
+        ));
+    };
+    let changed = gateway::changed(have, &named);
+    (!changed.is_empty()).then(|| {
+        alloc::format!("the files or rules of wsos-out change: {}", changed.join(", "))
+    })
+}
+
+/// Меняет ли записываемый выпуск с манифестом `m` файлы шлюза против
+/// работающих. С другим манифестом сравниваются пути обоих.
+pub(super) async fn gateway_change(m: Option<&Manifest>, section: Option<&[u8]>) -> Result<(), String> {
+    let running = crate::apps::get();
+    let mut have = match running {
+        Some(r) => gateway_files(crate::apps::live(), r).await,
+        None => Vec::new(),
+    };
+    // Шлюз появился или исчез: это видно по манифесту.
+    if have.is_empty() || m.is_none_or(|m| gateway::paths(m).is_empty()) {
+        have.clear();
+    }
+    gateway_differs(section, &have).map_or(Ok(()), Err)
+}
+
+/// `release gateway [ПУТЬ]`: суммы файлов работающего шлюза или один из них.
+pub async fn gateway_text(path: Option<&str>) -> Result<String, Refusal> {
+    let m = crate::apps::get().ok_or_else(|| Code::NotFound.with("there is no manifest"))?;
+    let Some(path) = path else {
+        return Ok(configs::section(&gateway_files(crate::apps::live(), m).await));
+    };
+    // Только правила: сама программа — не текст.
+    if !gateway::rules(m).contains(&path) {
+        return Err(Code::NotFound.with("not a rules file of wsos-out: release gateway lists them"));
+    }
+    crate::fs::with(crate::apps::live(), |t| match t.lookup("/", path, true) {
+        Ok((_, node)) => match node.kind {
+            wsos_tmpfs::Kind::File(data) if data.len() <= MAX_RULES => {
+                Some(String::from_utf8_lossy(data).into_owned())
+            }
+            _ => None,
+        },
+        Err(_) => None,
+    })
+    .ok()
+    .flatten()
+    .ok_or_else(|| Code::NotFound.with("the file is not in the release or is too long to show"))
+}
+
+/// Наибольшие правила, которые показывает консоль.
+const MAX_RULES: usize = 256 * 1024;
+
+/// Файлы шлюза в загруженном выпуске ключа кода — те, что назвал его раздел.
+/// Считается один раз: файлы выпуска не меняются. Раздела нет — выпуск принят
+/// ядром, которое его ещё не требовало.
+fn gateway_refusal_at_boot() -> Option<String> {
+    static DONE: IrqMutex<Option<Option<String>>> = IrqMutex::new("release gateway checked", None);
+    if let Some(done) = DONE.lock().clone() {
+        return done;
+    }
+    let section = (*GATEWAY.lock())?;
+    let m = parse(RUNNING_PARTS.lock().0)?;
+    let mut have = Vec::new();
+    for path in gateway::paths(&m) {
+        let (mut at, mut h) = (0, sha2::Sha256::new());
+        let sha = loop {
+            match hash_slice(0, path, &mut at, &mut h) {
+                Some(true) => {}
+                Some(false) => break h.finalize().into(),
+                None => break configs::GONE,
+            }
+        };
+        have.push((String::from(path), sha));
+    }
+    let why = gateway_differs(Some(section), &have);
+    *DONE.lock() = Some(why.clone());
+    why
+}
+
 /// Почему программам работающего выпуска нельзя запускаться: последняя
 /// проверка, том уже смонтирован и ключ его файлов известен.
 pub fn refusal() -> Option<String> {
@@ -349,4 +486,5 @@ pub fn refusal() -> Option<String> {
         }
         crate::chain::chosen().is_some()
     })
+    .or_else(|| only_code.then(gateway_refusal_at_boot).flatten())
 }
