@@ -53,10 +53,11 @@ pub enum Ibrs {
     Enhanced,
     /// `EFER.AIBRSE` (AMD Zen 4 и новее).
     Automatic,
-    /// Регистра не нужно: косвенные переходы ядра идут через заглушку,
-    /// адрес которой берётся со стека возвратов, а не у предсказателя
-    /// (Intel до Skylake). IBRS там замедляет всё ядро: на Haswell с ним
-    /// 19,7 тысячи запросов в секунду, с заглушками — 23,3.
+    /// Косвенные переходы ядра идут через заглушку, адрес которой берётся со
+    /// стека возвратов, а не у предсказателя. Intel до Skylake этого довольно, а
+    /// IBRS замедляет всё ядро: на Haswell с ним 19,7 тысячи запросов в секунду,
+    /// с заглушками — 23,3. Остальным — когда регистра IBRS нет: Azure не отдаёт
+    /// его гостю, и Linux там делает то же.
     Retpoline,
 }
 
@@ -112,6 +113,12 @@ pub fn plan(c: &Cpu) -> Plan {
         Ibrs::Retpoline
     } else if intel && bit(c.leaf7_edx, 26) || !intel && bit(c.ext8_ebx, 14) {
         Ibrs::OnEntry
+    } else if c.retpoline {
+        // У AMD возвраты — отдельно, ниже.
+        if intel {
+            gaps.push("a program can steer returns of the kernel when the return stack is empty (Retbleed)");
+        }
+        Ibrs::Retpoline
     } else {
         gaps.push("branch prediction of the kernel is not isolated from programs (Spectre v2)");
         Ibrs::None

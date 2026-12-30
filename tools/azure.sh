@@ -14,6 +14,9 @@
 #
 # Нужен Azure CLI (`az login`). Всё создаётся в группе AZURE_GROUP (по умолчанию wsos-test)
 # в регионе AZURE_LOCATION (westeurope) и стоит денег, пока существует: после серии — down.
+# Проверка восстановления сети — сборка с WSOS_NETVSC_FAULT_TEST=1: карта ломается каждые
+# 30 с, а netvsc_resets и netvsc_recovered в /metrics растут вместе; со значением dead карта
+# не поднимается, и машина перезагружается через WSOS_NIC_DOWN_S секунд.
 # Пробной подписке B1s закрыта; 30 декабря 2026 прошло AZURE_LOCATION=swedencentral и
 # `run Standard_B2ts_v2`. Доступные размеры: az vm list-skus -l РЕГИОН --size Standard_B --all.
 # Машина — без Trusted Launch (Secure Boot не пустит неподписанный загрузчик) и без
@@ -141,7 +144,7 @@ down)
     rm -f "$dir/image" "$dir/storage" "$dir/ip" "$dir/ssh_key" "$dir/ssh_key.pub" "$dir/known_hosts"
     ;;
 *)
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

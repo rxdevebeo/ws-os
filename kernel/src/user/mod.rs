@@ -2712,7 +2712,7 @@ fn handle_trap(vector: u8, pid: u32, rip: u64) -> bool {
     // NMI — не исключение программы: продолжить её (на время профиля это выборка).
     if vector == 2 {
         // Упавшее ядро останавливает и CPU 0, занятый программой.
-        crate::smp::bsp_halted();
+        crate::smp::halt_if_asked();
         if crate::crash::nmi_on_bsp() {
             return false;
         }

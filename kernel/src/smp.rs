@@ -504,6 +504,7 @@ unsafe extern "C" {
     static wsos_ap_tr_entry: u8;
     static wsos_ap_tr_count: u8;
     static wsos_ap_tr_max: u8;
+    static wsos_ap_tr_again: u8;
     static wsos_ap_tr_stacks: u8;
 }
 
@@ -516,6 +517,7 @@ global_asm!(
 .global wsos_ap_tramp_start
 .global wsos_ap_tramp_end
 .global wsos_ap_tr_long
+.global wsos_ap_tr_again
 .global wsos_ap_tr_gdt
 .global wsos_ap_tr_gdtr
 .global wsos_ap_tr_far
@@ -572,6 +574,22 @@ wsos_ap_tr_long:
     cli
     hlt
     jmp 3b
+// Ядро, которое остановило прежнее ядро системы (`chain.rs`): уже в 64-битном
+// режиме. Прерывания запрещены, NMI закрыты до первого `iretq`.
+wsos_ap_tr_again:
+    mov rax, qword ptr [rip + wsos_ap_tr_cr3]
+    mov cr3, rax
+    lgdt [rip + wsos_ap_tr_gdtr]
+    // FS, GS и теневой GS — нули, как после INIT.
+    xor eax, eax
+    xor edx, edx
+    mov ecx, 0xC0000100
+    wrmsr
+    inc ecx
+    wrmsr
+    inc ecx
+    wrmsr
+    jmp wsos_ap_tr_long
 .balign 8
 wsos_ap_tr_gdt:
     .quad 0
@@ -579,7 +597,7 @@ wsos_ap_tr_gdt:
     .quad 0x00CF92000000FFFF
 wsos_ap_tr_gdtr:
     .short 23
-    .long 0
+    .quad 0
 wsos_ap_tr_far:
     .long 0
     .short 0x08
@@ -603,33 +621,84 @@ fn sym(s: &u8) -> usize {
     s as *const u8 as usize
 }
 
-/// Останавливает остальные ядра навсегда: управление получает другое ядро
-/// системы (`chain.rs`), оно запустит их заново.
-pub fn stop_others() {
-    if STARTED.load(Ordering::Relaxed) {
-        let me = apic::id();
-        let others: Option<alloc::vec::Vec<u32>> =
-            crate::acpi::cpus().map(|ids| ids.into_iter().filter(|&id| id != me).collect());
-        apic::stop_others(others.as_deref());
-    }
+/// Где остановленные ядра ждут, когда память достанется другому ядру системы:
+/// таблица страниц, код (`chain.rs`) и физический адрес его страницы. В её конце —
+/// [`Mailbox`].
+pub struct Park {
+    pub root: u64,
+    pub code: u64,
+    pub page: u64,
 }
 
-/// То же при сбое ядра: без кучи и замков.
+/// Как новое ядро системы забирает остановленные ядра.
+#[repr(C)]
+struct Mailbox {
+    /// Физический адрес, с которого продолжать, ниже 1 МиБ; 0 — ждать.
+    entry: AtomicU64,
+    /// Ответили все ядра, которые работали: запускать их INIT не нужно.
+    all: AtomicU64,
+}
+
+pub const MAILBOX: u64 = PAGE - size_of::<Mailbox>() as u64;
+
+fn mailbox(page: u64) -> &'static Mailbox {
+    // SAFETY: страница кода ожидания навсегда занята (`chain.rs`), отображена по
+    // смещению, её конец обнулён и выровнен.
+    unsafe { &*((memory::phys_to_virt(page) + MAILBOX) as *const Mailbox) }
+}
+
+/// Останавливает остальные ядра навсегда: управление получает другое ядро
+/// системы (`chain.rs`), оно заберёт их через [`Mailbox`]. `false` — ответили не
+/// все.
+///
+/// INIT для этого не годится: на Hyper-V с процессором Intel (Azure) работавшее
+/// ядро шло после него дальше по коду и таблицам прежнего ядра системы, а их
+/// память была уже занята. Поэтому ядра останавливаются сами, из обработчика
+/// NMI. INIT получают только те, кто не работал или не ответил.
+pub fn stop_others(park: &Park) -> bool {
+    let mut asked = 0;
+    if STARTED.load(Ordering::Relaxed) {
+        PARK_ROOT.store(park.root, Ordering::Relaxed);
+        PARK_CODE.store(park.code, Ordering::Relaxed);
+        asked = ask_to_halt();
+        let until = time::uptime_us() + 1_000_000;
+        while HALTED.load(Ordering::Acquire) < asked && time::uptime_us() < until {
+            core::hint::spin_loop();
+        }
+    }
+    let all = HALTED.load(Ordering::Acquire) >= asked;
+    let online = |id: u32| CPUS.iter().any(|c| c.online() && c.apic_id.load(Ordering::Relaxed) == id);
+    let me = apic::id();
+    match crate::acpi::cpus() {
+        Some(ids) => {
+            let rest: alloc::vec::Vec<u32> =
+                ids.into_iter().filter(|&id| id != me && !(all && online(id))).collect();
+            if !rest.is_empty() {
+                apic::stop_others(Some(&rest));
+            }
+        }
+        None if !all => apic::stop_others(None),
+        None => {}
+    }
+    mailbox(park.page).all.store((all && asked > 0).into(), Ordering::Release);
+    all
+}
+
+/// То же при сбое ядра: без кучи и замков, ответа не ждёт.
 ///
 /// INIT — только прикладным ядрам. Загрузочное (CPU 0) после INIT не ждёт
 /// SIPI, а выполняет прошивку: она остановила бы упавшее ядро до его сброса,
 /// и машина загрузилась бы без аппаратного сброса, с работающими
-/// устройствами. Его останавливает NMI ([`bsp_halted`]).
+/// устройствами. Его останавливает только NMI ([`halt_if_asked`]).
 pub fn halt_others() {
     if !STARTED.load(Ordering::Relaxed) {
         return;
     }
+    ask_to_halt();
     if cpu_now() == 0 {
         apic::stop_others(None);
         return;
     }
-    HALT_BSP.store(true, Ordering::Release);
-    nmi_bsp();
     let (me, bsp) = (apic::id(), BSP_APIC.load(Ordering::Relaxed));
     for cpu in &CPUS {
         let id = cpu.apic_id.load(Ordering::Relaxed);
@@ -639,17 +708,49 @@ pub fn halt_others() {
     }
 }
 
-/// CPU 0 больше не нужен: машину сбрасывает упавшее ядро.
-static HALT_BSP: AtomicBool = AtomicBool::new(false);
+/// Ядро, которое останавливает остальные, плюс один; 0 — работают все.
+static HALTER: AtomicU32 = AtomicU32::new(0);
+/// Сколько ядер остановилось.
+static HALTED: AtomicU32 = AtomicU32::new(0);
+static PARK_ROOT: AtomicU64 = AtomicU64::new(0);
+static PARK_CODE: AtomicU64 = AtomicU64::new(0);
 
-/// Из обработчика NMI: на CPU 0 после [`halt_others`] другого ядра не
-/// возвращается.
-pub fn bsp_halted() {
-    if HALT_BSP.load(Ordering::Acquire) && cpu_now() == 0 {
-        x86_64::instructions::interrupts::disable();
-        loop {
-            x86_64::instructions::hlt();
+/// Просит остальные ядра остановиться; возврат — скольких.
+fn ask_to_halt() -> u32 {
+    HALTER.store(u32::from(cpu_now()) + 1, Ordering::Release);
+    let (me, bsp) = (apic::id(), BSP_APIC.load(Ordering::Relaxed));
+    let mut asked = 0;
+    let mut ask = |id: u32| {
+        if id != me {
+            apic::send_nmi(id);
+            asked += 1;
         }
+    };
+    ask(bsp);
+    for cpu in CPUS.iter().filter(|cpu| cpu.online()) {
+        ask(cpu.apic_id.load(Ordering::Relaxed));
+    }
+    asked
+}
+
+/// Из обработчика NMI: если другое ядро просило остановиться, не возвращается.
+pub fn halt_if_asked() {
+    let halter = HALTER.load(Ordering::Acquire);
+    if halter == 0 || halter == u32::from(cpu_now()) + 1 {
+        return;
+    }
+    x86_64::instructions::interrupts::disable();
+    apic::timer_stop();
+    apic::eoi_all();
+    let (root, code) = (PARK_ROOT.load(Ordering::Relaxed), PARK_CODE.load(Ordering::Relaxed));
+    HALTED.fetch_add(1, Ordering::Release);
+    if code != 0 {
+        // SAFETY: код отображён сам на себя и в действующей таблице, и в `root`
+        // (`chain.rs`); стека и памяти ему не нужно.
+        unsafe { core::arch::asm!("jmp {}", in(reg) code, in("rax") root, options(noreturn)) };
+    }
+    loop {
+        x86_64::instructions::hlt();
     }
 }
 
@@ -709,6 +810,7 @@ pub fn start() {
                 off(&wsos_ap_tr_count),
                 off(&wsos_ap_tr_max),
                 off(&wsos_ap_tr_stacks),
+                off(&wsos_ap_tr_again),
             ],
         )
     };
@@ -722,6 +824,7 @@ pub fn start() {
         o_count,
         o_max,
         o_stacks,
+        o_again,
     ] = off;
     let len = end - start;
     assert!(len as u64 <= PAGE, "AP trampoline is larger than a page");
@@ -789,7 +892,11 @@ pub fn start() {
     if let Some(t) = &targets {
         log!("smp", "starting {} CPUs listed in ACPI MADT", t.len());
     }
-    apic::start_others((low >> 12) as u8, targets.as_deref());
+    match crate::chain::parked().map(mailbox).filter(|m| m.all.load(Ordering::Acquire) != 0) {
+        // Ядра ждут там, где их оставило прежнее ядро системы ([`stop_others`]).
+        Some(mailbox) => mailbox.entry.store(low + o_again as u64, Ordering::Release),
+        None => apic::start_others((low >> 12) as u8, targets.as_deref()),
+    }
     // Ждём, пока все пришедшие отметятся и 50 мс никто новый не придёт; не дольше секунды.
     let (mut seen, mut changed) = (0, time::uptime_us());
     loop {

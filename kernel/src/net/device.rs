@@ -215,6 +215,8 @@ pub struct NetDevice {
 impl NetDevice {
     /// Карта сети `link` (`None` — основная); `mtu` — MTU сети, если он
     /// меньше MTU карты.
+    // Размер карты зависит от собранных драйверов: с одними она велика для стека.
+    #[allow(clippy::boxed_local)]
     pub fn new(nic: Box<Nic>, link: Option<usize>, mtu: Option<u16>) -> Self {
         let max_frame = ETH_HEADER + mtu.map_or(nic.mtu(), |m| nic.mtu().min(m.into()));
         let rx_len = buffer_len(nic.mtu());

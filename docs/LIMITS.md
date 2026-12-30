@@ -73,9 +73,15 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 - x86-64, BIOS or UEFI; a TPM 2.0 is optional.
 - Disks: virtio, NVMe, SATA (AHCI), SCSI of clouds. NVMe disks must be
   [named in the image](INSTALL.md#nvme-disks).
+- Azure (`Standard_B2ts_v2` with Intel and `Standard_D2as_v5` with AMD) hides IBRS and
+  IBPB from its machines, and Linux there does not get them either. The kernel protects its
+  own jumps with retpolines, as Linux does, but one program can influence the branch
+  prediction of another (Spectre v2). Do not put programs that must not trust each other on
+  one such machine. `ssh HOST boot` lists what the processor of your machine does not cover.
 - Network: virtio, AWS ENA, Google gVNIC, Intel e1000, e1000e and igb. On Azure
-  only the ordinary network works, without accelerated networking; it has not been
-  tested under load.
+  only the ordinary network and SCSI disks work: no accelerated networking and no sizes
+  that offer only NVMe (`v6`, `v7`). Linux also gets the accelerated card there: on
+  `Standard_D2s_v5` it answered up to about twice as many requests per second.
 
 ## Versions
 

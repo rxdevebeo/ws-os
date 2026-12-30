@@ -16,7 +16,7 @@ their messages in Russian.
 | Hetzner Cloud | [`tools/hetzner.sh`](#hetzner-cloud) through the rescue system | Works |
 | Any provider with ordinary Linux and SSH | [`tools/vps-deploy.sh`](#another-provider) over the running Linux | Tested in QEMU; needs virtio, DHCP or a static IPv4 |
 | AWS (Nitro), Google Cloud | [An own image](#aws-and-google-cloud) | Works |
-| Azure | [An own image](#aws-and-google-cloud) | Runs on `Standard_B2ts_v2` and `Standard_D2s_v5`, also with the virtual TPM; no load tests yet |
+| Azure | [An own image](#aws-and-google-cloud) | Works on `Standard_B2ts_v2`, `Standard_D2s_v5` and `Standard_D2as_v5`, also with the virtual TPM. Sizes with SCSI disks only: [limits](LIMITS.md#hardware) |
 | VMware Workstation, VirtualBox | [`tools/vm-image.sh`](#a-virtual-machine-on-your-computer) | Works |
 | Kubernetes | [A virtual machine of KubeVirt](KUBERNETES.md) | Works on one node; moving between nodes not tested |
 

@@ -6,13 +6,21 @@
 //! вектором `KICK_VECTOR`: своего обработчика нет, оно только будит
 //! исполнитель, а тот опрашивает шину ([`poll`]) и каналы.
 //!
-//! Память, отданная хосту, назад не берётся: каналы живут до сброса машины
-//! или передачи управления другому ядру ([`stop`]).
+//! Память, отданная хосту, ядру не возвращается: каналы живут до сброса машины
+//! или передачи управления другому ядру ([`stop`]). Сломанный канал сети
+//! или службы закрывается и открывается заново ([`Channel::close`]).
+//!
+//! Ответа хоста ждут без блокировки: сообщения разбирает [`poll`], а ждущий
+//! берёт своё из [`Bus::replies`]. При загрузке ждать негде — [`wait`].
 
 use crate::sync::IrqMutex;
 use crate::{apic, memory, time};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
 use wsos_hyperv::message::{
     self, CHANNELS, Contact, Incoming, Message, Negotiated, Negotiation, Offer, Open, SLOT, Slot,
 };
@@ -107,9 +115,14 @@ impl Shared {
     pub fn new(frames: u64) -> Option<Self> {
         let phys = memory::alloc_frames(frames)?;
         let shared = Self { phys, frames };
-        // SAFETY: кадры только что выделены и отображены по смещению.
-        unsafe { shared.at::<u8>(0).cast_mut().write_bytes(0, frames as usize * PAGE) };
+        shared.clear();
         Some(shared)
+    }
+
+    /// Обнуляет кадры, которых хост не видит.
+    fn clear(&self) {
+        // SAFETY: кадры отображены по смещению и принадлежат этой памяти.
+        unsafe { self.at::<u8>(0).cast_mut().write_bytes(0, self.frames as usize * PAGE) };
     }
 
     pub fn at<T>(&self, offset: usize) -> *const T {
@@ -140,6 +153,9 @@ const MESSAGES: usize = 0;
 const EVENTS: usize = 1;
 const INPUT: usize = 2;
 const MONITOR: u64 = 3;
+/// Устройств и ответов в памяти, не больше: их число выбирает хост.
+const OFFERS: usize = 256;
+const REPLIES: usize = 16;
 
 struct Bus {
     /// Страницы сообщений, событий, входа вызова и две страницы монитора.
@@ -147,6 +163,8 @@ struct Bus {
     connection: u32,
     /// Устройства, которых ещё никто не взял.
     offers: Vec<Offer>,
+    /// Ответы хоста, которых ещё никто не забрал ([`reply`]).
+    replies: VecDeque<Incoming>,
     next_gpadl: u32,
 }
 
@@ -168,6 +186,7 @@ impl Bus {
             pages,
             connection: message::CONTACT_CONNECTION,
             offers: Vec::new(),
+            replies: VecDeque::new(),
             next_gpadl: 1,
         })
     }
@@ -301,59 +320,101 @@ impl Bus {
                 _ => None,
             })?;
             match offer {
-                Some(offer) if offers.len() < 256 => offers.push(offer),
+                Some(offer) if offers.len() < OFFERS => offers.push(offer),
                 Some(_) => return Err("too many offers"),
                 None => return Ok(offers),
             }
         }
     }
 
-    /// Показывает память устройству канала `number`: номер памяти для хоста.
-    fn share(&mut self, number: u32, memory: &Shared) -> Result<u32, Failure> {
-        let gpadl = self.next_gpadl;
-        self.next_gpadl += 1;
-        let first = memory.phys / PAGE as u64;
-        let frames: Vec<u64> = (first..first + memory.frames).collect();
-        for message in message::gpadl_create(number, gpadl, &frames).ok_or("bad GPADL")? {
-            self.post(&message)?;
+    /// Сообщение хоста после загрузки.
+    fn take_in(&mut self, message: Incoming) {
+        match message {
+            Incoming::Offer(offer) => {
+                log!("vmbus", "new device on channel {}", offer.channel);
+                if self.offers.len() < OFFERS {
+                    self.offers.push(offer);
+                }
+            }
+            Incoming::Rescind { channel } => {
+                log!("vmbus", "channel {channel} is rescinded");
+                // Взятое устройство отпускает его драйвер.
+                let before = self.offers.len();
+                self.offers.retain(|o| o.channel != channel);
+                if self.offers.len() < before
+                    && let Err(e) = self.release(channel)
+                {
+                    log!("vmbus", "channel {channel}: {e}");
+                }
+            }
+            reply => {
+                if self.replies.len() == REPLIES {
+                    self.replies.pop_front();
+                }
+                self.replies.push_back(reply);
+            }
         }
-        let status = self.wait("no answer to the GPADL", |m| match m {
-            Incoming::GpadlCreated { gpadl: g, status, .. } if *g == gpadl => Some(*status),
-            _ => None,
-        })?;
-        if status != 0 {
-            return Err("GPADL rejected");
-        }
-        Ok(gpadl)
     }
 
-    /// Открывает канал: общая память, кольца по `frames` страниц (первая —
-    /// управляющая), прерывания — CPU 0.
-    fn open(&mut self, offer: &Offer, frames: u64) -> Result<Channel, Failure> {
-        let number = offer.channel;
-        let memory = Shared::new(2 * frames).ok_or("no memory")?;
-        let gpadl = self.share(number, &memory)?;
-        let (control, data) = memory.ring(0, frames);
-        let sender = Sender::new(control, data).ok_or("bad ring")?;
-        let (control, data) = memory.ring(frames, frames);
-        let receiver = Receiver::new(control, data).ok_or("bad ring")?;
-        let open = message::open(&Open {
-            channel: number,
-            request: number,
-            gpadl,
-            target_vp: read(VP_INDEX) as u32,
-            outgoing_frames: frames as u32,
-            user: &[],
-        });
-        self.post(&open.ok_or("bad request to open")?)?;
-        let status = self.wait("no answer to the request to open", |m| match m {
-            Incoming::Opened { channel, status, .. } if *channel == number => Some(*status),
-            _ => None,
-        })?;
-        if status != 0 {
-            return Err("the channel did not open");
+    /// Возвращает хосту номер отозванного канала: до этого устройство он снова
+    /// не предложит.
+    fn release(&self, channel: u32) -> Result<(), Failure> {
+        // Отметка снимается раньше: номер может достаться новому устройству.
+        RESCINDED[channel as usize / 64].fetch_and(!(1 << (channel % 64)), Ordering::SeqCst);
+        self.post(&message::release(channel))
+    }
+}
+
+fn post(message: &Message) -> Result<(), Failure> {
+    BUS.lock().as_ref().ok_or("no bus")?.post(message)
+}
+
+/// Уступка до следующего опроса задачи; задача исполнителя будит себя сама.
+pub async fn pause() {
+    let mut paused = false;
+    poll_fn(|cx| match core::mem::replace(&mut paused, true) {
+        true => Poll::Ready(()),
+        false => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
         }
-        Ok(Channel { sender, receiver, number, connection: offer.connection })
+    })
+    .await
+}
+
+/// Ждёт на месте, разбирая шину: при загрузке исполнителя ещё нет.
+pub fn wait<T>(work: impl Future<Output = T>) -> T {
+    let mut work = pin!(work);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
+            return done;
+        }
+        poll();
+        core::hint::spin_loop();
+    }
+}
+
+/// Ответ хоста, который узнает `pick`.
+async fn reply<T>(
+    what: Failure,
+    mut pick: impl FnMut(&Incoming) -> Option<T>,
+) -> Result<T, Failure> {
+    let until = time::uptime_us() + TIMEOUT_US;
+    loop {
+        {
+            let mut bus = BUS.lock();
+            let bus = bus.as_mut().ok_or("no bus")?;
+            let found = bus.replies.iter().enumerate().find_map(|(i, m)| Some((i, pick(m)?)));
+            if let Some((i, found)) = found {
+                bus.replies.remove(i);
+                return Ok(found);
+            }
+        }
+        if time::uptime_us() >= until {
+            return Err(what);
+        }
+        pause().await;
     }
 }
 
@@ -363,9 +424,117 @@ pub struct Channel {
     receiver: Receiver<'static>,
     number: u32,
     connection: u32,
+    /// Память колец.
+    pub memory: Shared,
+    /// Номера памяти, которую видит хост: колец и показанной [`Self::share`].
+    gpadls: Vec<u32>,
+    /// Просьба открыть ушла хосту.
+    opened: bool,
 }
 
 impl Channel {
+    /// Канал устройства с кольцами в `memory`, половина на направление. Хост эту
+    /// память не видит: ещё не показана или уже отдана ([`Self::close`]).
+    pub fn new(offer: &Offer, memory: Shared) -> Result<Self, Failure> {
+        let frames = memory.frames / 2;
+        memory.clear();
+        let (control, data) = memory.ring(0, frames);
+        let sender = Sender::new(control, data).ok_or("bad ring")?;
+        let (control, data) = memory.ring(frames, frames);
+        let receiver = Receiver::new(control, data).ok_or("bad ring")?;
+        let (number, connection) = (offer.channel, offer.connection);
+        Ok(Self { sender, receiver, number, connection, memory, gpadls: Vec::new(), opened: false })
+    }
+
+    /// Показывает хосту кольца и открывает канал; прерывания — CPU 0. После
+    /// ошибки память у хоста, пока не удастся [`Self::close`].
+    pub async fn open(&mut self) -> Result<(), Failure> {
+        let number = self.number;
+        let gpadl = self.share(&{ self.memory }).await?;
+        let open = message::open(&Open {
+            channel: number,
+            // Свой у каждой попытки: опоздавший ответ прежней не подойдёт.
+            request: gpadl,
+            gpadl,
+            target_vp: read(VP_INDEX) as u32,
+            outgoing_frames: (self.memory.frames / 2) as u32,
+            user: &[],
+        });
+        self.opened = true;
+        post(&open.ok_or("bad request to open")?)?;
+        let status = reply("no answer to the request to open", |m| match m {
+            Incoming::Opened { channel, request, status }
+                if (*channel, *request) == (number, gpadl) =>
+            {
+                Some(*status)
+            }
+            _ => None,
+        })
+        .await?;
+        if status != 0 {
+            return Err("the channel did not open");
+        }
+        Ok(())
+    }
+
+    /// Показывает устройству память: её номер для хоста.
+    pub async fn share(&mut self, memory: &Shared) -> Result<u32, Failure> {
+        let gpadl = {
+            let mut bus = BUS.lock();
+            let bus = bus.as_mut().ok_or("no bus")?;
+            let gpadl = bus.next_gpadl;
+            bus.next_gpadl += 1;
+            let first = memory.phys / PAGE as u64;
+            let frames: Vec<u64> = (first..first + memory.frames).collect();
+            let messages = message::gpadl_create(self.number, gpadl, &frames).ok_or("bad GPADL")?;
+            // До отправки: хост мог принять и то, на что не ответил.
+            self.gpadls.push(gpadl);
+            for message in messages {
+                bus.post(&message)?;
+            }
+            gpadl
+        };
+        let status = reply("no answer to the GPADL", |m| match m {
+            Incoming::GpadlCreated { gpadl: g, status, .. } if *g == gpadl => Some(*status),
+            _ => None,
+        })
+        .await?;
+        if status != 0 {
+            self.gpadls.retain(|g| *g != gpadl);
+            return Err("GPADL rejected");
+        }
+        Ok(gpadl)
+    }
+
+    /// Закрывает канал и забирает у хоста память колец и показанную
+    /// [`Self::share`]. `Ok(true)` — канал отозван: открыть его снова нельзя,
+    /// устройство хост предложит заново ([`offered`]). После ошибки память ещё у
+    /// хоста, вызов можно повторить.
+    pub async fn close(&mut self) -> Result<bool, Failure> {
+        if !active() {
+            return Err("no bus");
+        }
+        if self.gone() {
+            // Отозвав канал, хост сам забыл его память.
+            BUS.lock().as_ref().ok_or("no bus")?.release(self.number)?;
+            (self.opened, self.gpadls) = (false, Vec::new());
+            return Ok(true);
+        }
+        if self.opened {
+            post(&message::close(self.number))?;
+            self.opened = false;
+        }
+        while let Some(&gpadl) = self.gpadls.last() {
+            post(&message::gpadl_teardown(self.number, gpadl))?;
+            reply("the host keeps the memory of the channel", |m| {
+                matches!(m, Incoming::GpadlTornDown { gpadl: g } if *g == gpadl).then_some(())
+            })
+            .await?;
+            self.gpadls.pop();
+        }
+        Ok(false)
+    }
+
     /// Канала больше нет: его отозвал хост, или шина отключена ([`stop`]).
     pub fn gone(&self) -> bool {
         if !ACTIVE.load(Ordering::Acquire) {
@@ -406,12 +575,6 @@ impl Channel {
         self.receiver.ready()
     }
 
-    /// Показывает устройству память: её номер для хоста. Ждёт хост опросом.
-    #[cfg(feature = "drv-netvsc")]
-    pub fn share(&self, memory: &Shared) -> Result<u32, Failure> {
-        BUS.lock().as_mut().ok_or("no bus")?.share(self.number, memory)
-    }
-
     /// Следующий пакет хоста. `None` — их нет: место прочитанных отдано хосту,
     /// и о новых он сообщит прерыванием.
     pub fn receive<'b>(
@@ -437,9 +600,9 @@ impl Channel {
         }
     }
 
-    /// Запрос без данных в памяти и ожидание ответа опросом: ответ — в начале
-    /// `buffer`. Других запросов в полёте нет.
-    pub fn request<'b>(
+    /// Запрос без данных в памяти; ответ — в начале `buffer`. Других запросов в
+    /// полёте нет.
+    pub async fn request<'b>(
         &mut self,
         number: u64,
         payload: &[u8],
@@ -448,9 +611,9 @@ impl Channel {
         self.send(Kind::Request, number, payload).map_err(|_| "cannot send a packet")?;
         let until = time::uptime_us() + TIMEOUT_US;
         let mut scratch = [0; 256];
-        while time::uptime_us() < until {
+        while time::uptime_us() < until && !self.gone() {
             match self.receive(&mut scratch) {
-                Ok(None) => core::hint::spin_loop(),
+                Ok(None) => pause().await,
                 Ok(Some(packet)) => match packet.kind {
                     Received::Completion { transaction } if transaction == number => {
                         let len = packet.payload.len().min(buffer.len());
@@ -537,10 +700,20 @@ pub fn take(interface: Guid) -> Vec<Offer> {
     bus.offers.extract_if(.., |o| o.interface == interface && o.subchannel == 0).collect()
 }
 
+/// Устройство `instance`, которое хост предложил заново, если оно есть.
+pub fn offered(instance: Guid) -> Option<Offer> {
+    let mut bus = BUS.lock();
+    let offers = &mut bus.as_mut()?.offers;
+    let at = offers.iter().position(|o| o.instance == instance && o.subchannel == 0)?;
+    Some(offers.swap_remove(at))
+}
+
 /// Открывает канал устройства с кольцами по `frames` страниц; ждёт хост опросом
 /// (только при загрузке).
 pub fn open(offer: &Offer, frames: u64) -> Result<Channel, Failure> {
-    BUS.lock().as_mut().ok_or("no bus")?.open(offer, frames)
+    let mut channel = Channel::new(offer, Shared::new(2 * frames).ok_or("no memory")?)?;
+    wait(channel.open())?;
+    Ok(channel)
 }
 
 /// Из исполнителя: снимает флаги событий и читает сообщения шины. Каналы
@@ -549,18 +722,15 @@ pub fn poll() {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let bus = BUS.lock();
-    let Some(bus) = bus.as_ref() else {
+    let mut bus = BUS.lock();
+    let Some(bus) = bus.as_mut() else {
         return;
     };
     bus.clear_events();
     while let Some(message) = bus.poll() {
         match message {
-            Ok(Incoming::Offer(offer)) => {
-                log!("vmbus", "new device on channel {}: not used until a reboot", offer.channel);
-            }
-            Ok(Incoming::Rescind { channel }) => log!("vmbus", "channel {channel} is rescinded"),
-            other => log!("vmbus", "skipped {other:?}"),
+            Ok(message) => bus.take_in(message),
+            Err(e) => log!("vmbus", "bad message: {e:?}"),
         }
     }
 }

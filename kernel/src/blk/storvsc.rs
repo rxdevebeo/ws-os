@@ -668,7 +668,7 @@ fn negotiate(channel: &mut vmbus::Channel) -> Result<usize, vmbus::Failure> {
     let mut control = |control: Control| {
         number += 1;
         let mut buffer = [0; 128];
-        let answer = channel.request(number, &control.packet(), &mut buffer)?;
+        let answer = vmbus::wait(channel.request(number, &control.packet(), &mut buffer))?;
         let (status, payload) = scsi::completion(answer).ok_or("malformed completion")?;
         Ok::<_, vmbus::Failure>((status, scsi::max_transfer(payload)))
     };

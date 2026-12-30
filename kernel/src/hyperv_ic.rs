@@ -2,17 +2,21 @@
 //! по команде хоста — как кнопка питания ACPI, которой у машины второго
 //! поколения нет, — и пульс: по нему хост (портал Azure) видит, что гость
 //! жив. Каналы опрашиваются задачей раз в [`POLL_MS`]: хост не ждёт ответа
-//! быстрее, а прерывания шины только будят исполнитель.
+//! быстрее, а прерывания шины только будят исполнитель. Сломанный или снятый
+//! канал открывается заново.
 
 use crate::vmbus::{self, Channel};
 use alloc::vec;
 use wsos_hyperv::class;
+use wsos_hyperv::message::Offer;
 use wsos_hyperv::ic::{self, Event, Service};
 use wsos_hyperv::ring::{Kind, ReceiveError, Received};
 
 /// Страниц в кольце канала: сообщение выключения — около 2 КиБ.
 const RING_FRAMES: u64 = 4;
 const POLL_MS: u64 = 200;
+/// Пауза между попытками открыть канал заново.
+const REOPEN_MS: u64 = 5_000;
 
 /// Открывает каналы служб, которые предложил хост, и запускает их задачи.
 /// При загрузке: каналы открываются опросом хоста.
@@ -22,7 +26,7 @@ pub fn spawn() {
     {
         for offer in vmbus::take(interface) {
             match vmbus::open(&offer, RING_FRAMES) {
-                Ok(channel) => crate::executor::spawn(serve(channel, service)),
+                Ok(channel) => crate::executor::spawn(keep(offer, channel, service)),
                 Err(e) => log!("hyperv", "{}: ERROR: {e}", name(service)),
             }
         }
@@ -36,7 +40,41 @@ fn name(service: Service) -> &'static str {
     }
 }
 
-async fn serve(mut channel: Channel, service: Service) {
+/// Обслуживает канал, а когда он сломан или снят хостом — открывает заново.
+async fn keep(mut offer: Offer, mut channel: Channel, service: Service) {
+    let name = name(service);
+    loop {
+        serve(&mut channel, service).await;
+        loop {
+            crate::timer::sleep_ms(REOPEN_MS).await;
+            if !vmbus::active() {
+                return;
+            }
+            match reopen(&mut offer, &mut channel).await {
+                Ok(()) => break,
+                Err(e) => log!("hyperv", "{name}: ERROR: not opened again: {e}"),
+            }
+        }
+        log!("hyperv", "{name}: the channel is open again");
+    }
+}
+
+async fn reopen(offer: &mut Offer, channel: &mut Channel) -> Result<(), vmbus::Failure> {
+    if channel.close().await? {
+        *offer = loop {
+            match vmbus::offered(offer.instance) {
+                Some(offer) => break offer,
+                None if !vmbus::active() => return Err("no bus"),
+                None => crate::timer::sleep_ms(REOPEN_MS).await,
+            }
+        };
+    }
+    *channel = Channel::new(offer, channel.memory)?;
+    channel.open().await
+}
+
+/// Отвечает хосту, пока канал работает.
+async fn serve(channel: &mut Channel, service: Service) {
     let name = name(service);
     let mut buffer = vec![0; ic::MAX_MESSAGE + 64];
     let mut out = [0; 64];

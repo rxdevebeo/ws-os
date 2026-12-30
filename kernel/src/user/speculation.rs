@@ -7,10 +7,10 @@
 //!   на ядро: переходы ядра не предсказываются по истории программ;
 //! - там, где IBRS «на всё время» нет (Zen 3, Skylake), его пишет каждый вход
 //!   в ядро (`trap.rs`), а возврат в программу снимает;
-//! - Intel до Skylake вместо IBRS — retpoline: косвенный переход ядра идёт
+//! - Intel до Skylake, а без регистра IBRS (Azure) — любому: retpoline. Косвенный переход ядра идёт
 //!   через заглушку [`__x86_indirect_thunk_r11`], и предсказатель не участвует. Где
 //!   работает другая мера, [`init`] ставит в заглушку обычный переход;
-//! - IBPB и заполнение стека возвратов — когда ядро процессора переходит к
+//! - IBPB, если он есть, и заполнение стека возвратов — когда ядро процессора переходит к
 //!   другой программе ([`run`]): экземпляры и потоки одной программы друг от
 //!   друга не отделяются;
 //! - VERW — при каждом возврате в программу (`trap.rs`);
@@ -59,6 +59,8 @@ const EFER_AUTO_IBRS: u64 = 1 << 21;
 static PLAN: crate::sync::IrqMutex<Option<Plan>> = crate::sync::IrqMutex::new("speculation", None);
 static SPEC_CTRL: AtomicU64 = AtomicU64::new(0);
 static IBPB: AtomicBool = AtomicBool::new(false);
+/// Стек возвратов заполняется при смене программы: всегда, кроме замеров `off`.
+static FILL: AtomicBool = AtomicBool::new(false);
 /// IBRS пишется на входе в ядро ([`Ibrs::OnEntry`]).
 static IBRS_ENTRY: AtomicBool = AtomicBool::new(false);
 static VERW: AtomicBool = AtomicBool::new(false);
@@ -228,6 +230,7 @@ pub fn init() {
         | u64::from(p.bhi) << 10;
     SPEC_CTRL.store(ctrl, Ordering::Relaxed);
     IBPB.store(p.ibpb, Ordering::Relaxed);
+    FILL.store(!option("off"), Ordering::Relaxed);
     VERW.store(p.verw, Ordering::Relaxed);
     if p.ibrs == Ibrs::Automatic {
         let mut efer = Msr::new(MSR_EFER);
@@ -321,13 +324,17 @@ pub fn run(program: u64) {
         return;
     }
     metrics::CPU_PROGRAM_SWITCHES.inc();
-    if !IBPB.load(Ordering::Relaxed) {
+    if IBPB.load(Ordering::Relaxed) {
+        // SAFETY: команда объявлена в CPUID.
+        unsafe { Msr::new(MSR_PRED_CMD).write(1) };
+        metrics::CPU_IBPB.inc();
+    }
+    if !FILL.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: команда объявлена в CPUID; стек возвратов заполняется парами
-    // `call`, `rsp` возвращается на место.
+    // И без IBPB: возвраты по чужому стеку закрывает только его заполнение.
+    // SAFETY: стек заполняется парами `call`, `rsp` возвращается на место.
     unsafe {
-        Msr::new(MSR_PRED_CMD).write(1);
         core::arch::asm!(
             "mov {n:e}, 16",
             "2:",
@@ -346,7 +353,6 @@ pub fn run(program: u64) {
             n = out(reg) _,
         );
     }
-    metrics::CPU_IBPB.inc();
 }
 
 // --- KPTI ----------------------------------------------------------------------

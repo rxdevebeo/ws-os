@@ -63,6 +63,8 @@ mod reg {
     pub const TIMER_INITIAL: usize = 0x380;
     pub const TIMER_CURRENT: usize = 0x390;
     pub const TIMER_DIVIDE: usize = 0x3E0;
+    /// ISR: восемь 32-битных слов через 0x10.
+    pub const ISR0: usize = 0x100;
     /// Векторы 0x20–0x3f в регистрах ISR и IRR (второе 32-битное слово).
     pub const ISR1: usize = 0x110;
     pub const IRR1: usize = 0x210;
@@ -274,8 +276,10 @@ pub fn timer_stop() {
     write(reg::TIMER_INITIAL, 0);
 }
 
-/// INIT всем остальным ядрам: они останавливаются и ждут нового запуска
-/// ([`start_others`]), память больше не трогают.
+/// INIT остальным ядрам: они останавливаются и ждут запуска ([`start_others`]).
+/// Hyper-V на Intel (Azure) для уже работавшего ядра его не исполняет, как и
+/// SIPI; Linux там тоже не возвращает выключенное ядро. Работающие ядра
+/// останавливает `smp::stop_others`.
 pub fn stop_others(targets: Option<&[u32]>) {
     let low = ICR_ASSERT | ICR_INIT;
     match targets {
@@ -350,13 +354,22 @@ pub fn start_others(page: u8, targets: Option<&[u32]>) {
         Some(ids) => ids.iter().for_each(|&id| icr(id, low)),
         None => icr(0, ICR_ALL_BUT_SELF | low),
     };
-    send(ICR_ASSERT | ICR_INIT);
-    icr_wait();
-    time::spin_us(10_000);
+    stop_others(targets);
     for _ in 0..2 {
         send(ICR_ASSERT | ICR_STARTUP | u32::from(page));
         icr_wait();
         time::spin_us(200);
+    }
+}
+
+/// Завершает все прерывания, обработка которых прервана: иначе они не пускали
+/// бы новые и после смены ядра системы.
+pub fn eoi_all() {
+    for _ in 0..256 {
+        if (0..8).all(|i| read(reg::ISR0 + i * 0x10) == 0) {
+            return;
+        }
+        eoi();
     }
 }
 

@@ -34,8 +34,12 @@ fn unknown_processor_is_vulnerable() {
     for vendor in [Vendor::Intel, Vendor::Other] {
         let p = plan(&Cpu { vendor, ..NONE });
         assert!(p.kpti && !p.verw && !p.ibpb);
-        assert_eq!(p.ibrs, Ibrs::None);
-        assert_eq!(p.gaps.len(), 3, "{:?}", p.gaps);
+        // Регистра IBRS нет — остаются заглушки, если ядро с ними собрано.
+        assert_eq!(p.ibrs, Ibrs::Retpoline);
+        assert!(p.gaps.len() == 3 && p.gaps[0].contains("Retbleed"), "{:?}", p.gaps);
+        let p = plan(&Cpu { vendor, retpoline: false, ..NONE });
+        assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::None, 3));
+        assert!(p.gaps[0].contains("not isolated"), "{:?}", p.gaps);
     }
 }
 
@@ -75,7 +79,10 @@ fn amd_generations() {
     let zen3 = Cpu { family: 0x19, ..amd };
     assert_eq!(plan(&zen3).gaps.len(), 1);
     // Гипервизор не отдал IBRS гостю.
-    assert_eq!(plan(&Cpu { ext8_ebx: 1 << 12 | 1 << 29, ..amd }).gaps.len(), 1);
+    let hidden = Cpu { ext8_ebx: 1 << 12 | 1 << 29, ..amd };
+    let p = plan(&hidden);
+    assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::Retpoline, 0));
+    assert_eq!(plan(&Cpu { retpoline: false, ..hidden }).gaps.len(), 1);
     assert!(plan(&Cpu { ext21_eax: 1 << 5, ..zen3 }).verw);
     // Zen 4: AutoIBRS.
     let p = plan(&Cpu { ext21_eax: 1 << 5 | 1 << 8 | 1 << 29, ..zen3 });

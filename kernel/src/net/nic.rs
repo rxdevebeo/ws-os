@@ -48,18 +48,18 @@ pub enum RxChecksum {
 }
 
 /// Кадры у карты, а завершений нет столько времени — отправка зависла.
-#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000", feature = "drv-netvsc"))]
 const TX_TIMEOUT_US: u64 = 5_000_000;
 
 /// Сторож отправки: карта, которая перестала отдавать отправленные кадры,
 /// иначе молчала бы до перезагрузки. Остановка машины (пауза, миграция) в
 /// счёт не идёт.
-#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000", feature = "drv-netvsc"))]
 pub struct TxWatch {
     waiting: wsos_clock::stall::Patience,
 }
 
-#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000", feature = "drv-netvsc"))]
 impl TxWatch {
     /// Счёт с этого момента: завершение пришло или у карты нет кадров.
     pub fn new() -> Self {

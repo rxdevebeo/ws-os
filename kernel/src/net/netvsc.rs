@@ -5,17 +5,24 @@
 //! называет их места, драйвер копирует кадр в буфер адаптера и возвращает
 //! место. Заголовок копируется до разбора: поменять его после проверки хост
 //! не может. Отправка — без копии: пакет называет страницы кадра, а заголовок
-//! RNDIS лежит отдельно, в [`NetvscNic::headers`].
+//! RNDIS лежит отдельно, в [`Card::headers`].
 //!
 //! Канал один (без vRSS), карта видна только через хост (без SR-IOV).
 //! Прерывание шины будит исполнитель, кольцо читает опрос сети.
+//!
+//! Кольцо испорчено, отправка зависла или хост снял карту — канал закрывается и
+//! открывается заново в той же памяти ([`rise`]), с паузой между попытками.
+//! Снятую карту драйвер ждёт: хост предложит её снова. Каждый опрос сети делает
+//! шаг и хоста не ждёт ([`NetvscNic::maintain`]).
 
 use super::QUEUE_SIZE;
 use super::device::{TSO, TSO_FRAME};
-use super::nic::{RxChecksum, TxOffload};
+use super::nic::{RxChecksum, TxOffload, TxWatch};
 use crate::{memory, metrics, time, vmbus};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 use smoltcp::wire::EthernetAddress;
 use wsos_hyperv::PAGE;
 use wsos_hyperv::message::Offer;
@@ -49,6 +56,15 @@ const REPLY: usize = 512;
 /// Номер пакета с управляющим сообщением; у кадров — индекс буфера и 1.
 const CONTROL: u64 = 1 << 32;
 const TIMEOUT_US: u64 = 2_000_000;
+/// Пауза перед повторным подъёмом карты: первая и наибольшая.
+const RETRY_MIN_US: u64 = 100_000;
+const RETRY_MAX_US: u64 = 60_000_000;
+/// Сборка с `WSOS_NETVSC_FAULT_TEST` (стенд Azure): через 20 с после старта и
+/// затем каждые 30 с карта ломается — по очереди «испорчено кольцо» и «отправка
+/// зависла». Со значением `dead` она после первого раза не поднимается.
+const FAULT_TEST: Option<&str> = option_env!("WSOS_NETVSC_FAULT_TEST");
+const FAULT_TEST_FIRST_US: u64 = 20_000_000;
+const FAULT_TEST_PERIOD_US: u64 = 30_000_000;
 
 const _: () = assert!(HEADER <= HEADER_ROOM && HEADER_ROOM.is_power_of_two());
 const _: () = assert!(TSO_FRAME <= (FRAME_PAGES - 1) * PAGE);
@@ -62,15 +78,22 @@ struct Place {
     packet: Option<u64>,
 }
 
-pub struct NetvscNic {
+/// Карта и её канал.
+struct Card {
+    offer: Offer,
     channel: vmbus::Channel,
-    /// Когда канал отозван или кольцо испорчено: сам он не вернётся.
-    dead_since: Option<u64>,
+    /// Память колец.
+    rings: vmbus::Shared,
+    /// Почему канал больше не работает.
+    dead: Option<&'static str>,
     link: bool,
     mac: [u8; 6],
     mtu: usize,
     able: Capabilities,
+    /// Какой карта открылась первый раз: под это сделаны буферы адаптера.
+    known: Option<([u8; 6], usize, Capabilities)>,
     receive: vmbus::Shared,
+    send: vmbus::Shared,
     /// Заголовки кадров отправки, по [`HEADER_ROOM`] на буфер адаптера.
     headers: vmbus::Shared,
     /// Управляющее сообщение хосту.
@@ -85,29 +108,63 @@ pub struct NetvscNic {
     packet: Box<[u8]>,
     /// Принятые кадры в порядке прихода.
     places: VecDeque<Place>,
-    /// Свободные буферы приёма адаптера.
-    posted: VecDeque<usize>,
-    /// Кадр, снятый `rx_next`, ждёт `rx_finish`.
-    taken: Option<Place>,
-    tcp_ok: bool,
     /// Пакеты хоста, ответ на которые не поместился в кольцо.
     answers: VecDeque<u64>,
     /// Буферы адаптера, которые читает хост, и прочитанные им.
     in_flight: [bool; QUEUE_SIZE],
     done: VecDeque<usize>,
+    /// Завершений отправки не ждут: проверка сторожа (`WSOS_NETVSC_FAULT_TEST`).
+    deaf: bool,
+    tx_watch: TxWatch,
 }
 
-impl NetvscNic {
-    pub fn open(offer: &Offer) -> Result<Self, &'static str> {
+/// Закрывает канал, если он был открыт, и открывает заново.
+async fn rise(mut card: Box<Card>) -> (Box<Card>, Result<u32, &'static str>) {
+    let version = card.run().await;
+    (card, version)
+}
+
+type Rising = Pin<Box<dyn Future<Output = (Box<Card>, Result<u32, &'static str>)> + Send>>;
+
+pub struct NetvscNic {
+    /// `None` — карта у [`Self::rising`].
+    card: Option<Box<Card>>,
+    rising: Option<Rising>,
+    /// Карта работает.
+    live: bool,
+    stopped_at: u64,
+    /// Подъём не удался: с каких пор карты нет.
+    down_since: Option<u64>,
+    retry_us: u64,
+    next_test_fault: u64,
+    test_faults: u64,
+    /// Не меняются после открытия: под них сделаны буферы адаптера.
+    mac: [u8; 6],
+    mtu: usize,
+    able: Capabilities,
+    /// Свободные буферы приёма адаптера.
+    posted: VecDeque<usize>,
+    /// Кадр, снятый `rx_next`, ждёт `rx_finish`.
+    taken: Option<Place>,
+    tcp_ok: bool,
+}
+
+impl Card {
+    fn new(offer: &Offer) -> Result<Self, &'static str> {
         let memory = |frames| vmbus::Shared::new(frames).ok_or("no memory for the network card");
-        let mut nic = Self {
-            channel: vmbus::open(offer, RING_FRAMES)?,
-            dead_since: None,
+        let rings = memory(2 * RING_FRAMES)?;
+        Ok(Self {
+            offer: *offer,
+            channel: vmbus::Channel::new(offer, rings)?,
+            rings,
+            dead: None,
             link: true,
             mac: [0; 6],
             mtu: MTU,
             able: Capabilities::default(),
+            known: None,
             receive: memory(RECEIVE_FRAMES)?,
+            send: memory(SEND_FRAMES)?,
             headers: memory((QUEUE_SIZE * HEADER_ROOM).div_ceil(PAGE) as u64)?,
             control: memory(1)?,
             next_request: 1,
@@ -116,67 +173,95 @@ impl NetvscNic {
             control_sent: false,
             packet: alloc::vec![0; PACKET].into_boxed_slice(),
             places: VecDeque::with_capacity(BACKLOG),
-            posted: VecDeque::with_capacity(QUEUE_SIZE),
-            taken: None,
-            tcp_ok: false,
             answers: VecDeque::new(),
             in_flight: [false; QUEUE_SIZE],
             done: VecDeque::with_capacity(QUEUE_SIZE),
-        };
-        let version = nic.negotiate(&memory(SEND_FRAMES)?)?;
-        nic.configure()?;
-        log!(
-            "net",
-            "netvsc: version {}.{}, MAC {}, MTU {}, link {}, TCP checksums {}/{}, segmentation {}",
-            version >> 16,
-            version & 0xffff,
-            EthernetAddress(nic.mac),
-            nic.mtu,
-            if nic.link { "up" } else { "down" },
-            nic.able.tcp4,
-            nic.able.tcp6,
-            nic.offload().1,
-        );
-        Ok(nic)
+            deaf: false,
+            tx_watch: TxWatch::new(),
+        })
+    }
+
+    /// Подъём карты с нуля; возврат — версия протокола.
+    async fn run(&mut self) -> Result<u32, &'static str> {
+        if self.known.is_some() {
+            self.close().await?;
+        }
+        self.channel.open().await?;
+        let version = self.negotiate().await?;
+        self.configure().await?;
+        self.known.get_or_insert((self.mac, self.mtu, self.able));
+        Ok(version)
+    }
+
+    /// Закрывает прежний канал. После этого хост не читает и не пишет ничего из
+    /// памяти карты и адаптера.
+    async fn close(&mut self) -> Result<(), &'static str> {
+        let rescinded = self.channel.close().await?;
+        for (index, busy) in self.in_flight.iter_mut().enumerate() {
+            if core::mem::take(busy) {
+                self.done.push_back(index);
+            }
+        }
+        self.places.clear();
+        self.answers.clear();
+        if rescinded {
+            // Своего срока у ожидания нет: без карты машина перезагрузится сама.
+            self.offer = loop {
+                match vmbus::offered(self.offer.instance) {
+                    Some(offer) => break offer,
+                    None if !vmbus::active() => return Err("no bus"),
+                    None => vmbus::pause().await,
+                }
+            };
+        }
+        self.channel = vmbus::Channel::new(&self.offer, self.rings)?;
+        self.dead = None;
+        self.deaf = false;
+        self.link = true;
+        self.tx_watch = TxWatch::new();
+        Ok(())
+    }
+
+    fn die(&mut self, why: &'static str) {
+        self.dead.get_or_insert(why);
     }
 
     /// Версия протокола и общая память.
-    fn negotiate(&mut self, send: &vmbus::Shared) -> Result<u32, &'static str> {
-        let version = VERSIONS.into_iter().find_map(|version| {
-            match self.ask(Setup::Version(version)) {
-                Ok(true) => Some(Ok(version)),
-                Ok(false) => None,
-                Err(e) => Some(Err(e)),
+    async fn negotiate(&mut self) -> Result<u32, &'static str> {
+        let mut versions = VERSIONS.into_iter();
+        let version = loop {
+            let version = versions.next().ok_or("netvsc: the host knows none of our versions")?;
+            if self.ask(Setup::Version(version)).await? {
+                break version;
             }
-        });
-        let version = version.ok_or("netvsc: the host knows none of our versions")??;
+        };
         let frame = (MTU + ETH_HEADER) as u32;
         for setup in [Setup::Config { frame }, Setup::Ndis] {
             self.channel
                 .send(Kind::InBand, 0, &setup.packet())
                 .map_err(|_| "netvsc: cannot send a packet")?;
         }
-        let receive = self.channel.share(&self.receive)?;
-        let send = self.channel.share(send)?;
+        let receive = self.channel.share(&self.receive).await?;
+        let send = self.channel.share(&self.send).await?;
         for setup in [Setup::Receive { gpadl: receive }, Setup::Send { gpadl: send }] {
-            if !self.ask(setup)? {
+            if !self.ask(setup).await? {
                 return Err("netvsc: the host refused a buffer");
             }
         }
         Ok(version)
     }
 
-    fn ask(&mut self, setup: Setup) -> Result<bool, &'static str> {
+    async fn ask(&mut self, setup: Setup) -> Result<bool, &'static str> {
         let mut answer = [0; 64];
-        let answer = self.channel.request(CONTROL, &setup.packet(), &mut answer)?;
+        let answer = self.channel.request(CONTROL, &setup.packet(), &mut answer).await?;
         Ok(setup.accepted(answer))
     }
 
     /// Адрес, MTU, разгрузка; последним — приём кадров.
-    fn configure(&mut self) -> Result<(), &'static str> {
-        self.request(Request::Initialize)?;
+    async fn configure(&mut self) -> Result<(), &'static str> {
+        self.request(Request::Initialize).await?;
         self.mac = *self
-            .request(Request::Query(oid::MAC, &[]))?
+            .request(Request::Query(oid::MAC, &[])).await?
             .first_chunk()
             .ok_or("netvsc: no MAC address")?;
         if self.mac == [0; 6] || self.mac[0] & 1 != 0 {
@@ -184,12 +269,13 @@ impl NetvscNic {
         }
         let number = |data: &[u8]| data.first_chunk().copied().map(u32::from_le_bytes);
         // 1280 — наименьший MTU для IPv6.
-        if let Some(mtu) = number(self.request(Request::Query(oid::MAX_FRAME, &[]))?) {
+        if let Some(mtu) = number(self.request(Request::Query(oid::MAX_FRAME, &[])).await?) {
             self.mtu = (mtu as usize).clamp(1280, MTU);
         }
-        self.link = number(self.request(Request::Query(oid::LINK, &[]))?) == Some(0);
+        self.link = number(self.request(Request::Query(oid::LINK, &[])).await?) == Some(0);
+        self.able = Capabilities::default();
         if TSO {
-            match self.request(Request::Query(oid::CAPABILITIES, &Capabilities::QUESTION)) {
+            match self.request(Request::Query(oid::CAPABILITIES, &Capabilities::QUESTION)).await {
                 Ok(data) => self.able = Capabilities::parse(data).unwrap_or_default(),
                 Err(e) => log!("net", "netvsc: offload is off: {e}"),
             }
@@ -198,19 +284,32 @@ impl NetvscNic {
         if !self.able.tcp4 || (self.able.segment4 as usize) < TSO_FRAME {
             self.able.segment4 = 0;
         }
+        if let Some((mac, mtu, able)) = self.known {
+            let same = self.mac == mac
+                && self.mtu >= mtu
+                && self.able.tcp4 >= able.tcp4
+                && self.able.tcp6 >= able.tcp6
+                && self.able.segment4 >= able.segment4;
+            (self.mac, self.mtu, self.able) = (mac, mtu, able);
+            if !same {
+                return Err("netvsc: the card has come back with another address or fewer abilities");
+            }
+        }
         // Хост мог помнить настройки прошивки: выключенное выключается явно.
         let parameters = self.able.parameters();
-        if let Err(e) = self.request(Request::Set(oid::OFFLOAD, &parameters)) {
+        if let Err(e) = self.request(Request::Set(oid::OFFLOAD, &parameters)).await {
+            if self.known.is_some() {
+                return Err(e);
+            }
             log!("net", "netvsc: offload is off: {e}");
             self.able = Capabilities::default();
         }
-        self.request(Request::Set(oid::PACKET_FILTER, &net::FILTER))?;
+        self.request(Request::Set(oid::PACKET_FILTER, &net::FILTER)).await?;
         Ok(())
     }
 
-    /// Управляющее сообщение и ожидание ответа опросом: данные ответа. Только
-    /// при открытии карты, по одному.
-    fn request(&mut self, request: Request) -> Result<&[u8], &'static str> {
+    /// Управляющее сообщение: данные ответа. Только при подъёме карты, по одному.
+    async fn request(&mut self, request: Request<'_>) -> Result<&[u8], &'static str> {
         let id = self.next_request;
         self.next_request += 1;
         let (message, len) = request.message(id).ok_or("netvsc: the request is too long")?;
@@ -232,13 +331,13 @@ impl NetvscNic {
             if ours && self.control_sent {
                 break;
             }
-            if self.dead_since.is_some() {
-                return Err("netvsc: the channel is gone");
+            if let Some(why) = self.dead {
+                return Err(why);
             }
             if time::uptime_us() > until {
                 return Err("netvsc: no answer to a request");
             }
-            core::hint::spin_loop();
+            vmbus::pause().await;
         }
         let reply = Reply::parse(&self.reply[..self.reply_len]).ok_or("netvsc: bad answer")?;
         if reply.status != 0 {
@@ -255,12 +354,11 @@ impl NetvscNic {
     /// Разбирает пакеты хоста: принятые кадры, завершённые отправки,
     /// управляющие сообщения.
     fn pump(&mut self) {
-        if self.dead_since.is_some() {
+        if self.dead.is_some() {
             return;
         }
         if self.channel.gone() {
-            log!("net", "ERROR: netvsc: the host has removed the card");
-            self.dead_since = Some(time::uptime_us());
+            self.die("the host has removed the card");
             return;
         }
         self.answer();
@@ -271,7 +369,7 @@ impl NetvscNic {
                 Ok(None) => break,
                 Err(e) => {
                     log!("net", "ERROR: netvsc: incoming ring: {e:?}");
-                    self.dead_since = Some(time::uptime_us());
+                    self.die("the incoming ring is broken");
                     break;
                 }
             };
@@ -296,6 +394,12 @@ impl NetvscNic {
         }
         self.packet = buffer;
         self.answer();
+        // Без связи хост вправе держать кадры.
+        if !self.link || !self.in_flight.contains(&true) {
+            self.tx_watch = TxWatch::new();
+        } else if self.tx_watch.expired() {
+            self.die("the host does not take frames");
+        }
     }
 
     /// Отправка `transaction` завершена.
@@ -304,6 +408,10 @@ impl NetvscNic {
             self.control_sent = true;
             return;
         }
+        if self.deaf {
+            return;
+        }
+        self.tx_watch = TxWatch::new();
         let index = transaction.wrapping_sub(1) as usize;
         match self.in_flight.get_mut(index) {
             Some(busy) if *busy => {
@@ -365,100 +473,20 @@ impl NetvscNic {
                 Err(SendError::Full(_)) => return,
                 Err(e) => {
                     log!("net", "ERROR: netvsc: outgoing ring: {e:?}");
-                    self.dead_since = Some(time::uptime_us());
+                    self.die("the outgoing ring is broken");
                     return;
                 }
             }
         }
     }
 
-    /// С каких пор карта не работает.
-    pub fn down_since(&self) -> Option<u64> {
-        self.dead_since
-    }
-
-    pub fn link_up(&self) -> bool {
-        self.link && self.dead_since.is_none()
-    }
-
-    pub fn mac(&self) -> [u8; 6] {
-        self.mac
-    }
-
-    pub fn mtu(&self) -> usize {
-        self.mtu
-    }
-
-    pub fn offload(&self) -> (bool, bool) {
-        (self.able.tcp4, self.able.segment4 != 0)
-    }
-
-    pub fn offload6(&self) -> bool {
-        self.able.tcp6
-    }
-
-    pub fn tx_headroom(&self) -> usize {
-        0
-    }
-
-    /// # Safety
-    /// См. `Nic::rx_post`. Буфер до `rx_finish` не используется.
-    pub unsafe fn rx_post(&mut self, index: usize, _buf: &mut [u8]) {
-        self.posted.push_back(index);
-    }
-
-    /// Кадр или непрочитанный пакет: им может оказаться и завершённая отправка.
-    pub fn rx_ready(&self) -> bool {
-        self.dead_since.is_none() && (!self.places.is_empty() || self.channel.has_input())
-    }
-
-    pub fn rx_next(&mut self) -> Option<usize> {
-        if self.places.is_empty() {
-            self.pump();
-        }
-        if self.dead_since.is_some() || self.places.is_empty() {
-            return None;
-        }
-        let index = self.posted.pop_front()?;
-        self.taken = self.places.pop_front();
-        Some(index)
-    }
-
-    /// # Safety
-    /// См. `Nic::rx_finish`.
-    pub unsafe fn rx_finish(&mut self, _index: usize, buf: &mut [u8]) -> (usize, usize) {
-        let place = self.taken.take().expect("rx_finish without rx_next");
-        let mut head = [0; HEAD];
-        let head = &mut head[..place.len.min(HEAD)];
-        self.copy(place.offset, head);
-        // Кадр с меткой VLAN предназначен не этой машине.
-        let frame = net::frame(head, place.len).filter(|f| f.len <= buf.len() && f.vlan == 0);
-        let len = match frame {
-            Some(frame) => {
-                self.tcp_ok = frame.tcp_ok;
-                self.copy(place.offset + frame.start, &mut buf[..frame.len]);
-                frame.len
-            }
-            None => {
-                metrics::RX_BAD_LENGTH.inc();
-                0
-            }
-        };
-        self.answers.extend(place.packet);
-        (0, len)
-    }
-
-    pub fn rx_checksum(&self) -> RxChecksum {
-        if self.tcp_ok && self.able.tcp4 { RxChecksum::TcpOk } else { RxChecksum::Unknown }
-    }
-
-    pub fn can_send(&self) -> bool {
-        self.dead_since.is_none() && self.channel.room() >= SEND_ROOM
+    fn can_send(&self) -> bool {
+        self.dead.is_none() && self.channel.room() >= SEND_ROOM
     }
 
     /// # Safety
     /// См. `Nic::tx_post`.
-    pub unsafe fn tx_post(
+    unsafe fn tx_post(
         &mut self,
         index: usize,
         buf: &mut [u8],
@@ -502,17 +530,231 @@ impl NetvscNic {
         self.in_flight[index] = true;
         true
     }
+}
+
+impl NetvscNic {
+    pub fn open(offer: &Offer) -> Result<Self, &'static str> {
+        let (card, version) = vmbus::wait(rise(Box::new(Card::new(offer)?)));
+        let version = version?;
+        let now = time::uptime_us();
+        let nic = Self {
+            mac: card.mac,
+            mtu: card.mtu,
+            able: card.able,
+            live: true,
+            rising: None,
+            stopped_at: now,
+            down_since: None,
+            retry_us: RETRY_MIN_US,
+            next_test_fault: now + FAULT_TEST_FIRST_US,
+            test_faults: 0,
+            posted: VecDeque::with_capacity(QUEUE_SIZE),
+            taken: None,
+            tcp_ok: false,
+            card: Some(card),
+        };
+        log!(
+            "net",
+            "netvsc: version {}.{}, MAC {}, MTU {}, link {}, TCP checksums {}/{}, segmentation {}",
+            version >> 16,
+            version & 0xffff,
+            EthernetAddress(nic.mac),
+            nic.mtu,
+            if nic.link_up() { "up" } else { "down" },
+            nic.able.tcp4,
+            nic.able.tcp6,
+            nic.offload().1,
+        );
+        Ok(nic)
+    }
+
+    /// Работающая карта.
+    fn working(&self) -> Option<&Card> {
+        self.card.as_deref().filter(|c| self.live && c.dead.is_none())
+    }
+
+    /// Разбирает пакеты хоста; остановившуюся карту поднимает заново, по шагу за
+    /// вызов. Пауза между попытками вдвое дольше после каждой неудачи, до минуты.
+    fn maintain(&mut self) {
+        let now = time::uptime_us();
+        if self.live {
+            let card = self.card.as_mut().expect("a live card is here");
+            if let Some(mode) = FAULT_TEST
+                && now >= self.next_test_fault
+            {
+                self.next_test_fault = now + FAULT_TEST_PERIOD_US;
+                self.test_faults += 1;
+                if mode == "dead" || self.test_faults % 2 == 1 {
+                    card.die("test");
+                } else {
+                    card.deaf = true;
+                }
+            }
+            card.pump();
+            let Some(why) = card.dead else { return };
+            log!("net", "ERROR: netvsc: stopped: {why}; opening the channel again");
+            metrics::NETVSC_RESETS.inc();
+            self.live = false;
+            self.stopped_at = now;
+            self.retry_us = RETRY_MIN_US;
+            // Принятое, но не разобранное теряется: TCP повторит.
+            card.places.clear();
+        }
+        let mut rising = match self.rising.take() {
+            Some(rising) => rising,
+            None => {
+                let failed = self.down_since.is_some();
+                if failed && now < self.stopped_at + self.retry_us {
+                    return;
+                }
+                let card = self.card.take().expect("the card is not rising");
+                Box::pin(rise(card))
+            }
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready((card, version)) = rising.as_mut().poll(&mut cx) else {
+            self.rising = Some(rising);
+            // Снятую карту хост может не вернуть: это тоже отказ.
+            if now.saturating_sub(self.stopped_at) > TIMEOUT_US {
+                self.down_since.get_or_insert(self.stopped_at);
+            }
+            return;
+        };
+        self.card = Some(card);
+        let failed = match version {
+            Ok(_) if FAULT_TEST == Some("dead") => Some("test"),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        let since = self.down_since.unwrap_or(self.stopped_at);
+        let Some(why) = failed else {
+            log!("net", "netvsc: up again after {} ms", now.saturating_sub(since) / 1000);
+            metrics::NETVSC_RECOVERED.inc();
+            self.live = true;
+            self.down_since = None;
+            return;
+        };
+        self.down_since = Some(since);
+        self.stopped_at = now;
+        self.retry_us = (self.retry_us * 2).min(RETRY_MAX_US);
+        log!("net", "netvsc: not up: {why}; again in {} ms", self.retry_us / 1000);
+    }
+
+    /// С каких пор карта не поднимается.
+    pub fn down_since(&self) -> Option<u64> {
+        self.down_since
+    }
+
+    /// Есть ли связь. Карта, которую поднимают, — не обрыв сети: она вернётся.
+    pub fn link_up(&self) -> bool {
+        self.working().is_none_or(|c| c.link)
+    }
+
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    pub fn offload(&self) -> (bool, bool) {
+        (self.able.tcp4, self.able.segment4 != 0)
+    }
+
+    pub fn offload6(&self) -> bool {
+        self.able.tcp6
+    }
+
+    pub fn tx_headroom(&self) -> usize {
+        0
+    }
+
+    /// # Safety
+    /// См. `Nic::rx_post`. Буфер до `rx_finish` не используется.
+    pub unsafe fn rx_post(&mut self, index: usize, _buf: &mut [u8]) {
+        self.posted.push_back(index);
+    }
+
+    /// Кадр или непрочитанный пакет: им может оказаться и завершённая отправка.
+    pub fn rx_ready(&self) -> bool {
+        self.working().is_some_and(|c| !c.places.is_empty() || c.channel.has_input())
+    }
+
+    pub fn rx_next(&mut self) -> Option<usize> {
+        if self.working().is_none_or(|c| c.places.is_empty()) {
+            self.maintain();
+        }
+        self.working()?;
+        let card = self.card.as_mut()?;
+        if card.places.is_empty() {
+            return None;
+        }
+        let index = self.posted.pop_front()?;
+        self.taken = card.places.pop_front();
+        Some(index)
+    }
+
+    /// # Safety
+    /// См. `Nic::rx_finish`.
+    pub unsafe fn rx_finish(&mut self, _index: usize, buf: &mut [u8]) -> (usize, usize) {
+        let place = self.taken.take().expect("rx_finish without rx_next");
+        let Some(card) = self.card.as_mut() else {
+            return (0, 0);
+        };
+        let mut head = [0; HEAD];
+        let head = &mut head[..place.len.min(HEAD)];
+        card.copy(place.offset, head);
+        // Кадр с меткой VLAN предназначен не этой машине.
+        let frame = net::frame(head, place.len).filter(|f| f.len <= buf.len() && f.vlan == 0);
+        let len = match frame {
+            Some(frame) => {
+                self.tcp_ok = frame.tcp_ok;
+                card.copy(place.offset + frame.start, &mut buf[..frame.len]);
+                frame.len
+            }
+            None => {
+                metrics::RX_BAD_LENGTH.inc();
+                0
+            }
+        };
+        card.answers.extend(place.packet);
+        (0, len)
+    }
+
+    pub fn rx_checksum(&self) -> RxChecksum {
+        if self.tcp_ok && self.able.tcp4 { RxChecksum::TcpOk } else { RxChecksum::Unknown }
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.working().is_some_and(Card::can_send)
+    }
+
+    /// # Safety
+    /// См. `Nic::tx_post`.
+    pub unsafe fn tx_post(
+        &mut self,
+        index: usize,
+        buf: &mut [u8],
+        offload: Option<TxOffload>,
+    ) -> bool {
+        if self.working().is_none() {
+            return false;
+        }
+        // SAFETY: условие передаётся вызывающему.
+        self.card.as_mut().is_some_and(|c| unsafe { c.tx_post(index, buf, offload) })
+    }
 
     pub fn tx_done_ready(&mut self) -> bool {
-        self.pump();
-        !self.done.is_empty()
+        self.maintain();
+        self.card.as_ref().is_some_and(|c| !c.done.is_empty())
     }
 
     pub fn tx_next(&mut self) -> Option<usize> {
-        if self.done.is_empty() {
-            self.pump();
+        if self.card.as_ref().is_none_or(|c| c.done.is_empty()) {
+            self.maintain();
         }
-        self.done.pop_front()
+        self.card.as_mut()?.done.pop_front()
     }
 
     /// # Safety
@@ -522,10 +764,12 @@ impl NetvscNic {
     }
 
     pub fn flush(&mut self) {
-        if self.dead_since.is_some() {
+        if self.working().is_none() {
             return;
         }
-        self.answer();
-        self.channel.flush();
+        if let Some(card) = self.card.as_mut() {
+            card.answer();
+            card.channel.flush();
+        }
     }
 }

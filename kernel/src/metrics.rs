@@ -606,6 +606,9 @@ pub static ENA_KEEP_ALIVE_MISSED: Counter = Counter::new();
 pub static ENA_TX_STUCK: Counter = Counter::new();
 pub static ENA_FAULTS: Counter = Counter::new();
 pub static ENA_RECOVERED: Counter = Counter::new();
+/// Канал карты Hyper-V закрывали и поднимали заново.
+pub static NETVSC_RESETS: Counter = Counter::new();
+pub static NETVSC_RECOVERED: Counter = Counter::new();
 /// Счётчики самой карты (`GET_STATS`, раз в 5 с): пакеты, отброшенные или
 /// задержанные сетью EC2 сверх пределов машины (ENI), и отбросы устройства.
 pub static ENA_BW_IN_EXCEEDED: Counter = Counter::new();
@@ -1029,6 +1032,8 @@ const ALL: &[(&str, &Counter)] = &[
     ("ena_tx_stuck", &ENA_TX_STUCK),
     ("ena_faults", &ENA_FAULTS),
     ("ena_recovered", &ENA_RECOVERED),
+    ("netvsc_resets", &NETVSC_RESETS),
+    ("netvsc_recovered", &NETVSC_RECOVERED),
     ("ena_bw_in_allowance_exceeded", &ENA_BW_IN_EXCEEDED),
     ("ena_bw_out_allowance_exceeded", &ENA_BW_OUT_EXCEEDED),
     ("ena_pps_allowance_exceeded", &ENA_PPS_EXCEEDED),

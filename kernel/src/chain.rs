@@ -6,7 +6,7 @@
 //!
 //! Переход делается при загрузке, до сети, томов и программ ([`boot`]):
 //! работают только диски. Перед ним другие ядра процессора останавливаются
-//! (INIT), устройствам запрещается доступ к памяти, таймер замолкает. Новому
+//! (`smp::stop_others`), устройствам запрещается доступ к памяти, таймер замолкает. Новому
 //! ядру строится то же окружение, что у загрузчика (`bootloader_api`):
 //! таблица страниц, стек, `BootInfo` с исходной картой памяти. Занятыми в
 //! ней остаются ядро образа, его ramdisk (секреты, ключи) и то, что
@@ -112,6 +112,8 @@ pub struct Chosen {
 }
 
 const CHOSEN: &str = "chain/release";
+/// Страница, где ждут остановленные ядра процессора: физический адрес, 16 цифр.
+const PARKED: &str = "chain/park";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| alloc::format!("{b:02x}")).collect()
@@ -146,6 +148,13 @@ impl Chosen {
 pub fn chosen() -> Option<Chosen> {
     let text = crate::secrets::find(handoff()?, CHOSEN)?;
     Chosen::parse(core::str::from_utf8(text).ok()?)
+}
+
+/// Где первая ступень оставила другие ядра процессора ждать.
+pub fn parked() -> Option<u64> {
+    let text = crate::secrets::find(handoff()?, PARKED)?;
+    let at = u64::from_str_radix(core::str::from_utf8(text).ok()?, 16).ok()?;
+    (at != 0 && at.is_multiple_of(PAGE_SIZE)).then_some(at)
 }
 
 /// Разрешил ли владелец образа ядра из выпусков: секрет `release/kernel` со
@@ -276,6 +285,10 @@ impl Table {
     }
 }
 
+/// Таблица страниц для остановленных ядер: корень и по три таблицы на страницу
+/// кода и на первый мебибайт.
+const PARK_PAGES: u64 = 7;
+const LOW: u64 = 1 << 20;
 /// Одна запись таблицы 4-го уровня: 512 ГиБ адресов.
 const ENTRY: u64 = 1 << 39;
 /// Записей верхней половины без последней ([`memory::KERNEL_HALF_END`]).
@@ -340,14 +353,44 @@ core::arch::global_asm!(
         xor ebp, ebp
         push 0
         jmp rcx
+    // Здесь остаются другие ядра процессора, пока новое ядро их не запустит.
+    .global wsos_chain_park
+    wsos_chain_park:
+        cli
+        mov cr3, rax
+        lea rbx, [rip + wsos_chain_start]
+        rdtsc
+        shl rdx, 32
+        lea r8, [rax + rdx]
+        mov rax, 1 << 36
+        add r8, rax
+    2:
+        mov rcx, qword ptr [rbx + {mailbox}]
+        test rcx, rcx
+        jnz 4f
+        pause
+        rdtsc
+        shl rdx, 32
+        or rax, rdx
+        cmp rax, r8
+        jb 2b
+        // Новое ядро этого не умеет или работает на одном процессоре (20–60 с).
+    3:
+        cli
+        hlt
+        jmp 3b
+    4:
+        jmp rcx
     wsos_chain_end:
     .text
-    "#
+    "#,
+    mailbox = const crate::smp::MAILBOX,
 );
 
 unsafe extern "C" {
     static wsos_chain_start: u8;
     static wsos_chain_end: u8;
+    static wsos_chain_park: u8;
 }
 
 /// Всё готово к переходу: адреса новой таблицы, стека, входа и `BootInfo`.
@@ -358,6 +401,7 @@ struct Jump {
     info: u64,
     /// Страница с кодом перехода, отображённая сама на себя в обеих таблицах.
     trampoline: u64,
+    park: crate::smp::Park,
 }
 
 fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
@@ -379,12 +423,17 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
 
     // Ключи, вшитые в ядро образа: консоль должна остаться прежней. Заданные
     // секретами новое ядро прочтёт само, из того же ramdisk.
-    let mut handoff = Vec::new();
-    cpio(&mut handoff, CHOSEN, chosen.render().as_bytes());
-    for (name, value) in crate::ssh::built_in() {
-        cpio(&mut handoff, name, value.as_bytes());
-    }
-    cpio(&mut handoff, "TRAILER!!!", &[]);
+    let handoff = |park: u64| {
+        let mut out = Vec::new();
+        cpio(&mut out, CHOSEN, chosen.render().as_bytes());
+        cpio(&mut out, PARKED, alloc::format!("{park:016x}").as_bytes());
+        for (name, value) in crate::ssh::built_in() {
+            cpio(&mut out, name, value.as_bytes());
+        }
+        cpio(&mut out, "TRAILER!!!", &[]);
+        out
+    };
+    let handoff_len = handoff(0).len();
 
     let screen = SCREEN.lock().take();
     let screen_pages = screen
@@ -398,14 +447,14 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
         .fold(4 << 30, u64::max)
         .next_multiple_of(HUGE_PAGE);
 
-    let handoff_pages = (handoff.len() as u64).div_ceil(PAGE_SIZE);
+    let handoff_pages = (handoff_len as u64).div_ceil(PAGE_SIZE);
     let stack_pages = crate::KERNEL_STACK_SIZE / PAGE_SIZE;
     // Из карты вырезается не больше двух кусков: каждый добавляет два региона.
     let info_bytes = size_of::<BootInfo>() + (original.memory_regions.len() + 4) * size_of::<MemoryRegion>();
     let info_pages = (info_bytes as u64).div_ceil(PAGE_SIZE);
     let small = image_pages + stack_pages + info_pages + screen_pages;
     let tables = 1 + top.div_ceil(1 << 30) + 2 * top.div_ceil(ENTRY) + small / 512 + 5 * 8;
-    let mut arena = Arena::new(image_pages + handoff_pages + info_pages + stack_pages + tables + 1)?;
+    let mut arena = Arena::new(image_pages + handoff_pages + info_pages + stack_pages + tables + 1 + PARK_PAGES)?;
 
     let mut spots = Spots([false; ENTRIES]);
     let physical = spots.take(top, HUGE_PAGE)?;
@@ -419,7 +468,8 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
     let memory = arena.bytes(image_phys, image_pages);
     image::place(file, memory, base).map_err(|_| "the kernel of the release is damaged")?;
     let handoff_phys = arena.take(handoff_pages)?;
-    arena.bytes(handoff_phys, handoff_pages)[..handoff.len()].copy_from_slice(&handoff);
+    let trampoline = arena.take(1)?;
+    arena.bytes(handoff_phys, handoff_pages)[..handoff_len].copy_from_slice(&handoff(trampoline));
     {
         // SAFETY: раздел внутри образа (проверено выше), выравнивание — 8:
         // проверяется; все значения полей допустимы.
@@ -432,7 +482,7 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
             return Err("the kernel of the release has another loader ABI");
         }
         m.handoff.store(handoff_phys, Ordering::Relaxed);
-        m.handoff_len.store(handoff.len() as u64, Ordering::Relaxed);
+        m.handoff_len.store(handoff_len as u64, Ordering::Relaxed);
     }
 
     let table = Table { root: arena.take(1)? };
@@ -483,14 +533,24 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
 
     let info_phys = arena.take(info_pages)?;
     table.map_pages(&mut arena, info, info_phys, info_pages, WRITABLE | NO_EXECUTE)?;
-    let trampoline = arena.take(1)?;
     table.map(&mut arena, trampoline, trampoline, 1, 0)?;
     // SAFETY: метки кода перехода в одном разделе, он короче страницы.
     let code = unsafe {
         let start = &raw const wsos_chain_start;
         core::slice::from_raw_parts(start, (&raw const wsos_chain_end) as usize - start as usize)
     };
+    assert!(code.len() as u64 <= crate::smp::MAILBOX);
     arena.bytes(trampoline, 1)[..code.len()].copy_from_slice(code);
+    // Своя таблица: в общей новое ядро первым делом убирает нижнюю половину.
+    // Первый мебибайт — там продолжит процессор, когда его заберут.
+    let parked = Table { root: arena.take(1)? };
+    parked.map(&mut arena, trampoline, trampoline, 1, 0)?;
+    parked.map_pages(&mut arena, 0, 0, LOW / PAGE_SIZE, 0)?;
+    let park = crate::smp::Park {
+        root: parked.root,
+        code: trampoline + (&raw const wsos_chain_park as u64 - &raw const wsos_chain_start as u64),
+        page: trampoline,
+    };
 
     // Кадр, куда гипервизор пишет отнятое время каждого ядра: выключить
     // запись могут только сами ядра, поэтому он не достаётся никому.
@@ -522,6 +582,7 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
         entry: base + plan.entry,
         info,
         trampoline,
+        park,
     })
 }
 
@@ -538,7 +599,10 @@ pub fn boot(file: &[u8], chosen: &Chosen) -> Result<core::convert::Infallible, &
     );
     crate::serial::flush();
     x86_64::instructions::interrupts::disable();
-    crate::smp::stop_others();
+    if !crate::smp::stop_others(&jump.park) {
+        log!("chain", "WARNING: a processor did not answer the request to stop");
+        crate::serial::flush();
+    }
     // Иначе хост писал бы в память нового ядра, а то не подключилось бы к шине.
     #[cfg(feature = "vmbus")]
     crate::vmbus::stop();
