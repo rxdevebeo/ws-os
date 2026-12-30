@@ -86,6 +86,7 @@ and job has [its own port](technical/EGRESS.md) there.
 | `programs held: release … was confirmed, and the release disk does not hold it any more` | The slot of the release in effect is damaged, and its migration has changed `/data`. The server does not choose for you. To keep the data: `ssh HOST volume drop migrate-…`, then deploy that release again. To return the data to the state before the migration: `ssh HOST volume restore migrate-…`, then `volume drop migrate-…` |
 | `programs still stopping: …` | A program did not end in time, so its data was not replaced. After the reboot repeat the command |
 | `one of the two release disks has failed` | The change is only on the other disk. Do not start the server from the failed disk alone: it may run a release that you cancelled. Replace the disk |
+| `the trial release is not tried on this boot: block 0 is unreadable` | The release disk is failing. The server read a copy of its header, which may be older than a `release cancel`, and runs the release in effect. Replace the disk, then deploy again |
 | No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
 | The release is for another server | [`release_target`](DEPLOY.md#a-release-for-named-servers-only) |
 | A config file was edited on the server | `--config release` or `--config keep` |

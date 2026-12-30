@@ -384,7 +384,10 @@ impl Header {
         (self.active_choice(), None)
     }
 
-    fn active_choice(&self) -> Choice {
+    /// Выбор по заголовку, которому нельзя верить до конца: в нём могла
+    /// остаться отменённая проба. Только действующий выпуск; заголовок не
+    /// меняется.
+    pub fn active_choice(&self) -> Choice {
         match self.active {
             Some(a) if self.slots[usize::from(a)].len > 0 => Choice::Slot {
                 slot: a,

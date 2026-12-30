@@ -77,6 +77,7 @@ swap-errors   full   partial  -          tools/test-swap-errors.sh
 swap          full   partial  -          tools/test-swap.sh
 update        full   partial  -          tools/test-update.sh
 slots         full   data     -          tools/test-slots.sh
+release-head  full   data     -          tools/test-release-header.sh
 swap-memory   full   partial  -          tools/test-swap-memory.sh
 swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh

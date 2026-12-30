@@ -83,6 +83,9 @@ struct State {
     /// Заголовок в памяти на диск не записался, и там может быть другой: с
     /// пробой, которую отменили или не приняли ([`cancel`] запишет его снова).
     unwritten: bool,
+    /// Копия заголовка в последнем блоке не записалась: там прежний, и
+    /// загрузка взяла бы его, не прочитав блок 0.
+    copy_owed: bool,
     /// Ключ подписи последнего загруженного при старте слота: после
     /// монтирования тома сверяется с отзывами на томе ([`revoked_refusal`]).
     boot_key: Option<[u8; 32]>,
@@ -569,7 +572,8 @@ fn trusted_keys() -> Option<Keys> {
 }
 
 enum Kind {
-    Releases(Box<Header>),
+    /// Заголовок; `true` — из копии, а блок 0 не читается.
+    Releases(Box<Header>, bool),
     Volume,
     Blank,
     Other,
@@ -597,8 +601,8 @@ fn classify(disk: &mut Found) -> Kind {
         _ => None,
     };
     match (primary, &copy) {
-        (Some(p), Some(c)) if c.seq > p.seq => return Kind::Releases(Box::new(c.clone())),
-        (Some(p), _) => return Kind::Releases(Box::new(p)),
+        (Some(p), Some(c)) if c.seq > p.seq => return Kind::Releases(Box::new(c.clone()), false),
+        (Some(p), _) => return Kind::Releases(Box::new(p), false),
         _ => {}
     }
     if !first {
@@ -622,7 +626,7 @@ fn classify(disk: &mut Found) -> Kind {
             disk.name,
             c.seq
         );
-        return Kind::Releases(Box::new(c));
+        return Kind::Releases(Box::new(c), !first);
     }
     match Store::blank(&mut disk.disk) {
         Ok(true) => Kind::Blank,
@@ -650,9 +654,7 @@ async fn save_header(turn: &Change, old: Header) -> Result<(), &'static str> {
         st.header = Header { seq, ..old };
         st.unwritten = true;
     }
-    if r.is_err() {
-        write_later();
-    }
+    write_later();
     r
 }
 
@@ -679,6 +681,9 @@ fn write_header(st: &mut State) -> Result<(), &'static str> {
             "WARNING: {}: copy of the release header not written",
             st.disk.name
         );
+        st.copy_owed = true;
+    } else {
+        st.copy_owed = false;
     }
     st.unwritten = false;
     Ok(())
@@ -697,13 +702,16 @@ async fn write_header_async(_turn: &Change) -> Result<(), &'static str> {
     block[..512].copy_from_slice(&bytes);
     write_block(&mut dev, 0, &block).await?;
     // Копия (О8) — после сброса основного, ошибка не роняет запись.
-    if let Some(m) = mirror_block(dev.blocks())
-        && write_block(&mut dev, m, &block).await.is_err()
-    {
-        log!("release", "WARNING: copy of the release header not written");
+    let mut owed = false;
+    if let Some(m) = mirror_block(dev.blocks()) {
+        owed = write_block(&mut dev, m, &block).await.is_err();
+    }
+    if owed {
+        log!("release", "WARNING: copy of the release header not written: trying again");
     }
     if let Some(st) = STATE.lock().as_mut() {
         st.unwritten = false;
+        st.copy_owed = owed;
     }
     Ok(())
 }
@@ -742,7 +750,11 @@ fn slot_start(st: &State, slot: u8) -> u64 {
     1 + u64::from(slot) * st.slot_blocks
 }
 
-fn select(nvme: crate::nvme::Selection) -> Option<(Found, Option<Box<Header>>)> {
+/// Диск выпусков, его заголовок и не взят ли тот из копии, потому что блок 0
+/// не читается: в блоке 0 может быть более новый.
+type Selected = (Found, Option<Box<Header>>, bool);
+
+fn select(nvme: crate::nvme::Selection) -> Option<Selected> {
     if let Some(selection) = nvme {
         let (disk, format) = match selection {
             Ok(selected) => selected,
@@ -760,8 +772,8 @@ fn select(nvme: crate::nvme::Selection) -> Option<(Found, Option<Box<Header>>)> 
             return None;
         }
         return match classify(&mut found) {
-            Kind::Releases(header) => Some((found, Some(header))),
-            Kind::Blank if format => Some((found, None)),
+            Kind::Releases(header, doubt) => Some((found, Some(header), doubt)),
+            Kind::Blank if format => Some((found, None, false)),
             Kind::Blank => {
                 log!(
                     "release",
@@ -781,7 +793,7 @@ fn select(nvme: crate::nvme::Selection) -> Option<(Found, Option<Box<Header>>)> 
 
     let mut disks = blk::disks();
     let kinds: alloc::vec::Vec<Kind> = disks.iter_mut().map(classify).collect();
-    let existing = kinds.iter().position(|k| matches!(k, Kind::Releases(_)));
+    let existing = kinds.iter().position(|k| matches!(k, Kind::Releases(..)));
     let blanks: alloc::vec::Vec<usize> = (0..kinds.len())
         .filter(|&i| matches!(kinds[i], Kind::Blank))
         .collect();
@@ -800,11 +812,10 @@ fn select(nvme: crate::nvme::Selection) -> Option<(Found, Option<Box<Header>>)> 
     };
     let disk = disks.remove(i);
     blk::give_back(disks);
-    let header = match kinds.into_iter().nth(i) {
-        Some(Kind::Releases(header)) => Some(header),
-        _ => None,
-    };
-    Some((disk, header))
+    Some(match kinds.into_iter().nth(i) {
+        Some(Kind::Releases(header, doubt)) => (disk, Some(header), doubt),
+        _ => (disk, None, false),
+    })
 }
 
 /// Контейнер для загрузки: выпуск со слота или контейнер образа. Зовётся
@@ -832,7 +843,9 @@ pub fn choose(
         (None, Some(second)) => (second, None),
         (None, None) => return image,
     };
-    if let Some((mut other, other_header)) = other {
+    if let Some((mut other, other_header, other_doubt)) = other {
+        // Второй диск подтверждает то, что сказала копия.
+        chosen.2 &= other_doubt || chosen.1 != other_header;
         let same_size = chosen.0.disk.blocks() == other.disk.blocks();
         let conflicting =
             matches!((&chosen.1, &other_header), (Some(a), Some(b)) if a.seq == b.seq && a != b);
@@ -871,7 +884,7 @@ pub fn choose(
             }
         }
     }
-    let (disk, header) = chosen;
+    let (disk, header, doubt) = chosen;
     let format = header.is_none();
     let header = header.map(|header| *header).unwrap_or_default();
     let slot_blocks = (disk.disk.blocks().saturating_sub(1)) / 2;
@@ -883,6 +896,7 @@ pub fn choose(
         running: None,
         running_sha256: None,
         unwritten: false,
+        copy_owed: false,
         boot_key: None,
     };
     if format {
@@ -909,6 +923,15 @@ pub fn choose(
                 slot: c.slot,
                 trial: c.trial,
             }
+        } else if doubt {
+            if st.header.trial.is_some() {
+                log!(
+                    "release",
+                    "WARNING: {}: the trial release is not tried on this boot: block 0 is unreadable, and it may say the trial was cancelled",
+                    st.disk.name
+                );
+            }
+            st.header.active_choice()
         } else {
             let (choice, note) = st.header.choose();
             if let Some(n) = &note {
@@ -1047,6 +1070,7 @@ pub fn choose(
         }
     }
     *STATE.lock() = Some(st);
+    write_later();
     out
 }
 
@@ -1739,9 +1763,9 @@ async fn cancelled_header(turn: &Change) {
             if let Some(st) = STATE.lock().as_mut() {
                 st.unwritten = true;
             }
-            write_later();
         }
     }
+    write_later();
 }
 
 /// Отмена пробы только в памяти: перезагрузка сейчас снова начала бы пробу.
@@ -1773,19 +1797,28 @@ pub fn header_unwritten() -> bool {
 /// Пауза между повторами записи заголовка, мс.
 const REWRITE_MS: u64 = 30_000;
 
-/// Повторяет запись заголовка, пока диск его не примет.
+/// На диске не всё: заголовок или его копия.
+fn header_owed() -> bool {
+    STATE.lock().as_ref().is_some_and(|st| st.unwritten || st.copy_owed)
+}
+
+/// Повторяет запись заголовка и его копии, пока диск их не примет.
 fn write_later() {
     static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     use core::sync::atomic::Ordering;
-    if WAITING.swap(true, Ordering::AcqRel) {
+    if !header_owed() || WAITING.swap(true, Ordering::AcqRel) {
         return;
     }
     crate::executor::spawn(async {
-        while header_unwritten() {
+        while header_owed() {
             crate::timer::sleep_ms(REWRITE_MS).await;
             let turn = CHANGE.lock().await;
-            if header_unwritten() && write_header_async(&turn).await.is_ok() {
-                log!("release", "the release disk has saved its header");
+            let whole = header_unwritten();
+            if !header_owed() || write_header_async(&turn).await.is_err() || header_owed() {
+                continue;
+            }
+            log!("release", "the release disk has saved its header");
+            if whole {
                 crate::vaultkey::changed();
             }
         }
