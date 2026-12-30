@@ -9,8 +9,9 @@
 # рядом, только если манифест запускает и его: программе на Go и сайту из одних
 # файлов чужой интерпретатор в образе не нужен. Переменные — как у этих скриптов.
 #
-# WSOS_FETCH=1 — недостающие среды сначала скачать (tools/fetch-*.sh, суммы
-# закреплены в них). Без неё нет среды — код 3.
+# WSOS_FETCH=1 — недостающие и устаревшие среды сначала скачать
+# (tools/fetch-*.sh, суммы закреплены в них). Без неё нет среды — код 3, а
+# закреплены другие версии — код 1 (tools/cache-check.sh).
 #
 # Готовая система, которую запускает манифест (/app/wordpress, /app/drupal,
 # /app/bookstack), собирается рецептом tools/php/ИМЯ.sh, если PHP_APP не задан.
@@ -24,10 +25,12 @@ cd "$(dirname "$0")/.."
 runs() { [[ -n $manifest ]] && grep -q "\"/bin/$1\"" "$manifest"; }
 with=0
 ! runs bun || with=1
-fetch() { # fetch ФАЙЛ СКРИПТ — скачать, если файла нет
-    [[ ${WSOS_FETCH:-0} == 1 && ! -e ${XDG_CACHE_HOME:-$HOME/.cache}/wsos/$1 ]] || return 0
-    echo "runtime: $2" >&2
-    "$2" >&2
+fetch() { # fetch КАТАЛОГ ФАЙЛ СКРИПТ — скачать, если файла нет или закреплены другие версии
+    local cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+    [[ ${WSOS_FETCH:-0} == 1 ]] || return 0
+    [[ ! -e $cache/$2 ]] || ! tools/cache-check.sh "$3" "$cache/$1" 2>/dev/null || return 0
+    echo "runtime: $3" >&2
+    "$3" >&2
 }
 python=
 [[ -z $manifest ]] || python=$(grep -oE '"/usr/bin/python3(\.[0-9]+)?"' "$manifest" | sort -u | tr -d '"' || true)
@@ -38,9 +41,9 @@ if [[ -n $python ]]; then
     done
     PY=$(readlink -f "$python") PY_PKGS=${PY_PKGS-} exec tools/py-rootfs.sh
 fi
-fetch bun-musl/bun-linux-x64-musl/bun tools/fetch-musl.sh
-! runs node || fetch dl-node/root/usr/bin/node tools/fetch-node.sh
-! runs php || fetch dl-php/root/usr/bin/php84 tools/fetch-php.sh
+fetch dl-musl bun-musl/bun-linux-x64-musl/bun tools/fetch-musl.sh
+! runs node || fetch dl-node dl-node/root/usr/bin/node tools/fetch-node.sh
+! runs php || fetch dl-php dl-php/root/usr/bin/php84 tools/fetch-php.sh
 if [[ -z ${PHP_APP+x} ]] && runs php; then
     PHP_APP=
     for recipe in wordpress drupal bookstack; do

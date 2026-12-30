@@ -32,7 +32,10 @@ NODE_PACKAGES=(
     for p in "${NODE_PACKAGES[@]}"; do echo "alpine-$ALPINE $p"; done
     exit 0
 }
-dl=$cache/dl-node
-rm -rf "$dl"
+# Рядом, а кэш подменяется в конце: оборвавшаяся закачка его не портит.
+mkdir -p "$cache"
+dl=$(mktemp -d "$cache/dl-node.XXXXXX")
+trap 'rm -rf "$dl"' EXIT
 alpine_fetch "$dl" main "${NODE_PACKAGES[@]}"
-echo "node: $dl/root/usr/bin/node"
+cache_replace "$dl" "$cache/dl-node"
+echo "node: $cache/dl-node/root/usr/bin/node"

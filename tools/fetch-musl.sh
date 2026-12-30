@@ -17,6 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tools=$PWD/tools
+source tools/alpine.sh
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 BUN_VERSION=${BUN_VERSION:-1.4.5}
 # Закреплённые версии и суммы (tools/lock.sh собирает их в image.lock).
@@ -32,8 +33,10 @@ ALPINE_PACKAGES=(
     for p in "${ALPINE_PACKAGES[@]}"; do echo "alpine-$ALPINE $p"; done
     exit 0
 }
-dl=$cache/dl-musl
-rm -rf "$dl"
+# Рядом, а кэш подменяется в конце: оборвавшаяся закачка его не портит.
+mkdir -p "$cache"
+dl=$(mktemp -d "$cache/dl-musl.XXXXXX")
+trap 'rm -rf "$dl"' EXIT
 mkdir -p "$dl/bun" "$dl/alpine/idx" "$dl/root"
 
 base=https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION
@@ -70,11 +73,14 @@ for pin in "${ALPINE_PACKAGES[@]}"; do
 done
 python3 -I "$tools/apk.py" verify "$dl/alpine/idx/APKINDEX" "${apks[@]}"
 python3 -I "$tools/apk.py" extract "$dl/root" "${apks[@]}"
-echo "Alpine $(cat "$dl/alpine/idx/DESCRIPTION"): пакеты сверены и распакованы в $dl/root"
+echo "Alpine $(cat "$dl/alpine/idx/DESCRIPTION"): пакеты сверены и распакованы"
 
 out=$cache/bun-musl
-rm -rf "$out/bun-linux-x64-musl"
+python3 -I -m zipfile -e "$dl/bun/bun-linux-x64-musl.zip" "$dl/bun"
+chmod +x "$dl/bun/bun-linux-x64-musl/bun"
 mkdir -p "$out"
-python3 -I -m zipfile -e "$dl/bun/bun-linux-x64-musl.zip" "$out"
-chmod +x "$out/bun-linux-x64-musl/bun"
+rm -rf "$out/bun-linux-x64-musl"
+mv "$dl/bun/bun-linux-x64-musl" "$out/"
+# Последним: по этим архивам tools/cache-check.sh судит обо всём кэше.
+cache_replace "$dl" "$cache/dl-musl"
 echo "bun: $out/bun-linux-x64-musl/bun"

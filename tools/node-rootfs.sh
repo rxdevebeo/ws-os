@@ -12,6 +12,7 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 built=${WSOS_TARGET_DIR:-$cache/target}
 node=$cache/dl-node/root
 [[ -x $node/usr/bin/node ]] || { echo "нет $node/usr/bin/node (tools/fetch-node.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-node.sh "$cache/dl-node"
 rootfs=$(LIBC=musl ROOTFS=${ROOTFS:-$built/rootfs-node} tools/bun-rootfs.sh)
 if [[ ${WITH_BUN:-0} != 1 ]]; then
     rm -f "$rootfs/bin/bun" "$rootfs"/app/*.js

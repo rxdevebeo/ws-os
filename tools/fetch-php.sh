@@ -106,10 +106,13 @@ MUSL_HEADERS=("musl-dev 1.2.6-r5 4e328d5efa22ae7826d08fa7f81fb799c5c5c2a9e64c4a4
     for p in "${PHP_LIBRARIES[@]}" "${MUSL_HEADERS[@]}"; do echo "alpine-$ALPINE $p"; done
     exit 0
 }
-dl=$cache/dl-php
-rm -rf "$dl"
+# Рядом, а кэш подменяется в конце: оборвавшаяся закачка его не портит.
+mkdir -p "$cache"
+dl=$(mktemp -d "$cache/dl-php.XXXXXX")
+trap 'rm -rf "$dl"' EXIT
 alpine_fetch "$dl" community "${PHP_PACKAGES[@]}"
 alpine_fetch "$dl" main "${PHP_LIBRARIES[@]}"
 alpine_fetch "$dl/dev" community "${PHP_HEADERS[@]}"
 alpine_fetch "$dl/dev" main "${MUSL_HEADERS[@]}"
-echo "php: $dl/root/usr/bin/php84"
+cache_replace "$dl" "$cache/dl-php"
+echo "php: $cache/dl-php/root/usr/bin/php84"

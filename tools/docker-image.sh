@@ -69,7 +69,7 @@ stage() {
 
     echo "stage: TLS terminator, Bun bases" >&2
     local tls_bin rootfs base libc dir
-    [[ -x ${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun/bun-linux-x64/bun ]] || tools/fetch-bun-glibc.sh >&2
+    tools/cache-check.sh tools/fetch-bun-glibc.sh "${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun" 2>/dev/null || tools/fetch-bun-glibc.sh >&2
     tls_bin=$(tools/tls-rs.sh)
     for libc in musl glibc; do
         dir=$opt/base

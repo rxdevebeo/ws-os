@@ -1,5 +1,4 @@
-# Пакеты Alpine по закреплённым версиям и суммам; подключают
-# tools/fetch-node.sh и tools/fetch-php.sh.
+# Пакеты Alpine по закреплённым версиям и суммам; подключают tools/fetch-*.sh.
 #
 #   alpine_fetch КАТАЛОГ РЕПОЗИТОРИЙ "имя версия sha256"...
 #
@@ -26,5 +25,11 @@ alpine_fetch() {
     done
     python3 -I "$tools/apk.py" verify "$idx/APKINDEX" "${apks[@]}"
     python3 -I "$tools/apk.py" extract "$dl/root" "${apks[@]}"
+}
+# cache_replace НОВЫЙ КАТАЛОГ — ставит скачанное на место прежнего.
+cache_replace() {
+    chmod 755 "$1"
+    rm -rf "${2:?}"
+    mv "$1" "$2"
 }
 alpine_get() { curl --proto '=https' --tlsv1.2 -sSfL -o "$1" "$2"; }

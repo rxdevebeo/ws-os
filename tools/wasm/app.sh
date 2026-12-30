@@ -22,6 +22,7 @@ VERSION=48.0.12 SHA=ebf61dac5a35530640b7e7606b8b7850e9d50ea544509936fac1ff3844a8
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 cc=$cache/dl-native/bin/musl-gcc
 [[ -x $cc ]] || { echo "нет musl-gcc (tools/fetch-native.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-native.sh "$cache/dl-native"
 for t in x86_64-unknown-linux-musl wasm32-wasip2; do
     rustup target list --installed | grep -qx "$t" || { echo "нет цели Rust: rustup target add $t" >&2; exit 3; }
 done

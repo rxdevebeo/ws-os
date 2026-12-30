@@ -13,6 +13,7 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 built=${WSOS_TARGET_DIR:-$cache/target}
 php=$cache/dl-php/root
 [[ -x $php/usr/bin/php84 ]] || { echo "нет $php/usr/bin/php84 (tools/fetch-php.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-php.sh "$cache/dl-php"
 rootfs=$(LIBC=musl ROOTFS=${ROOTFS:-$built/rootfs-php} tools/bun-rootfs.sh)
 if [[ ${WITH_BUN:-0} != 1 ]]; then
     rm -f "$rootfs/bin/bun" "$rootfs"/app/*.js

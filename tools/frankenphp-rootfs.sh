@@ -16,6 +16,8 @@ certs=$cache/dl-php/root/etc/ssl
 rootfs=${ROOTFS:-$built/rootfs-frankenphp}
 [[ -x $bin ]] || { echo "нет $bin (tools/fetch-frankenphp.sh)" >&2; exit 3; }
 [[ -d $certs ]] || { echo "нет $certs (tools/fetch-php.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-frankenphp.sh "$cache/dl-frankenphp"
+tools/cache-check.sh tools/fetch-php.sh "$cache/dl-php"
 rm -rf "$rootfs"
 mkdir -p "$rootfs"/{bin,tmp,app,etc/ssl,etc/frankenphp/php.d,lib/x86_64-linux-gnu,lib64,usr/lib/frankenphp/modules}
 cp -L "$bin" "$rootfs/bin/frankenphp"

@@ -20,4 +20,6 @@ rm -rf "${out:?}/bun-linux-x64"
 mkdir -p "$out"
 python3 -I -m zipfile -e "$dl/bun.zip" "$out"
 chmod +x "$out/bun-linux-x64/bun"
+# По нему tools/cache-check.sh видит, та ли версия в кэше.
+mv "$dl/bun.zip" "$out/bun-linux-x64.zip"
 echo "bun: $out/bun-linux-x64/bun"

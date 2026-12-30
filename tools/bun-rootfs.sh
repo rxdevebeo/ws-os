@@ -18,16 +18,25 @@ built=${WSOS_TARGET_DIR:-$cache/target}
 LIBC=${LIBC:-musl}
 case $LIBC in
 glibc)
-    BUN=${BUN:-$cache/bun/bun-linux-x64/bun}
+    ours=$cache/bun/bun-linux-x64/bun
     rootfs=${ROOTFS:-$built/rootfs-bun} ;;
 musl)
-    BUN=${BUN:-$cache/bun-musl/bun-linux-x64-musl/bun}
+    ours=$cache/bun-musl/bun-linux-x64-musl/bun
     rootfs=${ROOTFS:-$built/rootfs-bun-musl}
     alpine=$cache/dl-musl/root
     [[ -e $alpine/lib/ld-musl-x86_64.so.1 ]] || { echo "нет библиотек Alpine в $alpine (tools/fetch-musl.sh)" >&2; exit 3; } ;;
 *) echo "LIBC: glibc или musl" >&2; exit 2 ;;
 esac
+BUN=${BUN:-$ours}
 [[ -x $BUN ]] || { echo "нет $BUN" >&2; exit 3; }
+if [[ $LIBC == musl ]]; then
+    # Свой Bun (BUN) или незакреплённый (tools/fetch-musl.sh) сверять не с чем.
+    skip=()
+    [[ $BUN == "$ours" && ${WSOS_BUN_UNPINNED:-0} != 1 ]] || mapfile -t skip < <(sed -n 's/^BUN_SHA256_[0-9_]*=//p' tools/fetch-musl.sh)
+    tools/cache-check.sh tools/fetch-musl.sh "$cache/dl-musl" "${skip[@]}"
+elif [[ $BUN == "$ours" ]]; then
+    tools/cache-check.sh tools/fetch-bun-glibc.sh "$cache/bun"
+fi
 rm -rf "$rootfs"
 mkdir -p "$rootfs/bin" "$rootfs/lib" "$rootfs/etc" "$rootfs/app" "$rootfs/tmp"
 cp "$BUN" "$rootfs/bin/bun"

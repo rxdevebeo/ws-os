@@ -24,6 +24,7 @@ MAIN=("zlib-static 1.4-r0 3e02130f63e764b969f14ae62fe1f50b58436f709895c9d9fa2b74
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 cc=$cache/dl-native/bin/musl-gcc
 [[ -x $cc ]] || { echo "нет musl-gcc (tools/fetch-native.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-native.sh "$cache/dl-native"
 dl=$cache/dl-graal
 key=$(cat "$self" userland/java/src/*.java | sha256sum | cut -c1-16)
 bin=$cache/java/$key/java-app

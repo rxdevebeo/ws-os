@@ -15,6 +15,7 @@ SHA=2f55868fb878026c9b8b4fef224800ff5cb9f09246dbba9a304375427500f3c0a66becbe522f
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 cc=$cache/dl-native/bin/musl-gcc
 [[ -x $cc ]] || { echo "нет musl-gcc (tools/fetch-native.sh)" >&2; exit 3; }
+tools/cache-check.sh tools/fetch-native.sh "$cache/dl-native"
 toolchain=$(awk -F'"' '/^channel/ { print $2 }' rust-toolchain.toml)
 key=$(cat "$self" <(echo "$toolchain") | sha256sum | cut -c1-16)
 dir=$cache/vaultwarden
