@@ -83,7 +83,7 @@ jobs:
             scenarios: migrate
             bun: true
           - area: releases
-            scenarios: release-key,kernel-rel
+            scenarios: release-key,kernel-rel,release-head
             bun: true
             tpm: true
           - area: trial

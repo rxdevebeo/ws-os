@@ -87,6 +87,7 @@ and job has [its own port](technical/EGRESS.md) there.
 | `programs still stopping: …` | A program did not end in time, so its data was not replaced. After the reboot repeat the command |
 | `… is still stopping`, the release is cancelled | The old program or a job did not end within its time, and the new one cannot run beside it. Look at it with `ssh HOST ps`, then deploy again |
 | `was changed while the release was being stored` | Somebody edited a config file during the upload. Look at the edit with `ssh HOST config`, then repeat the command |
+| `base … is not on the server` after `is not whole on the disk` in the log | The base layer in the slot is damaged. Send the release together with its base: `wsos deploy` does it |
 | `one of the two release disks has failed` | The change is only on the other disk. Do not start the server from the failed disk alone: it may run a release that you cancelled. Replace the disk |
 | `the trial release is not tried on this boot: block 0 is unreadable` | The release disk is failing. The server read a copy of its header, which may be older than a `release cancel`, and runs the release in effect. Replace the disk, then deploy again |
 | No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
