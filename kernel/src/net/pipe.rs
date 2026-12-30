@@ -14,6 +14,7 @@
 //! как RST. Слушающий сокет экземпляра заводит очередь по порту ([`listen`]);
 //! [`connect`] кладёт в неё новое соединение, `accept` программы забирает.
 
+use super::ring::Ring;
 use crate::metrics;
 use crate::sync::IrqMutex;
 use crate::user::budget::{Charge, HeapBudget};
@@ -53,9 +54,6 @@ pub enum PipeError {
     /// ([`End::read_with`], [`End::write_with`]).
     Fault,
 }
-
-/// Порция [`End::write_with`] на стеке.
-const BOUNCE: usize = 2048;
 
 impl core::fmt::Display for PipeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -111,7 +109,7 @@ const WAKE_LATE: bool = match option_env!("WSOS_PIPE_LATE") {
 
 struct Inner {
     /// `data[s]` — байты, записанные стороной `s` и ещё не прочитанные другой.
-    data: [VecDeque<u8>; 2],
+    data: [Ring; 2],
     /// Ёмкость направления `s`.
     cap: [usize; 2],
     /// С неё направление начинает и до неё сужается.
@@ -206,8 +204,7 @@ impl Inner {
             self.grow[side] = want;
             return;
         }
-        let queued = self.data[side].len();
-        if self.data[side].try_reserve_exact(want - queued).is_err() {
+        if self.data[side].reserve(want).is_err() {
             GROWN.fetch_sub(more, Ordering::Relaxed);
             return;
         }
@@ -253,7 +250,7 @@ impl Pipe {
             inner: IrqMutex::new(
                 "local connection",
                 Inner {
-                    data: [VecDeque::new(), VecDeque::new()],
+                    data: [Ring::new(), Ring::new()],
                     cap: [to_program, to_gateway],
                     start: [to_program, to_gateway],
                     full: [to_program, to_gateway],
@@ -370,6 +367,37 @@ impl End {
         Ok((n, more, end))
     }
 
+    /// Байты к чтению — для копии мимо буфера ([`Source::copy`]).
+    pub fn source(&self) -> Source {
+        Source(self.pipe.clone(), self.peer())
+    }
+
+    /// Прочитано `n` байт, скопированных через [`Source`]: `seen` видит их,
+    /// остальное — как у [`Self::read_armed`]. `n` — не больше, чем в канале.
+    pub fn take_armed(
+        &self,
+        n: usize,
+        waker: &Waker,
+        mut seen: impl FnMut(&[u8]),
+    ) -> Result<(bool, bool), PipeError> {
+        let from = self.peer();
+        let (mut more, mut end) = (false, false);
+        self.transfer(Some(waker), false, |s| {
+            let take = |part: &[u8], _: usize| {
+                seen(part);
+                true
+            };
+            let r = Self::read_locked(s, from, n, take, false)?;
+            more = !s.data[from].is_empty();
+            end = !more && (s.shut[from] || s.gone[from]);
+            if !more && !end {
+                s.wakers[self.side].register(waker);
+            }
+            Ok(r)
+        })?;
+        Ok((more, end))
+    }
+
     /// Запись процессом HTTP: вошло не всё — `waker` подписан на место.
     pub fn write_armed(&self, data: &[u8], waker: &Waker) -> Result<usize, PipeError> {
         self.transfer(Some(waker), false, |s| {
@@ -448,7 +476,7 @@ impl End {
         if peek {
             return Ok((n, false));
         }
-        q.drain(..n);
+        q.consume(n);
         if q.is_empty() {
             s.narrow(from);
         }
@@ -467,11 +495,10 @@ impl End {
         self.transfer(None, false, |s| Self::write_slice(s, self.side, data))
     }
 
-    /// Запись до `len` байт без буфера из кучи: `put(место, смещение)` даёт их
-    /// порциями под блокировкой канала (брать в нём другие нельзя). Порция —
-    /// через стек: место в очереди не размечено, а ссылок на память программы
-    /// у ядра быть не должно. `put` ответил `false` — в канал не попало ничего
-    /// ([`PipeError::Fault`]).
+    /// Запись до `len` байт без промежуточной копии: `put(место, смещение)`
+    /// заполняет их под блокировкой канала (брать в нём другие нельзя), место
+    /// — в одной или двух частях. `put` ответил `false` — в канал не попало
+    /// ничего ([`PipeError::Fault`]).
     pub fn write_with(
         &self,
         len: usize,
@@ -479,18 +506,12 @@ impl End {
     ) -> Result<usize, PipeError> {
         self.transfer(None, false, |s| {
             Self::write_locked(s, self.side, len, |q, n| {
-                let before = q.len();
-                let mut part = [0u8; BOUNCE];
-                let mut done = 0;
-                while done < n {
-                    let k = (n - done).min(BOUNCE);
-                    if !put(&mut part[..k], done) {
-                        q.truncate(before);
-                        return false;
-                    }
-                    q.extend(&part[..k]);
-                    done += k;
+                let (a, b) = q.space();
+                let k = n.min(a.len());
+                if !put(&mut a[..k], 0) || (k < n && !put(&mut b[..n - k], k)) {
+                    return false;
                 }
+                q.commit(n);
                 true
             })
         })
@@ -507,7 +528,7 @@ impl End {
         s: &mut Inner,
         side: usize,
         len: usize,
-        put: impl FnOnce(&mut VecDeque<u8>, usize) -> bool,
+        put: impl FnOnce(&mut Ring, usize) -> bool,
     ) -> Result<(usize, bool), PipeError> {
         if s.reset {
             return Err(PipeError::Reset);
@@ -529,7 +550,7 @@ impl End {
         // Удвоением, но не дальше ёмкости: на неё рассчитан учёт кучи.
         let (queued, held) = (s.data[side].len(), s.data[side].capacity());
         let want = (2 * held).clamp(queued + n, s.cap[side]);
-        if held < queued + n && s.data[side].try_reserve_exact(want - queued).is_err() {
+        if held < queued + n && s.data[side].reserve(want).is_err() {
             s.starved[side] = true;
             return Err(PipeError::WouldBlock);
         }
@@ -717,6 +738,25 @@ impl End {
     /// Чтение и запись для входной точки (picoserve).
     pub fn split(&self) -> (Reader<'_>, Writer<'_>) {
         (Reader(self), Writer(self))
+    }
+}
+
+/// Непрочитанные байты канала. Читатель у канала один, поэтому скопированное
+/// остаётся на месте до [`End::take_armed`].
+pub struct Source(Arc<Pipe>, usize);
+
+impl Source {
+    /// Байты с места `at`; ответ — сколько скопировано.
+    pub fn copy(&self, at: usize, out: &mut [u8]) -> usize {
+        let s = self.0.inner.lock();
+        let (a, b) = s.data[self.1].as_slices();
+        let first = a.get(at..).unwrap_or(&[]);
+        let k = first.len().min(out.len());
+        out[..k].copy_from_slice(&first[..k]);
+        let second = b.get((at + k).saturating_sub(a.len())..).unwrap_or(&[]);
+        let m = second.len().min(out.len() - k);
+        out[k..k + m].copy_from_slice(&second[..m]);
+        k + m
     }
 }
 

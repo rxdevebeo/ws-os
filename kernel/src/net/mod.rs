@@ -32,6 +32,7 @@ pub mod own;
 pub mod mailbox;
 pub mod pipe;
 pub mod resolve;
+mod ring;
 pub mod tcp;
 #[cfg(feature = "drv-virtio-net")]
 mod trace;

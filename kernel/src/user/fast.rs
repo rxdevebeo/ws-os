@@ -708,6 +708,9 @@ fn clock_gettime(mem: &Mem, clock: u64, addr: u64) -> Option<i64> {
 /// Память программы через её таблицу страниц (только уже отображённые страницы).
 struct Mem(u64);
 
+/// С такого куска копия в соединение идёт мимо кэша ([`Mem::read_out`]).
+const STREAM_FROM: usize = 16 * 1024;
+
 impl Mem {
     fn read(&self, va: u64, out: &mut [u8]) -> bool {
         vm::present_copy(self.0, va, out.len(), false, |phys, off, n| {
@@ -718,6 +721,22 @@ impl Mem {
                     out[off..].as_mut_ptr(),
                     n,
                 )
+            }
+        })
+    }
+
+    /// Как [`Self::read`], но большой кусок — мимо кэша: он ложится в буфер
+    /// соединения, который только что прочитало другое ядро, и обычная запись
+    /// забирала бы у него каждую строку (замер на AMD EPYC — 3 ГБ/с против 15).
+    fn read_out(&self, va: u64, out: &mut [u8]) -> bool {
+        if out.len() < STREAM_FROM {
+            return self.read(va, out);
+        }
+        vm::present_copy(self.0, va, out.len(), false, |phys, off, n| {
+            let to = out[off..off + n].as_mut_ptr();
+            // SAFETY: `n` байт кадра программы через отображение памяти ядра.
+            unsafe {
+                smoltcp::wire::copy_uncached(to, crate::memory::phys_to_virt(phys) as *const u8, n)
             }
         })
     }
@@ -1088,7 +1107,7 @@ fn send_file(mem: &Mem, f: &OpenFile, buf: u64, len: u64, flags: u64) -> Option<
     let r = loop {
         let size = s.write_size(len - done).min(if tcp { WRITE_PIECE } else { usize::MAX });
         let r = s.send_with(size, |part, at| {
-            mem.read(buf.wrapping_add(done + at as u64), part)
+            mem.read_out(buf.wrapping_add(done + at as u64), part)
         });
         match r {
             Ok(n) => {
@@ -1174,7 +1193,7 @@ fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i6
                     continue;
                 }
                 let n = (len as usize).min(out.len() - at);
-                if !mem.read(base, &mut out[at..at + n]) {
+                if !mem.read_out(base, &mut out[at..at + n]) {
                     return false;
                 }
                 (base, len) = (base.wrapping_add(n as u64), len - n as u64);

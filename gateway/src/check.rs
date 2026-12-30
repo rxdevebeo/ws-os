@@ -1063,6 +1063,36 @@ impl<'w> Env for Sim<'w> {
         !self.0.skips_body
     }
 
+    // Порой: и без переноса ответ должен выйти тем же.
+    fn relays(&self) -> bool {
+        !self.0.now.get().is_multiple_of(3)
+    }
+
+    fn arrived(&self, up: &SimUp) -> impl Future<Output = ()> {
+        let (w, st) = (up.world(), up.st.clone());
+        poll_fn(move |_| {
+            let s = st.borrow();
+            let closing = s.close_after && !s.hang;
+            match s.out.front() {
+                _ if s.reset || s.reads_zero => Poll::Ready(()),
+                Some((at, _)) if *at > w.now.get() => {
+                    w.wait(*at);
+                    Poll::Pending
+                }
+                None if !closing => Poll::Pending,
+                _ => Poll::Ready(()),
+            }
+        })
+    }
+
+    async fn relay(&self, up: &SimUp, max: u64) -> Result<Option<usize>, ()> {
+        let mut buf = [0; 100];
+        let max = buf.len().min(max as usize);
+        let n = up.read(&mut buf[..max]).await?;
+        write_all(&mut ClientWr(self.0), &buf[..n]).await.map_err(|_| ())?;
+        Ok(Some(n))
+    }
+
     #[cfg(test)]
     fn stores(&self, _target: u16) -> bool {
         self.0.stored_file.is_some()

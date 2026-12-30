@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::user::poll::Waiters;
-use crate::user::socket::Socket;
+use crate::user::socket::{ECONNRESET, ENOTCONN, Socket};
 use crate::assets::Lookup;
 use crate::filestore::Held;
 use crate::user::{Process, files};
@@ -1085,6 +1085,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             return stored(proc, a, buf);
         }
         Op::Send => send(proc, &client, socket, a, buf),
+        Op::Relay => relay(proc, socket, a),
         Op::Connect => return connect_to(proc, &client, buf),
         Op::Release => {
             let mut state = client.state.lock();
@@ -1653,6 +1654,54 @@ fn send(proc: &Process, client: &Arc<Client>, socket: &Socket, fd: u64, buf: &[u
             Err(e) if e == -EAGAIN && socket.room_armed() => {}
             Err(e) => return e,
         }
+    }
+}
+
+/// [`Op::Relay`]: одна копия, из канала сразу в буфер отправки клиента.
+/// Блокировку канала берут внутри блокировки сети; обратного порядка нет, а
+/// программу о месте будит [`pipe::End::take_armed`] уже после неё.
+fn relay(proc: &Process, client: &Socket, a: u64) -> i64 {
+    let max = ((a >> 32) as usize).min(ring3::MAX_IO);
+    let file = proc.files.lock().get(a & u64::from(u32::MAX));
+    let Some(files::FileKind::Socket(up)) = file.as_ref().map(|f| &f.kind) else {
+        return -EBADF;
+    };
+    let Some(link) = up.link().filter(|_| up.client().is_none() && max > 0) else {
+        return -EINVAL;
+    };
+    let Some((source, have)) = up.with_pipe(|end| (end.source(), end.pending())) else {
+        return -ENOTCONN;
+    };
+    // Замок — на всю передачу, как у [`transfer`].
+    let mut seen = link.watch.as_ref().map(|w| w.seen.lock());
+    if let Some(seen) = seen.as_mut().filter(|_| crate::memory::heap_low()) {
+        seen.lose();
+    }
+    let len = have.min(max);
+    let sent = loop {
+        if len == 0 {
+            break 0;
+        }
+        match client.send_from(len, |out, at| Ok(source.copy(at, out))) {
+            Ok(n) => break n,
+            Err(e) if e == -EAGAIN && client.room_armed() => {}
+            Err(e) => return e,
+        }
+    };
+    let took = up.with_pipe(|end| {
+        end.take_armed(sent, &link.read, |part| {
+            if let Some(seen) = &mut seen {
+                seen.read(part);
+            }
+        })
+    });
+    match took {
+        Some(Ok((more, end))) => {
+            let marks = if more { ring3::MORE } else { 0 } | if end { ring3::END } else { 0 };
+            sent as i64 | marks
+        }
+        Some(Err(pipe::PipeError::Reset)) => -ECONNRESET,
+        _ => -ENOTCONN,
     }
 }
 

@@ -10,6 +10,8 @@ pub mod isn;
 pub mod names;
 #[path = "../../../kernel/src/net/resolve.rs"]
 pub mod resolve;
+#[path = "../../../kernel/src/net/ring.rs"]
+pub mod ring;
 
 pub mod own {
     use super::*;

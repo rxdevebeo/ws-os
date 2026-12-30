@@ -541,6 +541,20 @@ pub trait Env {
     ) -> Result<Option<accel::Found<Self::File>>, Stop> {
         Ok(None)
     }
+    /// Умеет ли окружение [`Self::relay`].
+    fn relays(&self) -> bool {
+        false
+    }
+    /// В канале есть байты или он кончился.
+    fn arrived(&self, _up: &Self::Up) -> impl Future<Output = ()> {
+        core::future::ready(())
+    }
+    /// Байты тела из канала — сразу клиенту, не больше `max`: `Some(0)` —
+    /// программа закрыла, `None` — в канале пока пусто. Записанное клиенту
+    /// раньше уходит раньше.
+    fn relay(&self, _up: &Self::Up, _max: u64) -> impl Future<Output = Result<Option<usize>, ()>> {
+        core::future::ready(Err(()))
+    }
     /// Шлёт заголовок и за ним байты файла. После заголовка ошибка диска —
     /// только обрыв соединения.
     fn send_file<W: Write>(
@@ -2396,6 +2410,17 @@ async fn exchange<E: Env, R: Read, W: Write>(
             // Куском кадра протокола: в процессе HTTP каждый кусок — круг
             // к посреднику, 4 КиБ давали 256 кругов на мегабайт.
             let mut chunk = ubuf;
+            // Тело, которое не нужно самой входной точке, переносит ядро.
+            if env.relays() && long.is_none() && cache.is_none() && capture.is_none() {
+                while left > 0 {
+                    until(env, progress(), env.arrived(up)).await.ok_or(Stop::Close)?;
+                    match env.relay(up, left).await.map_err(|()| Stop::Close)? {
+                        Some(0) => return Err(Stop::Close),
+                        Some(n) => left -= n as u64,
+                        None => {}
+                    }
+                }
+            }
             if left > 0 {
                 chunk.resize(BODY_CHUNK, 0);
             }

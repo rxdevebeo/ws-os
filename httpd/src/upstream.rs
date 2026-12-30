@@ -32,6 +32,10 @@ impl Channel {
         self.conn.fd()
     }
 
+    pub fn conn(&self) -> &Conn {
+        &self.conn
+    }
+
     /// Ядро поверит в этом канале ответу на следующий запрос.
     pub fn is_believed(&self) -> bool {
         sys::call(Op::Believed, 0, self.fd().into(), &mut []) == 1

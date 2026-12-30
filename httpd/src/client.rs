@@ -741,6 +741,28 @@ impl wsos_gateway::Env for Env {
         assets::stored(&self.client, up.fd())
     }
 
+    fn relays(&self) -> bool {
+        true
+    }
+
+    async fn arrived(&self, up: &Channel) {
+        up.conn().filled().await;
+    }
+
+    async fn relay(&self, up: &Channel, max: u64) -> Result<Option<usize>, ()> {
+        let client = &self.client;
+        let empty = Cell::new(false);
+        let once = || {
+            let done = up.conn().relay(&client.conn, max)?;
+            Some(done.map(|n| {
+                empty.set(n.is_none());
+                n.unwrap_or(0)
+            }))
+        };
+        let n = client.push(once).await?;
+        Ok((!empty.get()).then_some(n))
+    }
+
     async fn send_file<W: Write>(
         &self,
         wr: &mut W,
