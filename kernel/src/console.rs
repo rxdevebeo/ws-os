@@ -1098,10 +1098,11 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             };
             // Вместе с файлом пропали отзывы и карантин: это не решение ключа
             // с узкими правами.
-            if lost && rights(out, "boot clear --lost").role != Role::Admin {
+            let admin = rights(out, command).role == Role::Admin;
+            if lost && !admin {
                 return Err(Code::Denied.with("boot clear --lost is for a key with role=admin").into());
             }
-            text = to_end(crate::boot::clear(no_volume, lost)).await?;
+            text = to_end(crate::boot::clear(no_volume, lost, admin)).await?;
         }
         // Заданное сейчас сменилось бы прежним, когда введут запасной ключ.
         Id::AuditRekey

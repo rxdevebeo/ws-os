@@ -198,6 +198,14 @@ python3 -I tools/console-schema.py error <<<"$out" || fail "предел час�
 refused no-release client release cancel
 echo "ok   предел частоты: отказ со сроком, у администратора предела нет"
 
+# Чтений — 120 в минуту; одним сеансом: вход на каждое не уложился бы в минуту.
+for _ in {1..140}; do echo uptime; done >"$work/many"
+many() { data=$work/many as "$1" || true; }
+out=$(many agent)
+grep -q "this key has used its 120 reads a minute" <<<"$out" || fail "чтения без предела: $(tail -n 3 <<<"$out")"
+grep -q "reads a minute" <<<"$(many client)" && fail "предел чтений у администратора"
+echo "ok   предел чтений: у ограниченного ключа есть, у администратора нет"
+
 # 7. Перезагрузка по предложению; остальные не переживают её.
 as agent reject "$n" >/dev/null || fail "reject"
 propose reboot

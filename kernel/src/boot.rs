@@ -1206,8 +1206,10 @@ pub fn text() -> String {
 }
 
 /// Команда консоли `boot clear [--no-volume|--lost]`: счётчики 0; в режиме
-/// восстановления — запустить программы.
-pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
+/// восстановления — запустить программы. Отчёт о сбое ядра гасит только
+/// администратор (`admin`): ключ, который лишь перезапускает, стёр бы
+/// единственный след.
+pub async fn clear(no_volume: bool, lost: bool, admin: bool) -> Result<String, Refusal> {
     if lost {
         let Some(why) = crate::volume::lost_refusal() else {
             return Err(Code::Failed.with("no system files of the volume are lost"));
@@ -1225,16 +1227,24 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
             "no data volume: programs would write /data in memory and lose it on reboot; {ON_VOLUME}; boot clear --no-volume starts them anyway"
         )));
     }
-    {
+    let (attempts, crashes) = {
         let mut st = STATE.lock();
-        st.attempts = 0;
+        let crashes = st.crashes.len();
         st.crashes.clear();
-    }
+        (core::mem::take(&mut st.attempts), crashes)
+    };
     crate::metrics::BOOT_ATTEMPTS.set(0);
     crate::metrics::BOOT_CRASHES_HOUR.set(0);
-    if let Err(e) = crate::crash::clear().await {
-        log!("boot", "{e}");
-    }
+    let report = if admin {
+        if let Err(e) = crate::crash::clear().await {
+            log!("boot", "{e}");
+        }
+        ""
+    } else if crate::crash::reported() {
+        "the report of the kernel failure stays: only an admin key hides it\n"
+    } else {
+        ""
+    };
     let mut is_saved = true;
     let saved = if crate::volume::mounted() {
         match save().await {
@@ -1250,11 +1260,10 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
     let done = |text: String| if is_saved { Ok(text) } else { Err(Code::Failed.with(text)) };
     crate::audit::record(
         "boot",
-        if no_volume {
-            "clear --no-volume"
-        } else {
-            "clear"
-        },
+        &alloc::format!(
+            "clear{}: attempts {attempts}, crashed boots {crashes}",
+            if no_volume { " --no-volume" } else { "" }
+        ),
     );
     if leave_recovery() {
         log!(
@@ -1269,8 +1278,8 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
             String::new()
         };
         return done(alloc::format!(
-            "boot attempts cleared ({saved}); programs started{missing}\n"
+            "boot attempts cleared ({saved}); programs started{missing}\n{report}"
         ));
     }
-    done(alloc::format!("boot attempts cleared ({saved})\n"))
+    done(alloc::format!("boot attempts cleared ({saved})\n{report}"))
 }

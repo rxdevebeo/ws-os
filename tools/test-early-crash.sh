@@ -5,7 +5,8 @@
 #     записан, пауза 30 с; вторая такая подряд — «1 подряд», пауза 60 с;
 #   - обычная загрузка видит 2 ранних сбоя подряд (boot_early_failures) и
 #     отчёт с причиной; после подключения тома метка снята — следующая
-#     загрузка чистая.
+#     загрузка чистая;
+#   - boot clear ключа с правом restart отчёт не гасит, администратора — гасит.
 # Паузы не выжидаются: QEMU останавливается, как только отчёт записан.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,6 +20,17 @@ mkdir -p "$work/app/bin"
 cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/hello" "$work/app/bin/hello"
 truncate -s 160M "$work/data.img"
 printf 'volume = true\n\n[program.hello]\ncommand = ["/bin/hello"]\nprofile = "unrestricted"\nrestart = false\n' >"$work/manifest.toml"
+keys=$work/ssh
+mkdir -p "$keys"
+for k in host_ed25519 client restarter; do ssh-keygen -q -t ed25519 -N "" -f "$keys/$k"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
+as() { # as КЛЮЧ команда…
+    local key=$1
+    shift
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/$key" wsos@127.0.0.1 "$@" </dev/null
+}
 export ROOTFS=$work/app MANIFEST=$work/manifest.toml MEMORY=1G TIMEOUT=300 DATA_DISK=$work/data.img
 trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 
@@ -67,8 +79,17 @@ log_has "WARNING: 2 boot(s) in a row failed before the data volume was mounted" 
 log_has "the previous boot ended with a kernel failure .*early-panic-test" || fail "нет причины в отчёте: $(grep -a 'boot:' "$log" | tail -3)"
 [[ $(metric boot_early_failures) == 2 ]] || fail "boot_early_failures=$(metric boot_early_failures)"
 [[ $(metric boot_kernel_failed) == 1 ]] || fail "boot_kernel_failed=$(metric boot_kernel_failed)"
-stop
 echo "ok   обычная загрузка после них: 2 ранних сбоя подряд, причина из отчёта"
+
+out=$(as client "key add can=restart expires=30d $(cat "$keys/restarter.pub")") || fail "key add: $out"
+out=$(as restarter boot clear) || fail "boot clear ключа restart: $out"
+[[ $out == *"only an admin key hides it"* ]] || fail "boot clear ключа restart молчит об отчёте: $out"
+[[ $(metric boot_kernel_failed) == 1 ]] || fail "ключ restart погасил отчёт о сбое"
+grep -q "early-panic-test" <<<"$(as client boot crash)" || fail "отчёт о сбое пропал"
+out=$(as client boot clear) || fail "boot clear: $out"
+[[ $out != *"only an admin key"* && $(metric boot_kernel_failed) == 0 ]] || fail "администратор не погасил отчёт: $out"
+stop
+echo "ok   отчёт о сбое гасит только администратор"
 
 normal 5
 log_lacks "in a row failed before the data volume" || fail "метка раннего этапа не снята"

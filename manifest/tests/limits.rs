@@ -1,16 +1,18 @@
 //! Пределы частоты ограниченных ключей (`limits.rs`).
 
 use wsos_manifest::commands::{COMMANDS, Effect, Id};
-use wsos_manifest::limits::{Class, Limits, WINDOW_S};
+use wsos_manifest::limits::{Class, Limits, READ_WINDOW_S, WINDOW_S};
 
 #[test]
-fn every_change_has_a_class() {
+fn every_command_has_a_class() {
     for c in COMMANDS {
-        let counted = Class::of(c).is_some();
+        let class = Class::of(c);
         // Подтверждение пробы ждут повторами: проба засчитана записью.
         let free = matches!(c.id, Id::Approve | Id::ReleaseConfirm);
-        let changes = c.effect != Effect::Read && !free;
-        assert_eq!(counted, changes, "{}", c.words);
+        let free = free || matches!(c.id, Id::Exit | Id::Quit);
+        assert_eq!(class.is_none(), free, "{}", c.words);
+        let reads = c.effect == Effect::Read && !free && c.id != Id::PlanPropose;
+        assert_eq!(class == Some(Class::Read), reads, "{}", c.words);
     }
 }
 
@@ -28,6 +30,23 @@ fn window_slides() {
     l.take(&a, Class::Rollback, 201).unwrap();
     l.take(&a, Class::Reboot, 100 + WINDOW_S).unwrap();
     assert!(l.take(&a, Class::Reboot, 100 + WINDOW_S).is_err());
+}
+
+/// Чтения считаются за минуту и отдельно от изменений.
+#[test]
+fn reads_have_a_short_window() {
+    let (a, b) = ([1; 32], [2; 32]);
+    let mut l = Limits::new();
+    l.take(&a, Class::Change, 0).unwrap();
+    for _ in 0..Class::Read.limit() {
+        l.take(&a, Class::Read, 10).unwrap();
+    }
+    assert_eq!(l.take(&a, Class::Read, 15), Err(READ_WINDOW_S as u64 - 5));
+    l.take(&b, Class::Read, 15).unwrap();
+    l.take(&a, Class::Change, 15).unwrap();
+    l.take(&a, Class::Read, 10 + READ_WINDOW_S).unwrap();
+    assert_eq!(l.of(Class::Read).count(), 2, "старые чтения забыты");
+    assert_eq!(l.of(Class::Change).count(), 2, "изменения помнятся час");
 }
 
 #[test]

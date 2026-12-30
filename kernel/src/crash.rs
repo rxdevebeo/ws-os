@@ -576,6 +576,11 @@ pub fn text(lines: usize) -> String {
     t
 }
 
+/// Есть ли непогашенный отчёт.
+pub fn reported() -> bool {
+    PREVIOUS.lock().is_some()
+}
+
 /// `boot clear`: отчёт прочитан — погасить и на диске.
 pub async fn clear() -> Result<(), &'static str> {
     if PREVIOUS.lock().take().is_none() {

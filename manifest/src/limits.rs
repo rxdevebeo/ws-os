@@ -1,12 +1,15 @@
 //! Пределы частоты ограниченных ключей: сколько раз в час ключ меняет
-//! сервер. Ошибшийся агент или CI упирается в предел, а не перезапускает
+//! сервер и сколько раз в минуту читает: поиск по журналу или счётчикам в
+//! цикле занимал бы CPU 0, на котором работает и сеть. Ошибшийся агент или CI упирается в предел, а не перезапускает
 //! всё по кругу. Администратору предел не мешает.
 
 use crate::commands::{Command, Effect, Id};
 use alloc::vec::Vec;
 
-/// Окно счёта, с.
+/// Окно счёта изменений, с.
 pub const WINDOW_S: i64 = 3600;
+/// Окно счёта чтений, с.
+pub const READ_WINDOW_S: i64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -19,11 +22,13 @@ pub enum Class {
     Propose,
     /// Прочие изменения: перезапуск, правила, настройки.
     Change,
+    /// Команда чтения; `log -f` и `watch` — одна, сколько бы ни шли.
+    Read,
 }
 
 impl Class {
-    /// `None` — команда ничего не меняет или её считают по тому, что она
-    /// выполнит (`approve`).
+    /// `None` — выход из консоли или команда, которую считают по тому, что
+    /// она выполнит (`approve`).
     pub fn of(command: &Command) -> Option<Class> {
         Some(match command.id {
             Id::ReleaseSet | Id::ReleaseLive => Class::Release,
@@ -34,12 +39,13 @@ impl Class {
             Id::Reboot => Class::Reboot,
             Id::Propose | Id::PlanPropose => Class::Propose,
             Id::Approve => return None,
-            _ if command.effect == Effect::Read => return None,
+            Id::Exit | Id::Quit => return None,
+            _ if command.effect == Effect::Read => Class::Read,
             _ => Class::Change,
         })
     }
 
-    /// Раз в час.
+    /// Раз за [`Class::window`].
     pub fn limit(self) -> usize {
         match self {
             Class::Release => 20,
@@ -47,6 +53,16 @@ impl Class {
             Class::Reboot => 6,
             Class::Propose => 20,
             Class::Change => 60,
+            // Выкатка ждёт пробу запросом раз в 2 с, метрики — раз в 15 с.
+            Class::Read => 120,
+        }
+    }
+
+    /// Окно счёта, с.
+    pub fn window(self) -> i64 {
+        match self {
+            Class::Read => READ_WINDOW_S,
+            _ => WINDOW_S,
         }
     }
 
@@ -57,6 +73,7 @@ impl Class {
             Class::Reboot => "reboots",
             Class::Propose => "proposals",
             Class::Change => "changes",
+            Class::Read => "reads",
         }
     }
 }
@@ -72,12 +89,12 @@ impl Limits {
 
     /// Засчитывает попытку; `Err` — предел, через сколько секунд повторить.
     pub fn take(&mut self, key: &[u8; 32], class: Class, now: i64) -> Result<(), u64> {
-        self.0.retain(|x| now - x.2 < WINDOW_S);
+        self.0.retain(|x| now - x.2 < x.1.window());
         let mut used = self.0.iter().filter(|x| x.0 == *key && x.1 == class);
         // Записи — по порядку времени: самая старая освободится первой.
         let oldest = used.clone().next().map_or(now, |x| x.2);
         if used.by_ref().count() >= class.limit() {
-            return Err((oldest + WINDOW_S - now).max(1).unsigned_abs());
+            return Err((oldest + class.window() - now).max(1).unsigned_abs());
         }
         self.0.push((*key, class, now));
         Ok(())

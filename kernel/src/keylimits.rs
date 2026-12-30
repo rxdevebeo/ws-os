@@ -47,9 +47,10 @@ pub async fn spend(key: &[u8; 32], command: &Command) -> Result<(), Refusal> {
     };
     if let Err(after) = LIMITS.lock().take(key, class, uptime()) {
         let text = alloc::format!(
-            "this key has used its {} {} an hour: try again in {after} s; an admin key has no limit",
+            "this key has used its {} {} {}: try again in {after} s; an admin key has no limit",
             class.limit(),
-            class.name()
+            class.name(),
+            if class == Class::Read { "a minute" } else { "an hour" }
         );
         return Err(Refusal {
             after_s: Some(after),
