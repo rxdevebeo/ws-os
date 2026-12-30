@@ -417,22 +417,22 @@ pub async fn run_on<B: BlockBuf>(
     items: &mut [(u64, B)],
 ) -> Result<(), Error> {
     match dev {
-        Device::Nvme(dev) => dev.run(op, items).await,
+        Device::Nvme(dev) => dev.run(op, items, SPIN_US).await,
         Device::ReleasePair(primary, peer) => {
-            let result = primary.run(op, items).await;
+            let result = primary.run(op, items, SPIN_US).await;
             if op == Op::Read && result.is_ok() {
                 return result;
             }
             let other = peer.lock().clone();
             if op == Op::Read {
                 return match other {
-                    Some(other) => other.run(op, items).await,
+                    Some(other) => other.run(op, items, SPIN_US).await,
                     None => result,
                 };
             }
             result?;
             if let Some(other) = other
-                && other.run(op, items).await.is_err()
+                && other.run(op, items, SPIN_US).await.is_err()
             {
                 *peer.lock() = None;
                 log!(
@@ -459,6 +459,7 @@ pub async fn run_shared<B: BlockBuf>(
     match dev {
         Device::Virtio(dev) if !alone => dev.run_on(op, items, 0).await,
         Device::Storvsc(dev) if !alone => dev.run(op, items, 0).await,
+        Device::Nvme(dev) if !alone => dev.run(op, items, 0).await,
         _ => run_on(dev, op, items).await,
     }
 }
@@ -586,6 +587,31 @@ pub fn disks() -> Vec<Found> {
         found.extend(storvsc::disks());
         found
     })
+}
+
+/// Диски, из которых хранилище `what` (`/files`, `/db`) выбирает своё, и можно
+/// ли разметить пустой. Назначенный NVMe (`storage/nvme-*`) — единственный
+/// кандидат, и [`give_back`] после него не зовут: общий список не тронут.
+/// `None` — назначение с ошибкой: другой диск вместо него не берут.
+pub fn candidates(
+    subsystem: &'static str,
+    what: &str,
+    nvme: crate::nvme::Selection,
+) -> Option<(Vec<Found>, bool)> {
+    match nvme {
+        None => Some((disks(), true)),
+        Some(Ok((disk, format))) => Some((
+            alloc::vec![Found {
+                name: alloc::format!("NVMe {what}"),
+                disk: Device::Nvme(disk),
+            }],
+            format,
+        )),
+        Some(Err(e)) => {
+            log!(subsystem, "ERROR: NVMe {what}: {e}: {what} answers EIO");
+            None
+        }
+    }
 }
 
 pub fn give_back(disks: Vec<Found>) {

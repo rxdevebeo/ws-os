@@ -18,7 +18,11 @@
                                         IPv6 машины — AWS_IPV6 у launch. Удаляет её down
     tools/aws.py launch AMI TYPE GROUP [KEY]
                                         машина (AMI или linux — последний Amazon Linux 2023)
-                                        в группе GROUP; печатает "id публичный частный"
+                                        в группе GROUP; печатает "id публичный частный".
+                                        AWS_EMPTY_DISKS="sdf sdg" — с пустыми томами по 2 ГиБ под
+                                        этими именами, они удаляются вместе с машиной
+    tools/aws.py restart ID             остановить принудительно (как сбой питания) и запустить;
+                                        печатает "публичный частный"
     tools/aws.py snapshot IMG NAME      образ диска → снимок EBS; печатает id снимка
     tools/aws.py launch-disk AMI TYPE GROUP SNAP [KEY]
                                         как launch, плюс том из снимка SNAP под /dev/sdf, который
@@ -321,6 +325,11 @@ def launch(ami, itype, gid, key=None, disk=None):
                       "BlockDeviceMapping.1.Ebs.SnapshotId": disk,
                       "BlockDeviceMapping.1.Ebs.VolumeType": "gp3",
                       "BlockDeviceMapping.1.Ebs.DeleteOnTermination": "false"})
+    for i, name in enumerate(os.environ.get("AWS_EMPTY_DISKS", "").split(), 2):
+        extra.update({f"BlockDeviceMapping.{i}.DeviceName": f"/dev/{name}",
+                      f"BlockDeviceMapping.{i}.Ebs.VolumeSize": 2,
+                      f"BlockDeviceMapping.{i}.Ebs.VolumeType": "gp3",
+                      f"BlockDeviceMapping.{i}.Ebs.DeleteOnTermination": "true"})
     last = None
     for subnet in subnets:
         try:
@@ -366,6 +375,10 @@ def attach(instance, volume):
     ec2("AttachVolume", InstanceId=instance, VolumeId=volume, Device="/dev/sdf")
     wait("том подключён", lambda: texts(ec2("DescribeVolumes", **{"VolumeId.1": volume}),
                                          ".//volumeSet/item/attachmentSet/item/status") == ["attached"])
+    return restart(instance)
+
+
+def restart(instance):
     # WS-OS не отвечает на мягкую остановку ACPI: принудительно.
     ec2("StopInstances", Force="true", **{"InstanceId.1": instance})
     wait("машина остановлена", lambda: addresses(instance)[0] == ["stopped"], 600)
@@ -481,6 +494,8 @@ def main(argv):
         print(instance, public, private, data_volume(instance))
     elif cmd == "attach" and len(argv) == 4:
         print(*attach(argv[2], argv[3]))
+    elif cmd == "restart" and len(argv) == 3:
+        print(*restart(argv[2]))
     elif cmd == "terminate" and len(argv) == 3:
         terminate(argv[2])
     elif cmd == "eip" and len(argv) == 2:

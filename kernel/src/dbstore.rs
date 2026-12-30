@@ -581,12 +581,17 @@ async fn unseal(places: &[Option<Place>], items: &mut [(u64, Frame)]) -> Result<
 // --- Монтирование -------------------------------------------------------------
 
 /// Монтирует хранилище (у программы есть `db = true`): диск с ним, иначе
-/// первый пустой. Зовётся после тома `/data` и `/files`: те свои диски взяли.
-pub fn init() {
+/// первый пустой; назначенный NVMe — только его. Зовётся после тома `/data` и
+/// `/files`: те свои диски взяли.
+pub fn init(nvme: crate::nvme::Selection) {
+    let given = nvme.is_some();
+    let Some((disks, may_format)) = blk::candidates("db", MOUNT, nvme) else {
+        return;
+    };
     let mut rest = Vec::new();
     let (mut found, mut blank) = (None, None);
     let mut broken: Option<String> = None;
-    for mut d in blk::disks() {
+    for mut d in disks {
         if found.is_some() {
             rest.push(d);
             continue;
@@ -630,7 +635,16 @@ pub fn init() {
         rest.extend(blank.take());
     }
     blank = crate::volume::spared("db", blank, broken.as_deref());
-    blk::give_back(rest);
+    if !given {
+        blk::give_back(rest);
+    }
+    if !may_format && let Some(d) = blank.take() {
+        log!(
+            "db",
+            "WARNING: {}: blank, but its assignment says mount, not format",
+            d.name
+        );
+    }
     if let Some(mut d) = blank {
         match Store::format_as(&mut d.disk, Box::new(Sum), storage::DB) {
             Ok(s) => {

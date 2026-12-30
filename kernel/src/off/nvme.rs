@@ -7,7 +7,7 @@ use crate::blk::Op;
 use alloc::string::String;
 use wsos_store::{BLOCK, BlockBuf, Error};
 
-const IO_PAIRS: usize = 5; // как в драйвере: /data, слоты, сайт и два зеркала
+const IO_PAIRS: usize = 7; // как в драйвере: /data, слоты, сайт, два зеркала, /files и /db
 
 #[derive(Clone)]
 pub enum Disk {}
@@ -63,7 +63,12 @@ impl Disk {
         match *self {}
     }
 
-    pub async fn run<B: BlockBuf>(&self, _op: Op, _items: &mut [(u64, B)]) -> Result<(), Error> {
+    pub async fn run<B: BlockBuf>(
+        &self,
+        _op: Op,
+        _items: &mut [(u64, B)],
+        _spin_us: u64,
+    ) -> Result<(), Error> {
         match *self {}
     }
 }
@@ -78,6 +83,8 @@ pub fn select_boot_disks() -> [Selection; IO_PAIRS] {
         "storage/nvme-site",
         "storage/nvme-mirror",
         "storage/nvme-releases-mirror",
+        "storage/nvme-files",
+        "storage/nvme-db",
     ]
     .map(|name| {
         crate::secrets::get(name).map(|_| {

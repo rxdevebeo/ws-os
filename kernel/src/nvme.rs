@@ -20,7 +20,7 @@ use core::task::{Poll, Waker};
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 use wsos_store::{BlockBuf, Error};
 
-use crate::blk::{ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US};
+use crate::blk::{ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US};
 use crate::sync::IrqMutex;
 use crate::{memory, pci, time};
 
@@ -39,14 +39,14 @@ const MAX_BLOCKS: usize = 32;
 /// Список PRP гнезда: все страницы команды, кроме первой.
 const LIST_BYTES: usize = MAX_BLOCKS * size_of::<u64>();
 const LIST_PAGES: usize = SLOTS * LIST_BYTES / PAGE;
-/// Столько ждать ответа на месте, если диск отвечает так быстро.
-const SPIN_US: u64 = 100;
 /// Как часто читать регистр состояния, пока ответов нет: чтение регистра
 /// уходит к устройству и стоит микросекунды.
 const STATUS_CHECK_US: u64 = 5_000;
 const ADMIN: u16 = 0;
-const IO_PAIRS: usize = 5; // /data, слоты выпусков, диск сайта и два зеркала
+const IO_PAIRS: usize = 7; // /data, слоты выпусков, диск сайта, два зеркала, /files и /db
 const SITE_WAITER: usize = 2;
+/// С этой роли — `/files` и `/db`.
+const FILES_WAITER: usize = 5;
 const IO_VECTOR: u16 = 1; // запись 0 зарезервирована за Admin CQ
 const CAP: usize = 0x00;
 const INTMS: usize = 0x0c;
@@ -974,6 +974,9 @@ struct Target<'a> {
     ident: Ident<'a>,
     nsid: u32,
     format: bool,
+    /// Диск новый, но отдаёт шум вместо нулей (том EBS): перед разметкой его
+    /// начало и конец обнуляются, если на них нет ничего, кроме шума.
+    fresh: bool,
     guid: Option<[u8; 16]>,
 }
 
@@ -1015,7 +1018,7 @@ impl Ident<'_> {
 
 impl<'a> Target<'a> {
     /// BDF (или `*`), серийный номер (или `ebs ИМЯ`), NSID и режим
-    /// (mount/format), по одному полю на строку.
+    /// (mount/format/new), по одному полю на строку.
     fn parse(config: &'a [u8]) -> Result<Self> {
         let mut lines = core::str::from_utf8(config)
             .map_err(|_| "invalid NVMe disk config")?
@@ -1040,10 +1043,11 @@ impl<'a> Target<'a> {
             .and_then(|line| line.trim().parse().ok())
             .filter(|&n| n != 0 && n != u32::MAX)
             .ok_or("invalid NSID")?;
-        let format = match lines.next().map(str::trim) {
-            Some("mount") => false,
-            Some("format") => true,
-            _ => return Err("expected mount or format"),
+        let (format, fresh) = match lines.next().map(str::trim) {
+            Some("mount") => (false, false),
+            Some("format") => (true, false),
+            Some("new") => (true, true),
+            _ => return Err("expected mount, format or new"),
         };
         let guid = lines
             .next()
@@ -1063,6 +1067,7 @@ impl<'a> Target<'a> {
             ident,
             nsid,
             format,
+            fresh,
             guid,
         })
     }
@@ -1122,7 +1127,27 @@ impl<'a> Target<'a> {
                 disk.range.blocks
             );
         }
+        if self.fresh {
+            self.prepare(&disk);
+        }
         Ok((disk, self.format))
+    }
+
+    /// Режим `new`. Что бы ни вышло, решает владелец роли: размечает он
+    /// только пустой диск.
+    fn prepare(&self, disk: &Disk) {
+        use wsos_store::fresh::{Fresh, prepare};
+        let name = format_args!("{} ns {}", self.bdf, self.nsid);
+        match prepare(&mut crate::blk::Device::Nvme(disk.clone())) {
+            Ok(Fresh::Cleared) => log!("nvme", "{name}: new disk with noise instead of zeros: cleared"),
+            // Уже размечен или пуст.
+            Ok(Fresh::Zero | Fresh::Used(0)) => {}
+            Ok(Fresh::Used(at)) => log!(
+                "nvme",
+                "WARNING: {name}: not a new disk, there is data in block {at}: left alone"
+            ),
+            Err(e) => log!("nvme", "WARNING: {name}: cannot check whether the disk is new: {e:?}"),
+        }
     }
 
     fn configure(
@@ -1216,6 +1241,8 @@ pub fn select_boot_disks() -> [Selection; IO_PAIRS] {
         "storage/nvme-site",
         "storage/nvme-mirror",
         "storage/nvme-releases-mirror",
+        "storage/nvme-files",
+        "storage/nvme-db",
     ]
     .map(|name| crate::secrets::get(name).map(Target::parse));
     // Адрес `*` — контроллер с нужным серийным номером или именем EBS; дальше
@@ -1277,6 +1304,8 @@ pub fn select_boot_disks() -> [Selection; IO_PAIRS] {
                     "NVMe namespace assigned to both /data and releases"
                 } else if other_index == SITE_WAITER {
                     "NVMe namespace assigned to both the site and a writable disk role"
+                } else if other_index >= FILES_WAITER {
+                    "NVMe namespace assigned to /files or /db and another disk role"
                 } else {
                     "NVMe namespace assigned to the mirror and another disk role"
                 };
@@ -1404,7 +1433,7 @@ impl Disk {
                 out[4..8].copy_from_slice(&lbas.to_le_bytes());
                 out[8..].copy_from_slice(&((start + self.range.start) * per).to_le_bytes());
             }
-            self.run(Op::Discard, &mut [(part.len() as u64, list)])
+            self.run(Op::Discard, &mut [(part.len() as u64, list)], SPIN_US)
                 .await?;
         }
         Ok(())
@@ -1596,11 +1625,13 @@ impl Disk {
     /// Выполняет `op` над всеми `items`: в очереди сразу столько команд,
     /// сколько можно, порядок не задан. Возврат — когда завершились все;
     /// первая ошибка останавливает постановку новых. Брошенная пачка
-    /// дожидается своих команд в `Drop`.
+    /// дожидается своих команд в `Drop`. Быстрого диска на месте ждёт не
+    /// дольше `spin_us`.
     pub async fn run<B: BlockBuf>(
         &self,
         op: Op,
         items: &mut [(u64, B)],
+        spin_us: u64,
     ) -> core::result::Result<(), Error> {
         let mut batch = Batch::new(self, op);
         let mut next = 0;
@@ -1622,7 +1653,7 @@ impl Disk {
             let room = batch.error.is_none() && next < items.len();
             // Быстрый диск (локальный SSD, QEMU) отвечает за десятки
             // микросекунд: подождать на месте дешевле, чем засыпать.
-            let until = time::uptime_us() + SPIN_US;
+            let until = time::uptime_us() + spin_us;
             let mut ready = batch.ready(room);
             while !ready && batch.fast && time::uptime_us() < until {
                 core::hint::spin_loop();

@@ -191,13 +191,18 @@ fn list(names: &[String]) -> String {
 }
 
 /// Монтирует хранилище (у программы есть `files = true`): диск с ним, иначе
-/// первый пустой. Зовётся после тома `/data`: тот свой диск уже взял.
-pub fn init() {
+/// первый пустой; назначенный NVMe — только его. Зовётся после тома `/data`:
+/// тот свой диск уже взял.
+pub fn init(nvme: crate::nvme::Selection) {
+    let given = nvme.is_some();
+    let Some((disks, may_format)) = blk::candidates("files", MOUNT, nvme) else {
+        return;
+    };
     let mut rest = Vec::new();
     let (mut found, mut blank) = (None, None);
     let mut broken: Option<String> = None;
     let mut other: Vec<String> = Vec::new();
-    for mut d in blk::disks() {
+    for mut d in disks {
         if found.is_some() {
             rest.push(d);
             continue;
@@ -224,7 +229,16 @@ pub fn init() {
         rest.extend(blank.take());
     }
     blank = crate::volume::spared("files", blank, broken.as_deref());
-    blk::give_back(rest);
+    if !given {
+        blk::give_back(rest);
+    }
+    if !may_format && let Some(d) = blank.take() {
+        log!(
+            "files",
+            "WARNING: {}: blank, but its assignment says mount, not format",
+            d.name
+        );
+    }
     if let Some(mut d) = blank {
         match Store::format(&mut d.disk) {
             Ok(s) => {

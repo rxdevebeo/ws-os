@@ -122,7 +122,7 @@ async fn read_nvme(
         // к диску ждал бы ответа на месте вместе со всем ядром.
         let disk = disk.clone();
         page = crate::executor::detached(async move {
-            disk.run(Op::Read, &mut page).await.map(|()| page)
+            disk.run(Op::Read, &mut page, crate::blk::SPIN_US).await.map(|()| page)
         })
         .await?;
         let offset = (lba % SECTORS_PER_NVME_BLOCK) as usize * BLOCK_SIZE;
