@@ -15,9 +15,11 @@
 #             vault reset и tools/secrets-send.sh;
 #   lost      на томе испорчен служебный файл с запретами (карантин): ядро
 #             помнит, что записало его, и программ не запускает, пока
-#             администратор не примет потерю (boot clear --lost);
+#             администратор не примет потерю (boot clear --lost); то же, когда
+#             пропали обе копии самого списка, а счётчика в TPM ещё нет;
 #   rollback  диск тома заменён прежней копией: машина заперта, запасной ключ
-#             принимает том; пропал список отзывов — остаётся только ключ
+#             принимает том, а смена доступа к SSH ждёт подтверждения и
+#             после этого; пропал список отзывов — остаётся только ключ
 #             владельца; стёртый том не сходит за первую загрузку;
 #   pin       запертая машина помнит, что ключ FIDO2 образа принимается только
 #             с PIN;
@@ -431,6 +433,32 @@ EOF
     wait_log "token: 11 bytes" 30 || fail "после принятой потери и перезагрузки: $(shown)"
     log_lacks "is lost or changed" || fail "потеря не принята насовсем"
     echo "ok   испорченный файл карантина: программы ждут администратора, boot clear --lost запускает их"
+
+    grep -q "does not remember the state of the volume yet" <<<"$(console vault)" || fail "счётчик уже заведён: $(console vault)"
+    off
+    python3 -I - "$DATA_DISK" <<'EOF' || fail "двух копий списка на диске нет"
+import re, sys
+disk = open(sys.argv[1], "r+b")
+found = [m.start() for m in re.finditer(rb"files [a-z,-]+\nrules_reset ", disk.read())]
+for at in found:
+    disk.seek(at)
+    disk.write(b"x")
+sys.exit(0 if len(found) >= 2 else 1)
+EOF
+    # Был ли отозван ключ входа, теперь не узнать: SSH тоже выключен. Вторая
+    # загрузка читает уже новый список, и потеря в нём записана.
+    for when in "" "после перезагрузки"; do
+        WSOS_EXPECT_ERROR='ERROR: .*\.wsos/\|ssh: ERROR: disabled: login keys\|no programs started' boot
+        wait_log "ERROR: .wsos/index was written on this volume and is lost" 5 || fail "о потере списка не сказано $when: $(shown)"
+        wait_log "ssh: ERROR: disabled: login keys on the volume are lost" 5 || fail "SSH включён без списка $when: $(shown)"
+        wait_log "system files of the volume are lost: index.*no programs started" 5 || fail "программы не удержаны $when: $(shown)"
+        wait_log "$open_log" 5 || fail "ключ не открылся $when: $(shown)"
+        sleep 5
+        log_lacks "token: " || fail "программа запущена без списка служебных файлов $when"
+        off
+    done
+    log_lacks "WARNING: .wsos/index is ignored" || fail "новый список не записан: $(shown)"
+    echo "ok   пропали обе копии списка служебных файлов: ни программ, ни SSH, и после перезагрузки"
 fi
 
 if part rollback; then
@@ -470,13 +498,17 @@ if part rollback; then
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
     log_lacks "token: " || fail "программа получила секрет с прежнего тома"
+    out=$(console allow ssh add 10.0.2.2) || fail "allow ssh на запертой машине: $out"
     out=$(run_ssh vault recover <<<"$spare") || fail "vault recover: $out"
     grep -q "check who may log in" <<<"$out" || fail "vault recover: $out"
+    grep -q "SSH access change not confirmed" <<<"$(console rules)" || fail "открытие ключа отменило смену доступа к SSH: $(console rules)"
+    out=$(console rules confirm) || fail "rules confirm после открытия ключа: $out"
     wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
     del_key revoked
     reboot
     opened
     revoked "после принятого тома"
+    grep -q "allow ssh add 10.0.2.2" <<<"$(console rules)" || fail "подтверждённая смена доступа к SSH пропала: $(console rules)"
     echo "ok   прежняя копия тома: машина заперта, запасной ключ владельца её принимает"
 
     # Испорчены список отзывов и карантин, а образ другой: проверить том нечем.

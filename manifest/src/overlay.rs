@@ -441,6 +441,18 @@ impl Lists {
         }
         (applied, skipped)
     }
+
+    /// Применяет поверх `done` изменения `from`, сделанные отдельно. Отказ —
+    /// такое здесь уже есть. `true` — что-то добавилось.
+    pub fn carry(&mut self, done: &mut Vec<Change>, from: &[Change]) -> bool {
+        let before = done.len();
+        for c in from {
+            if self.apply(c).is_ok() {
+                done.push(c.clone());
+            }
+        }
+        done.len() > before
+    }
 }
 
 /// Уплотнение файла изменений (FAILURES В7): кратчайший список от списков

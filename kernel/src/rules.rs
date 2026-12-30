@@ -205,21 +205,35 @@ pub fn init(m: &wsos_manifest::Manifest) -> bool {
         );
         changes = applied;
     }
-    let before = STATE.lock().as_ref().map_or_else(Vec::new, |st| {
-        st.pending.as_ref().map_or(&st.changes, |p| &p.changes).clone()
+    // Подтверждённое, а за ним — всё, вместе с ждущим подтверждения.
+    let (before, waiting) = STATE.lock().as_ref().map_or_else(Default::default, |st| match &st.pending {
+        Some(p) => (
+            p.changes.clone(),
+            Some((st.changes.clone(), p.id, p.until_us, p.session)),
+        ),
+        None => (st.changes.clone(), None),
     });
-    let mut carried = false;
-    for c in before {
-        // Отказ — на томе то же самое уже есть.
-        if lists.apply(&c).is_ok() {
-            changes.push(c);
-            carried = true;
-        }
-    }
+    let carried = lists.carry(&mut changes, &before);
     if changes.len() > overlay::MAX_CHANGES
         && let Some(short) = overlay::compact(&base, &lists)
     {
         changes = short;
+    }
+    // Изменение доступа к SSH ждёт и дальше: срок и сеанс прежние, а откат
+    // вернёт и то, что пришло с тома (аудит 25 декабря 2026, CON-6).
+    let mut pending = None;
+    if let Some((all, id, until_us, session)) = waiting {
+        let confirmed = (lists.clone(), changes.clone());
+        lists.carry(&mut changes, &all);
+        if lists.ssh != confirmed.0.ssh {
+            pending = Some(Pending {
+                lists: confirmed.0,
+                changes: confirmed.1,
+                id,
+                until_us,
+                session,
+            });
+        }
     }
     apply(&lists);
     // Мест на 8080 немного, и при живых программах он нужен только владельцу:
@@ -240,7 +254,7 @@ pub fn init(m: &wsos_manifest::Manifest) -> bool {
         lists,
         changes,
         parked: Vec::new(),
-        pending: None,
+        pending,
     });
     carried
 }
