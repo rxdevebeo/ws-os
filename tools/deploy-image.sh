@@ -3,7 +3,8 @@
 #
 # build_deploy_image FIRMWARE IMG — собрать release-образ с ramdisk сайта и
 # секретами (ключ хоста SSH, TLS, секреты владельца) в IMG. Каталог секретов
-# и сам образ удаляются при выходе из скрипта: образ содержит секреты.
+# и сам образ удаляются при выходе из скрипта: образ содержит секреты. Ловушка
+# EXIT у скрипта одна: свои временные файлы он кладёт в массив deploy_trash.
 #
 # Переменные окружения те же, что у tools/hetzner.sh deploy: BUN, APP,
 # MANIFEST, HOSTILE, WSOS_TLS_CERT, WSOS_TLS_KEY, WSOS_SSH_DIR,
@@ -13,9 +14,20 @@
 # tools/secrets-send.sh; манифест — с tpm = "required", чтобы
 # без TPM программы не заработали с пустыми секретами.
 
+# Переменные окружения, которые меняют само ядро: забытая от прогона тестов
+# открыла бы на сервере тестовые маршруты.
+kernel_settings() {
+    comm -12 <(compgen -e | LC_ALL=C sort) \
+        <(grep -rhoE 'option_env!\("WSOS_[A-Z0-9_]+"' kernel/src | cut -d'"' -f2 | LC_ALL=C sort -u)
+    [[ -z ${FEATURES:-} ]] || echo "FEATURES=$FEATURES"
+}
+
 build_deploy_image() {
     local firmware=$1
     img=$2
+    local settings
+    settings=$(kernel_settings | tr '\n' ' ')
+    [[ -z $settings ]] || echo "ВНИМАНИЕ: ядро собирается с настройками из окружения: $settings" >&2
     if [[ ${SEAL:-0} == 1 ]]; then
         [[ $firmware == uefi ]] ||
             { echo "SEAL=1: с BIOS загрузчик ничего не измеряет, ключ под такие значения не запечатать — нужна прошивка uefi" >&2; exit 2; }
@@ -50,7 +62,7 @@ build_deploy_image() {
     # ядре. Каталог — во временном каталоге, образ с секретами после записи
     # удаляется.
     secrets=$(mktemp -d)
-    trap 'rm -rf "$secrets" "$img" "${img%.img}.ramdisk"' EXIT
+    trap 'rm -rf "$secrets" "$img" "${img%.img}.ramdisk" "${deploy_trash[@]}"' EXIT
     local ssh_dir=${WSOS_SSH_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/wsos/ssh}
     if [[ -f $ssh_dir/host_ed25519 ]]; then
         mkdir -p "$secrets/ssh"

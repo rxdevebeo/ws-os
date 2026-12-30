@@ -160,6 +160,7 @@ deploy)
         done
         NET_IPV4=$(mktemp)
         trap 'rm -f -- "$NET_IPV4"' EXIT
+        deploy_trash=("$NET_IPV4")
         {
             printf 'ipv4_address = "%s"\nipv4_gateway = "%s"\ndhcp = false\n' "$ipv4" "$gw"
             [[ -n ${dns// /} ]] && printf 'dns = [%s]\n' "$(printf '"%s", ' $dns | sed 's/, $//')"
