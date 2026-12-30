@@ -36,11 +36,13 @@ jobs:
       # MariaDB собраны (libstdc++, OpenSSL, SQLite), попадают в базу отсюда.
       # Обновляются все установленные библиотеки: образ машины отстаёт, а
       # список имён был бы неполным.
+      # Кроме -dev: за ними приходят компиляторы и медленное скачивание. Нужный
+      # новой библиотеке -dev apt обновит сам.
       - name: Current system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl binutils gcc libc6-dev python3 python3.12 tzdata libaio1t64 liburing2 libnuma1 libncurses6
-          dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 'lib*' | awk '$1 == "ii" { print $2 }' |
+          dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 'lib*' | awk '$1 == "ii" && $2 !~ /-dev(:|$)/ { print $2 }' |
             xargs sudo apt-get install -y --no-install-recommends --only-upgrade
       - name: User namespaces for the Ruby chroot
         if: matrix.base == 'ruby'
