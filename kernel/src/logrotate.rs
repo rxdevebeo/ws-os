@@ -62,6 +62,12 @@ fn in_place(t: &mut Tree, f: &Found) -> bool {
         .is_some_and(|n| matches!(&n.kind, Kind::Mem(m) if Arc::ptr_eq(m, &f.file)))
 }
 
+/// Номер прежней части файла `f`: заменить можно её, а не то, что под этим
+/// именем появится позже.
+fn old_part(t: &mut Tree, f: &Found) -> Option<u64> {
+    t.get(&alloc::format!("{}{}", f.path, logfiles::OLD)).map(|n| n.ino)
+}
+
 fn remove(f: &Found) -> bool {
     fs::with(0, |t| in_place(t, f) && t.remove(&f.path, false).is_ok()).unwrap_or(false)
 }
@@ -69,14 +75,13 @@ fn remove(f: &Found) -> bool {
 const EBUSY: i64 = -16;
 const ENOSPC: i64 = -28;
 
-/// `EBUSY` — файлом сейчас занята программа, и он прежний.
-async fn shorten(f: &Found, longest: u64) -> Result<(), i64> {
+/// `before` — [`old_part`] до начала работы. `EBUSY` — файлом сейчас занята
+/// программа, и он прежний.
+async fn shorten(f: &Found, before: Option<u64>, longest: u64) -> Result<(), i64> {
     let old = alloc::format!("{}{}", f.path, logfiles::OLD);
-    let number = |t: &mut Tree| t.get(&old).map(|n| n.ino);
-    let before = fs::with(0, number)?;
     let place = |copy: Arc<MemFile>, restart: Restart| {
         fs::with(0, |t| {
-            if !in_place(t, f) || number(t) != before || !restart.ready() {
+            if !in_place(t, f) || old_part(t, f) != before || !restart.ready() {
                 return Err(EBUSY);
             }
             if before.is_some() {
@@ -95,10 +100,21 @@ async fn shorten(f: &Found, longest: u64) -> Result<(), i64> {
 
 /// Места на копию нет: уходит прежняя часть, а не поможет и это — весь файл,
 /// иначе он забрал бы место у данных. `Ok(false)` — строки потеряны.
-async fn squeeze(f: &Found, longest: u64) -> Result<bool, i64> {
+async fn squeeze(f: &Found, before: Option<u64>, longest: u64) -> Result<bool, i64> {
     let old = alloc::format!("{}{}", f.path, logfiles::OLD);
-    if fs::with(0, |t| t.remove(&old, false).is_ok()).unwrap_or(false) {
-        match shorten(f, longest).await {
+    fs::with(0, |t| {
+        // Программа сама перенесла файл под имя прежней части или заменила её.
+        if !in_place(t, f) || old_part(t, f) != before {
+            return Err(EBUSY);
+        }
+        before.map_or(Ok(()), |_| t.remove(&old, false).map(|_| ()))
+    })??;
+    if before.is_some() {
+        // Место удалённого файла держит том, пока удаление не на диске.
+        if let Some(owner) = f.file.data_owner() {
+            crate::volume::make_room(&owner).await;
+        }
+        match shorten(f, None, longest).await {
             Err(ENOSPC) => {}
             done => return done.map(|()| true),
         }
@@ -110,22 +126,28 @@ async fn squeeze(f: &Found, longest: u64) -> Result<bool, i64> {
     f.file.drain_tail(0, place).await.map(|()| false)
 }
 
-async fn keep(p: &Process) {
+/// `over` — программы, о которых уже сказано, что их логи не уместить.
+async fn keep(p: &Process, over: &mut Vec<String>) {
     let longest = logfiles::longest(p.log_files_mib);
     let (mut short, mut gone, mut lost, mut failed) = (0, 0, 0, None);
     for pattern in &p.log_files {
-        for f in find(&p.area, pattern) {
-            if !f.old && f.file.len() > longest {
-                let done = match shorten(&f, longest).await {
-                    Err(ENOSPC) => squeeze(&f, longest).await,
-                    done => done.map(|()| true),
-                };
-                match done {
-                    Ok(true) => short += 1,
-                    Ok(false) => lost += 1,
-                    Err(EBUSY) => {}
-                    Err(e) => failed = Some(e),
-                }
+        // Прежние части из списка — сразу: пока он их держит, удаление не
+        // вернуло бы их места.
+        let mut long = find(&p.area, pattern);
+        long.retain(|f| !f.old && f.file.len() > longest);
+        for f in long {
+            let Ok(before) = fs::with(0, |t| old_part(t, &f)) else {
+                continue;
+            };
+            let done = match shorten(&f, before, longest).await {
+                Err(ENOSPC) => squeeze(&f, before, longest).await,
+                done => done.map(|()| true),
+            };
+            match done {
+                Ok(true) => short += 1,
+                Ok(false) => lost += 1,
+                Err(EBUSY) => {}
+                Err(e) => failed = Some(e),
             }
         }
     }
@@ -138,11 +160,28 @@ async fn keep(p: &Process) {
             }
         }
     }
-    let sizes: Vec<(u64, i64)> = all.iter().map(|f| (f.file.len(), f.file.times().mtime)).collect();
-    for i in logfiles::excess(&sizes, p.log_files_mib) {
+    let sizes: Vec<logfiles::Log> = all
+        .iter()
+        .map(|f| logfiles::Log {
+            len: f.file.len(),
+            mtime: f.file.times().mtime,
+            mapped: f.file.mapped(),
+        })
+        .collect();
+    let excess = logfiles::excess(&sizes, p.log_files_mib);
+    for i in excess.delete {
         gone += usize::from(remove(&all[i]));
     }
     let name = &p.name;
+    let known = over.iter().position(|n| n == name);
+    match known {
+        None if excess.mapped => {
+            log!("user", "WARNING: {name}: log_files: more than {} MiB of logs stay: the program keeps some of them mapped into memory", p.log_files_mib);
+            over.push(name.clone());
+        }
+        Some(i) if !excess.mapped => drop(over.swap_remove(i)),
+        _ => {}
+    }
     if short + gone > 0 {
         log!("user", "{name}: log_files: {short} files moved to {}, {gone} old ones deleted", logfiles::OLD);
     }
@@ -155,13 +194,14 @@ async fn keep(p: &Process) {
 }
 
 pub async fn keeper() {
+    let mut over = Vec::new();
     loop {
         crate::timer::sleep_ms(PERIOD_MS).await;
         let Some(m) = crate::apps::get() else { continue };
         let programs = m.programs.iter().map(|p| &p.process);
         for p in programs.chain(m.jobs.iter().map(|j| &j.process)) {
             if !p.log_files.is_empty() {
-                keep(p).await;
+                keep(p, &mut over).await;
             }
         }
     }

@@ -38,13 +38,34 @@ fn an_old_part_is_told_from_a_log() {
 #[test]
 fn the_oldest_go_first_and_the_newest_stays() {
     let mib = 1 << 20;
-    assert_eq!(logfiles::excess(&[], 1), []);
-    assert_eq!(logfiles::excess(&[(mib, 1), (mib, 2)], 2), []);
-    assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 2), [1]);
-    assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 1), [1, 2]);
-    assert_eq!(logfiles::excess(&[(9 * mib, 1)], 1), []);
+    let excess = |files: &[(u64, i64)], most| {
+        let log = |&(len, mtime)| logfiles::Log { len, mtime, mapped: false };
+        let found = logfiles::excess(&files.iter().map(log).collect::<Vec<_>>(), most);
+        assert!(!found.mapped);
+        found.delete
+    };
+    assert_eq!(excess(&[], 1), []);
+    assert_eq!(excess(&[(mib, 1), (mib, 2)], 2), []);
+    assert_eq!(excess(&[(mib, 3), (mib, 1), (mib, 2)], 2), [1]);
+    assert_eq!(excess(&[(mib, 3), (mib, 1), (mib, 2)], 1), [1, 2]);
+    assert_eq!(excess(&[(9 * mib, 1)], 1), []);
     // Пустой места не освободит.
-    assert_eq!(logfiles::excess(&[(0, 1), (mib, 2), (mib, 3), (0, 4)], 1), [1]);
+    assert_eq!(excess(&[(0, 1), (mib, 2), (mib, 3), (0, 4)], 1), [1]);
+}
+
+/// Отображённый файл без имени места не вернёт: он остаётся, а о превышении
+/// предела становится известно.
+#[test]
+fn a_mapped_file_stays() {
+    let log = |len: u64, mtime, mapped| logfiles::Log { len: len << 20, mtime, mapped };
+    let files = [log(2, 1, true), log(1, 2, false), log(1, 3, false)];
+    let found = |most| {
+        let e = logfiles::excess(&files, most);
+        (e.delete, e.mapped)
+    };
+    assert_eq!(found(4), (vec![], false));
+    assert_eq!(found(3), (vec![1], false));
+    assert_eq!(found(2), (vec![1], true));
 }
 
 #[test]

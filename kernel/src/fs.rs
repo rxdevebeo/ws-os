@@ -94,6 +94,22 @@ pub fn take_changed() -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// Из номеров `ids` — изменённые с прошлого вызова; остальные ждут
+/// [`take_changed`].
+pub fn take_changed_of(mut ids: Vec<u32>) -> Vec<u32> {
+    let mut words = CHANGED.lock();
+    ids.retain(|&id| {
+        let Some(w) = words.get_mut(id as usize / 64) else {
+            return false;
+        };
+        let bit = 1 << (id % 64);
+        let set = *w & bit != 0;
+        *w &= !bit;
+        set
+    });
+    ids
+}
+
 /// Время для меток файлов.
 pub fn now_ns() -> i64 {
     (crate::clock::now_unix_us() as i64).saturating_mul(1000)
@@ -116,6 +132,9 @@ struct Pages {
     mapped: bool,
     /// Чей счёт: `/tmp` процесса или область программы в `/data`.
     owner: Option<Owner>,
+    /// Копия, которой ещё не дали имени: фиксация её не запишет, и в
+    /// несохранённое области её страницы не входят ([`MemFile::publish`]).
+    apart: bool,
     /// Снимок, который копирует фиксация тома ([`MemFile::freeze`]).
     frozen: Option<Box<Frozen>>,
     /// Кадров у файла, вместе с листьями.
@@ -343,7 +362,9 @@ impl Pages {
         }
         match self.dirty.set(index) {
             Ok(true) => {
-                if let Some(Owner::Data(o)) = &self.owner {
+                if let Some(Owner::Data(o)) = &self.owner
+                    && !self.apart
+                {
                     o.fresh.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -445,8 +466,21 @@ impl Pages {
     fn frame_mut(&mut self, index: u64) -> Result<u64, i64> {
         let slot = self.slot(index, None)?;
         self.preserve(index);
-        self.mark(index);
-        self.filled(slot, None)
+        let frame = self.filled(slot, None);
+        match frame {
+            Ok(_) => self.mark(index),
+            Err(_) => self.drop_empty(index),
+        }
+        frame
+    }
+
+    /// Странице `index` не хватило кадра: лист, который появился ради неё и
+    /// остался пустым, места не занимает.
+    fn drop_empty(&mut self, index: u64) {
+        let dir = (index / LEAF_ENTRIES) as usize;
+        if self.leaves.get(dir).is_some_and(|&leaf| leaf_frames(leaf).0 == 1) {
+            self.free_leaf(dir, 0);
+        }
     }
 
     /// Кадр из места листа; дыра заполняется новым обнулённым кадром.
@@ -615,6 +649,7 @@ impl MemFile {
                     dirty: Dirty::new(),
                     mapped: false,
                     owner: None,
+                    apart: false,
                     frozen: None,
                     held: 0,
                     guests: Vec::new(),
@@ -838,7 +873,8 @@ impl MemFile {
         // пропала бы.
         let writers = self.written_by_maps().ok_or(-EBUSY)?;
         let copy = self.copy_tail(keep).await?;
-        place(copy, Restart { file: self, writers })?;
+        place(copy.clone(), Restart { file: self, writers })?;
+        copy.publish();
         self.finish_cut().await;
         Ok(())
     }
@@ -848,6 +884,7 @@ impl MemFile {
         const PIECE: usize = 64 * 1024;
         let owner = self.data_owner();
         let copy = Self::new(&[])?;
+        copy.pages.lock().apart = true;
         if let Some(owner) = &owner {
             copy.adopt(owner);
         }
@@ -873,9 +910,6 @@ impl MemFile {
                     return Err(-ENOSPC);
                 }
                 at += n as u64;
-                if let Some(owner) = &owner {
-                    crate::volume::admit(owner).await;
-                }
                 crate::user::yield_now().await;
             }
             if copy.len() > 0 || !whole {
@@ -885,6 +919,16 @@ impl MemFile {
             (at, cut) = (start, false);
         }
         Ok(copy)
+    }
+
+    /// Копия получила имя: её страницы ждут фиксации, как и другие.
+    fn publish(&self) {
+        let mut pages = self.pages.lock();
+        if core::mem::take(&mut pages.apart)
+            && let Some(Owner::Data(o)) = &pages.owner
+        {
+            o.fresh.fetch_add(pages.dirty.count(u64::MAX), Ordering::Relaxed);
+        }
     }
 
     async fn shorten(&self, len: u64) -> Result<(), i64> {
@@ -921,7 +965,8 @@ impl MemFile {
         }
     }
 
-    fn mapped(&self) -> bool {
+    /// Есть ли у файла отображения: их страницы заняты и без имени.
+    pub fn mapped(&self) -> bool {
         self.maps.load(Ordering::Acquire) != 0
     }
 
@@ -1126,7 +1171,11 @@ impl MemFile {
         // бы записывать его на диск заново.
         let payer = payer.map(|r| &r.0);
         let slot = pages.slot(index, payer).ok()?;
-        pages.filled(slot, payer).ok()
+        let frame = pages.filled(slot, payer).ok();
+        if frame.is_none() {
+            pages.drop_empty(index);
+        }
+        frame
     }
 
     /// Кто платит за дыры, которые заполнит отображение только на чтение у
@@ -1475,17 +1524,17 @@ pub fn adopt_areas(generation: u32) {
     });
 }
 
-/// Снимок фиксации взят: несохранённое областей — с нуля. Возвращает, чьих
-/// страниц сколько в этой фиксации.
-pub fn take_fresh() -> Vec<(Arc<DataOwner>, u64)> {
-    let owners = DATA_OWNERS.lock();
-    owners
-        .iter()
-        .filter_map(|o| {
-            let n = o.fresh.swap(0, Ordering::Relaxed);
-            (n != 0).then(|| (o.clone(), n))
-        })
-        .collect()
+/// Берётся снимок фиксации: несохранённое областей — с нуля. Чьих страниц
+/// сколько в этой фиксации — в `taken`; повтор прибавляет новые к прежним.
+pub fn take_fresh(taken: &mut Vec<(Arc<DataOwner>, u64)>) {
+    for o in DATA_OWNERS.lock().iter() {
+        let n = o.fresh.swap(0, Ordering::Relaxed);
+        match taken.iter_mut().find(|t| Arc::ptr_eq(&t.0, o)) {
+            Some(t) => t.1 += n,
+            None if n != 0 => taken.push((o.clone(), n)),
+            None => {}
+        }
+    }
 }
 
 /// Вернуть взятое [`take_fresh`]: фиксация не удалась.

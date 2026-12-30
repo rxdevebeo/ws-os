@@ -48,25 +48,48 @@ pub fn longest(mib: u32) -> u64 {
     (u64::from(mib) << 20) / 4
 }
 
+/// Файл лога для [`excess`].
+#[derive(Clone, Copy)]
+pub struct Log {
+    pub len: u64,
+    pub mtime: i64,
+    /// Программа отобразила его в память.
+    pub mapped: bool,
+}
+
+/// Что делать с файлами, которые вместе занимают больше предела.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Excess {
+    /// Какие удалить.
+    pub delete: Vec<usize>,
+    /// Предел всё равно превышен, и мешают отображённые файлы.
+    pub mapped: bool,
+}
+
 /// Какие файлы удалить, чтобы вместе они занимали не больше `mib`: самые
-/// старые. `files` — длина и время изменения. Последний изменённый остаётся: в
-/// него пишут. Пустые — тоже: места они не занимают, а открытый программой файл
-/// без имени рос бы дальше невидимым.
-pub fn excess(files: &[(u64, i64)], mib: u32) -> Vec<usize> {
-    let mut total: u64 = files.iter().map(|f| f.0).sum();
+/// старые. Последний изменённый остаётся: в него пишут. Пустые — тоже: места
+/// они не занимают, а открытый программой файл без имени рос бы дальше
+/// невидимым. И отображённые: место без имени они занимали бы по-прежнему.
+pub fn excess(files: &[Log], mib: u32) -> Excess {
+    let limit = u64::from(mib) << 20;
+    let mut total: u64 = files.iter().map(|f| f.len).sum();
     let mut order: Vec<usize> = (0..files.len()).collect();
-    order.sort_by_key(|&i| files[i].1);
+    order.sort_by_key(|&i| files[i].mtime);
     order.pop();
-    order.retain(|&i| files[i].0 > 0);
-    let mut out = Vec::new();
-    for i in order {
-        if total <= u64::from(mib) << 20 {
+    order.retain(|&i| files[i].len > 0);
+    let kept = order.iter().any(|&i| files[i].mapped);
+    let mut delete = Vec::new();
+    for i in order.into_iter().filter(|&i| !files[i].mapped) {
+        if total <= limit {
             break;
         }
-        total -= files[i].0;
-        out.push(i);
+        total -= files[i].len;
+        delete.push(i);
     }
-    out
+    Excess {
+        delete,
+        mapped: kept && total > limit,
+    }
 }
 
 /// Кусок хвоста лога без начала разрезанной строки. `cut` — её конец ещё не

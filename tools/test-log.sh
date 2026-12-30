@@ -13,7 +13,8 @@
 #      во время потока не теряет строк между томом и памятью;
 #   6. files: `--grep` показывает стек ошибки целиком; `log_files` — длинный
 #      файл в /data укорачивается без потери строк, лишние удаляются, чужие и
-#      то, на что ведёт ссылка, целы; `log requests` — все запросы, и после
+#      то, на что ведёт ссылка, целы; без места и с отображённым в память
+#      логом (userland/c/log-room.c); `log requests` — все запросы, и после
 #      перезагрузки, без параметров.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -54,6 +55,7 @@ build_started=$SECONDS
 rootfs=$work/root
 mkdir -p "$rootfs/bin"
 gcc -Wall -Wextra -Werror -static -O2 userland/c/log-fixture.c -o "$rootfs/bin/log-fixture"
+gcc -Wall -Wextra -Werror -static -O2 userland/c/log-room.c -o "$rootfs/bin/log-room"
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" \
     MANIFEST=manifests/log.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
     { tail -30 "$work/build.log" >&2; exit 1; }
@@ -315,6 +317,13 @@ print(len([json.loads(l) for l in sys.stdin]))') == 10 ]] || fail "стеки в
     [[ $(console volume get .apps/app/log/full.log | wc -c) == 0 ]] || fail "лог без места не укорочен"
     app "/make?kib=8&name=log/full.log"
     echo "ok   без места на прежнюю часть лог укорачивается с предупреждением"
+
+    # Своя область: почти без места и с логом, отображённым в память.
+    console run room >/dev/null || true
+    log_has 'room: done' 300 || fail "room: $(grep -a 'room:' "$log" | tail -3)"
+    log_has 'room: no log and no page is lost' 1 || fail "room: $(grep -ao 'room: .*' "$log")"
+    log_has 'WARNING: room: log_files: more than 1 MiB of logs stay' 1 || fail "нет предупреждения об отображённом логе"
+    echo "ok   прежняя часть уступает место новой, отображённый лог остаётся под своим именем"
 
     long=/long$(printf 'x%.0s' {1..300})
     app "$long?token=secretword"

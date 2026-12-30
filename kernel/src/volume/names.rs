@@ -504,16 +504,22 @@ pub(super) async fn gather(st: &mut State, kernel_only: bool) -> Result<Capture,
             });
         }
     }
-    let ids = fs::take_changed().ok_or(Error::NoMemory)?;
-    let ours: Vec<u32> = match kernel_only {
-        true => KERNEL_FILES.lock().iter().map(|(_, m)| m.id()).collect(),
-        false => Vec::new(),
+    // Файлам программ служебная фиксация памяти не просит: из-за их числа она
+    // и идёт отдельно.
+    let ids = match kernel_only {
+        true => {
+            let ours: Vec<u32> = KERNEL_FILES.lock().iter().map(|(_, m)| m.id()).collect();
+            fs::take_changed_of(ours)
+        }
+        false => {
+            // Счёт несохранённого — с того же места, что и снимок страниц.
+            fs::take_fresh(&mut st.shares);
+            fs::take_changed().ok_or(Error::NoMemory)?
+        }
     };
     for id in ids {
         let Some(m) = st.files.get(&id) else { continue };
-        if kernel_only && !ours.contains(&id) {
-            m.relist();
-        } else if seen.insert(Arc::as_ptr(m) as usize) {
+        if seen.insert(Arc::as_ptr(m) as usize) {
             capture.files.push(Captured {
                 file: m.clone(),
                 seen: m.freeze(false),

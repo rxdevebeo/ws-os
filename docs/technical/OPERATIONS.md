@@ -62,6 +62,8 @@ Every 30 seconds a file longer than a quarter of `log_files_mib` is moved to
 oldest are deleted, except empty ones. The program does not have to reopen the file,
 but must open it for appending, as loggers do. A file that the program renames at that
 moment, or keeps mapped for writing (`mmap`), is left as it is until the next time.
+A mapped file is not deleted either: its room would not come back. If the logs then
+stay over the limit, the log has a warning.
 When `/data` has no room for the new `NAME.1`, the old one goes first, then the lines
 of the file too, with a warning in the log. `wsos init` sets this for Laravel and Symfony. Look
 into a file with `tools/wsos data HOST app /data/log/app.log`.

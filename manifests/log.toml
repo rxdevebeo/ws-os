@@ -12,3 +12,11 @@ port = 3000
 log_files = ["/data/log/*.log", "/data/link/*.log"]
 log_files_mib = 1
 data_mib = 4
+
+[job.room]
+command = ["/bin/log-room"]
+profile = "unrestricted"
+log_files = ["/data/log/*.log"]
+log_files_mib = 1
+data_mib = 3
+console = true

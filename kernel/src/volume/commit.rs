@@ -6,7 +6,6 @@ use super::open::Open;
 use super::slices::Slices;
 use super::{GENERATION, KERNEL_FILES, MOUNT, State, mib};
 use crate::blk::Frame;
-use crate::fs;
 use crate::fs::MemFile;
 use crate::storage::Gate;
 use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
@@ -234,7 +233,6 @@ pub(super) fn may_erase() -> bool {
 async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     // Записи через MAP_SHARED — в карты изменённых страниц (Х6).
     crate::user::harvest_shared().await;
-    st.shares = fs::take_fresh();
     let error = match commit_as(st, false).await {
         Err(e) => e,
         ok => return ok,
