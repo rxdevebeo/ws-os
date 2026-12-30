@@ -548,9 +548,11 @@ impl Store {
         self.snapshots.iter().filter(|s| s.parent == of.generation)
     }
 
-    /// Бросает начатое удаление: снимок остаётся.
+    /// Бросает начатое удаление: снимок остаётся. Поздно, если всё найдено и
+    /// фиксация уже идёт: его закончит она или следующая контрольная точка.
     pub fn drop_cancel(&mut self) {
-        if !self.pending {
+        let late = self.pending && self.doomed.as_ref().is_some_and(|d| d.ready);
+        if !late {
             self.doomed = None;
         }
     }

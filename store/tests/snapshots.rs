@@ -439,6 +439,53 @@ fn the_state_before_a_removal_survives() {
     }
 }
 
+/// Удаление бросили, пока суперблок обычной фиксации ждал диска: снимок цел,
+/// и удалить его можно снова.
+#[test]
+fn a_removal_is_abandoned_while_a_commit_waits() {
+    for id in GUARDS {
+        for seed in 0..10 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(700 + seed), Content::new());
+            let mut snaps = BTreeMap::new();
+            for name in ["a", "b"] {
+                for _ in 0..40 {
+                    step(&mut s, &mut d, &mut want, &mut r, 600);
+                }
+                take(&mut s, &mut d, name);
+                snaps.insert(name.to_string(), want.clone());
+            }
+            for _ in 0..40 {
+                step(&mut s, &mut d, &mut want, &mut r, 600);
+            }
+            s.drop_begin("a").unwrap();
+            let plan: Plan = s.prepare(&mut d, r.below(2) == 0).unwrap();
+            plan.writes.iter().for_each(|(b, buf)| d.write(*b, buf).unwrap());
+            assert_eq!(s.drop_next(8), Err(Error::Busy));
+            s.drop_cancel();
+            assert!(!s.dropping());
+            for b in plan.supers {
+                d.write(b, &plan.superblock).unwrap();
+            }
+            s.apply(plan.next);
+            for _ in 0..4 {
+                step(&mut s, &mut d, &mut want, &mut r, 600);
+                s.commit(&mut d, true).unwrap();
+            }
+            s.verify(&mut d).unwrap();
+            same(&mut s, &mut d, &snaps);
+            s = mount(&mut d);
+            s.verify(&mut d).unwrap();
+            check(&mut s, &mut d, &want);
+            s.drop_snapshot(&mut d, "a").unwrap();
+            snaps.remove("a");
+            same(&mut s, &mut d, &snaps);
+            empties(&mut s, &mut d);
+        }
+    }
+}
+
 #[test]
 fn snapshot_refusals() {
     let mut d = Mem::new(MIN_BLOCKS);
