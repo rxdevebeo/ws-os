@@ -487,10 +487,15 @@ impl Store {
         }
         let mut last = Error::Corrupt("no valid superblock");
         for (i, (slot, s)) in supers.iter().enumerate() {
-            let guard = guard(s.guard).ok_or(Error::Invalid("unknown cipher"))?;
-            match Self::load(disk, *slot, s, guard) {
+            let cipher = guard(s.guard).ok_or(Error::Invalid("unknown cipher"))?;
+            match Self::load(disk, *slot, s, cipher) {
                 Ok(mut v) => {
                     v.rolled_back = i > 0;
+                    if let Some((slot, s)) = supers.get(i + 1)
+                        && let Some(cipher) = guard(s.guard)
+                    {
+                        v.hold_previous(disk, *slot, s, cipher)?;
+                    }
                     return Ok(Some(v));
                 }
                 Err(e @ Error::Corrupt(_)) => last = e,
@@ -568,12 +573,53 @@ impl Store {
         })
     }
 
+    /// Блоки прежнего состояния, свободные в этом: до следующей фиксации к
+    /// нему ещё можно вернуться, и занимать их нельзя — как и без
+    /// перезапуска. Не читается само прежнее состояние — держать нечего.
+    fn hold_previous<D: Disk + ?Sized>(
+        &mut self,
+        disk: &mut D,
+        slot: usize,
+        s: &Super,
+        guard: Box<dyn Guard + Send>,
+    ) -> Result<(), Error> {
+        let mut old = match Self::outline(disk, slot, s, guard) {
+            Ok((old, _)) => old.used,
+            Err(Error::NoMemory) => return Err(Error::NoMemory),
+            Err(_) => return Ok(()),
+        };
+        old.grow(self.blocks)?;
+        old.merge(&self.used, |old, used| old & !used);
+        if old.count > 0 {
+            self.busy.merge(&old, |_, old| old);
+            self.thaw = Some(old);
+        }
+        Ok(())
+    }
+
     fn load<D: Disk + ?Sized>(
         disk: &mut D,
         slot: usize,
         s: &Super,
         guard: Box<dyn Guard + Send>,
     ) -> Result<Store, Error> {
+        let (mut st, inner) = Self::outline(disk, slot, s, guard)?;
+        for (t, i) in [&mut st.table, &mut st.names].into_iter().zip(inner) {
+            t.root = (i.root, i.height);
+            load_table(t, i.pages, &mut st.nodes, disk)?;
+        }
+        st.check_catalog()?;
+        st.count_live();
+        Ok(st)
+    }
+
+    /// Журнал и карты состояния: что занято, но ещё без каталога.
+    fn outline<D: Disk + ?Sized>(
+        disk: &mut D,
+        slot: usize,
+        s: &Super,
+        guard: Box<dyn Guard + Send>,
+    ) -> Result<(Store, [Inner; 2]), Error> {
         if s.blocks < MIN_BLOCKS
             || s.blocks > disk.blocks()
             || Self::usable(s.blocks) != s.blocks
@@ -634,13 +680,7 @@ impl Store {
         drop(records);
         st.read_maps(disk)?;
         st.claim_journal()?;
-        for (t, i) in [&mut st.table, &mut st.names].into_iter().zip(inner) {
-            t.root = (i.root, i.height);
-            load_table(t, i.pages, &mut st.nodes, disk)?;
-        }
-        st.check_catalog()?;
-        st.count_live();
-        Ok(st)
+        Ok((st, inner))
     }
 
     fn replay(&mut self, op: &Op) -> Result<(), Error> {
