@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_logrec::follow::{Follower, Next};
 use wsos_logrec::ring::Ring;
 use wsos_logrec::uart::{Pace, Share, TX_FIFO, Turn};
-use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Notice, Record, encode, set_unix};
+use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Notice, Record, Stamps, encode, set_unix};
 
 const COM1: u16 = 0x3F8;
 /// Сколько раз ждать освобождения передатчика, прежде чем отбросить байты.
@@ -192,6 +192,7 @@ impl Line {
 
 struct Log {
     ring: Ring<RING_SIZE>,
+    stamps: Stamps,
     /// Запись, которую кладут или выводят: буфер, а не стек — стеки ядра
     /// малы. Под локом нужна только одна.
     record: [u8; MAX_RECORD],
@@ -237,6 +238,7 @@ static LOG: IrqMutex<Log> = IrqMutex::new(
     "log buffer",
     Log {
         ring: Ring::new(),
+        stamps: Stamps::new(),
         record: [0; MAX_RECORD],
         com1: Follower::new(),
         out: Output {
@@ -260,7 +262,7 @@ impl Log {
         let unix_us = crate::clock::now_unix_us();
         let meta = Meta {
             level,
-            uptime_us: crate::time::uptime_us(),
+            uptime_us: self.stamps.next(crate::time::uptime_us()),
             // До запуска часов время — только от загрузки (`read`).
             unix_us: if unix_us < CLOCK_RUNS { 0 } else { unix_us },
             subsystem,

@@ -337,10 +337,6 @@ impl<T> Marks<T> {
             own.remove(&key.hash);
         }
     }
-
-    fn len(&self) -> usize {
-        self.0.values().map(BTreeMap::len).sum()
-    }
 }
 
 #[derive(Default)]
@@ -749,7 +745,7 @@ impl<V: Clone> Cache<V> {
         let mut left = usize::MAX;
         match owner {
             Some(o) => {
-                let of_pass = self.pass.len();
+                let of_pass = self.pass.0.remove(&o).map_or(0, |own| own.len());
                 let o = self.owners.entry(o).or_default();
                 o.epoch += 1;
                 let second = now_us / 1_000_000;
@@ -759,7 +755,6 @@ impl<V: Clone> Cache<V> {
                 o.work = o.work.saturating_add(of_pass);
                 left = PURGE_WORK.saturating_sub(o.work);
                 let none = o.entries == 0;
-                self.pass.0.retain(|&of, _| Some(of) != owner);
                 if none {
                     return (Vec::new(), false);
                 }

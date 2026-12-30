@@ -311,12 +311,10 @@ impl Core {
             };
             let mut why = format!("HTTP {}", r.status);
             for text in ["error", "error_description"].into_iter().filter_map(field) {
-                let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
-                // Сервер мог вернуть присланное.
-                let shows =
-                    |s: &&str| !s.is_empty() && find(text.as_bytes(), s.as_bytes()).is_some();
-                if !sent.iter().any(shows) {
-                    let _ = write!(why, ": {text}");
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                // До обрезки: от ключа на её месте осталось бы начало.
+                if !sent.iter().any(|s| echoes(&text, s)) {
+                    let _ = write!(why, ": {text:.200}");
                 }
             }
             let refused = (400..500).contains(&r.status) && r.status != 408 && r.status != 429;
@@ -491,6 +489,28 @@ pub fn open(first: &str, name: &str, mut sealed: Vec<u8>) -> Option<String> {
     String::from_utf8(text.to_vec()).ok()
 }
 
+/// Есть ли в ответе сервера `text` присланное ему `sent` — как есть или
+/// процентами, целиком или местами.
+fn echoes(text: &str, sent: &str) -> bool {
+    let within = |text: &[u8]| !sent.is_empty() && find(text, sent.as_bytes()).is_some();
+    within(text.as_bytes()) || within(&unescaped(text))
+}
+
+/// `%XX` — байтами, остальное без изменений.
+fn unescaped(text: &str) -> Vec<u8> {
+    let digit = |b: Option<&u8>| char::from(*b?).to_digit(16);
+    let (mut out, mut rest) = (Vec::new(), text.as_bytes());
+    while let Some((&b, tail)) = rest.split_first() {
+        let (byte, next) = match (b, digit(tail.first()), digit(tail.get(1))) {
+            (b'%', Some(high), Some(low)) => ((high << 4 | low) as u8, &tail[2..]),
+            _ => (b, tail),
+        };
+        out.push(byte);
+        rest = next;
+    }
+    out
+}
+
 /// Имя и секрет приложения: в заголовке (`basic`) либо в теле.
 fn client(
     id: &str,
@@ -621,14 +641,14 @@ impl Core {
                 })
         };
         // Ошибку GitHub отдаёт с кодом 200.
-        // Сервер мог вернуть присланное: ни код, ни секрет приложения в ответ
-        // программе не попадут.
-        let shows = |e: &str, sent: &str| !sent.is_empty() && find(e.as_bytes(), sent.as_bytes()).is_some();
+        // Сервер мог вернуть присланное: ни код, ни токен, ни секрет приложения в
+        // ответ программе не попадут. Остальные поля не тайна, и слово из них
+        // бывает частью ошибки (`invalid_refresh_token`).
+        let hidden = |(name, _): &&(&str, &str)| matches!(*name, "code" | "code_verifier" | "refresh_token");
         let error = field("error").filter(|e| {
             e.len() <= 64
-                && !shows(e, secret.trim())
-                && !shows(e, &encoded(secret.trim()))
-                && !fields.iter().any(|(_, v)| e == v)
+                && !echoes(e, secret.trim())
+                && !fields.iter().filter(hidden).any(|(_, v)| echoes(e, v))
         });
         if (400..500).contains(&r.status) && r.status != 408 && r.status != 429
             || r.status == 200 && error.is_some()
@@ -1016,6 +1036,34 @@ mod tests {
         // Другой ключ паузы не ждёт.
         std::fs::write(dir.join("secrets/k"), "good").unwrap();
         assert_eq!(core.token(0).unwrap(), "t1");
+        server.requests();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_sent_is_found_in_an_answer() {
+        for text in ["bad:p/w+1", "bad:p%2Fw%2B1", "bad:p%2fw%2b1!", "p%2fw+1", "%70/w+1"] {
+            assert!(echoes(text, "p/w+1"), "{text}");
+        }
+        for text in ["invalid_grant", "p/w", "p%2Fw%2", "%", "%zz", ""] {
+            assert!(!echoes(text, "p/w+1"), "{text}");
+        }
+        assert!(!echoes("invalid_grant", ""));
+        assert!(echoes("a%b", "a%b"));
+    }
+
+    /// Ключ на месте обрезки длинного ответа.
+    #[test]
+    fn a_long_refusal_shows_no_part_of_the_secret() {
+        let dir = scratch("token-long");
+        let long = format!(r#"{{"error":"no","error_description":"{}s3cret"}}"#, "x".repeat(197));
+        let plain = format!(r#"{{"error":"no","error_description":"{}"}}"#, "я".repeat(300));
+        let server = upstream(vec![answer(401, &long), answer(401, &plain)]);
+        let core = test_core(&dir, &policy(&server.url, CLIENT));
+        std::fs::write(dir.join("secrets/k"), "s3cret").unwrap();
+        assert_eq!(core.token(0).unwrap_err(), "token t: HTTP 401: no");
+        std::fs::write(dir.join("secrets/k"), "other").unwrap();
+        assert_eq!(core.token(0).unwrap_err(), format!("token t: HTTP 401: no: {}", "я".repeat(200)));
         server.requests();
         std::fs::remove_dir_all(&dir).unwrap();
     }

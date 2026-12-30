@@ -857,6 +857,23 @@ fn marks_of_one_owner_do_not_push_out_another() {
     assert!(matches!(c.lookup(&api, 0), Lookup::Pass));
 }
 
+/// Пометки соседа — не работа программы: её сбросы от них не дорожают.
+#[test]
+fn marks_of_another_owner_do_not_make_a_purge_dearer() {
+    let mut c = shared_cache(16384, 2);
+    for i in 0..8000 {
+        let Lookup::Miss(f) = c.lookup(&owned(2, &format!("/{i}")), 0) else { panic!() };
+        c.pass(&f, 0);
+        c.finish(f);
+    }
+    fill(&mut c, &owned(1, "/x"), 7, 1, 0);
+    for _ in 0..1000 {
+        assert!(c.purge(Purge::Path(b"/none"), Some(1), 0).is_empty());
+    }
+    assert_eq!(c.owned(1).1, 1);
+    assert!(matches!(c.lookup(&owned(2, "/0"), 0), Lookup::Pass));
+}
+
 /// Сброс стоит времени потоку, который обслуживает всех: программа, которая
 /// шлёт дорогие команды подряд, теряет свои ответы, а не чужое время.
 #[test]

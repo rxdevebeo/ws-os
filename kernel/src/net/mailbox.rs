@@ -153,6 +153,20 @@ impl Mail {
         };
     }
 
+    /// После [`Self::flush`]: есть ли место для записи — нет, пока записанному
+    /// раньше не нашлось памяти. Нет места — о нём сообщит `writer`: сокет, а
+    /// когда появится память — опрос ([`drain`]). Второе — ящик пора поставить
+    /// в [`QUEUE`].
+    fn room_or_wait(&mut self, s: &mut Socket<'_>, writer: &Waker) -> (bool, bool) {
+        let stuck = !self.tx.is_empty();
+        let room = !stuck && s.can_send();
+        if !room {
+            s.register_send_waker(writer);
+        }
+        self.starved |= stuck;
+        (room, stuck && !core::mem::replace(&mut self.queued, true))
+    }
+
     /// Запоминает состояние сокета; читать нечего — подписывается на новое.
     fn look(&mut self, s: &mut Socket<'_>, mailbox: &Arc<Mailbox>) {
         self.end = !s.may_recv();
@@ -415,17 +429,25 @@ impl Mailbox {
         self: &Arc<Self>,
         f: impl FnOnce(&mut Socket<'static>, bool, bool) -> R,
     ) -> R {
-        with_socket(self.handle, |s| {
+        let (r, queue) = with_socket(self.handle, |s| {
             let mut mail = self.mail.lock();
             mail.flush(s);
             mail.look(s, self);
             s.register_recv_waker(&self.clone().into());
-            let room = mail.tx.is_empty() && s.can_send();
-            if !room {
-                s.register_send_waker(&self.writer);
-            }
-            f(s, !mail.rx.is_empty(), room)
-        })
+            let (room, queue) = mail.room_or_wait(s, &self.writer);
+            (f(s, !mail.rx.is_empty(), room), queue)
+        });
+        if queue {
+            self.enqueue();
+        }
+        r
+    }
+
+    /// В [`QUEUE`] и опрос: `queued` ящика уже стоит.
+    fn enqueue(self: &Arc<Self>) {
+        QUEUE.lock().push(self.clone());
+        PENDING.store(true, Ordering::Release);
+        crate::smp::notify_bsp();
     }
 
     /// Конец записи: записанное, затем FIN. Записанному не нашлось памяти —
@@ -440,19 +462,11 @@ impl Mailbox {
         let (room, queue) = with_socket(self.handle, |s| {
             let mut mail = self.mail.lock();
             mail.flush(s);
-            let stuck = !mail.tx.is_empty();
-            let room = !s.may_send() || (!stuck && s.can_send());
-            if !room {
-                s.register_send_waker(&self.writer);
-            }
-            // Память под записанное появится — сообщит опрос ([`drain`]).
-            mail.starved |= stuck;
-            (room, stuck && !core::mem::replace(&mut mail.queued, true))
+            let (room, queue) = mail.room_or_wait(s, &self.writer);
+            (room || !s.may_send(), queue)
         });
         if queue {
-            QUEUE.lock().push(self.clone());
-            PENDING.store(true, Ordering::Release);
-            crate::smp::notify_bsp();
+            self.enqueue();
         }
         room
     }

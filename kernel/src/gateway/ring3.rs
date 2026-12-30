@@ -593,14 +593,16 @@ async fn serve(
     let held = Arc::downgrade(&file);
     SLOTS[slot].post(Item::Client(file, client.clone()));
     let closed = raised(&client.closed, &client.closer);
+    // Сброшенное соединение процесс закрывает сам, а забывший запрос — не
+    // закроет: `forgotten` ждёт и после сброса.
     let watched = async {
-        match tcp {
-            Some(handle) => watch(&client, handle).await,
-            None => core::future::pending().await,
+        if let Some(handle) = tcp {
+            watch(&client, handle).await;
         }
+        core::future::pending::<()>().await
     };
     let lost = select(closed, select(watched, forgotten(&client))).await;
-    if matches!(lost, Either::Second(Either::Second(()))) {
+    if matches!(lost, Either::Second(_)) {
         match tcp {
             Some(handle) => tcp::with_socket(handle, |s| s.abort()),
             None => {

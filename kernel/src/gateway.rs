@@ -641,15 +641,16 @@ impl WebSocketSlot {
         let same = |x: &&Tunnel| live(x) && x.program == program;
         let programs = SHARERS.load(Ordering::Relaxed);
         let crowded = !wsos_gateway::seats::admits(total, programs, busy, t.iter().filter(same).count());
-        if own_full || crowded || busy >= total {
+        let full = busy >= total;
+        if own_full || crowded || full {
             let idle = config::GATEWAY_WEBSOCKET_EVICT_IDLE_MS * 1000;
             let (index, live): (Vec<usize>, Vec<wsos_gateway::tunnels::Live>) = t
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| match (own_full, crowded) {
-                    (true, _) => own_live(x),
-                    (_, true) => same(x),
-                    _ => live(x),
+                // Уступивший освобождает всё, чего не хватает: у экземпляра
+                // бывают туннели и с другого порта.
+                .filter(|(_, x)| {
+                    (!own_full || own_live(x)) && (!crowded || same(x)) && (!full || live(x))
                 })
                 .map(|(i, x)| {
                     let live = wsos_gateway::tunnels::Live {

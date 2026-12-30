@@ -917,14 +917,15 @@ impl AddressSpace {
             0
         });
         self.image_dropped(shared);
+        // Пока потоков программы нет на ядрах: с прежними правами они успели бы
+        // писать туда, где запись уже запрещена.
+        if moved.is_ok() && prot != m.what.0 {
+            self.relabel(p, prot, &evicted);
+        }
         // Опустевшие таблицы прежнего места остаются до его снятия: возврат
         // обходится без новых и отказать не может.
         drop(evicted);
-        moved?;
-        match prot == m.what.0 {
-            true => Ok(()),
-            false => self.protect(p, prot),
-        }
+        moved
     }
 
     /// Снимает порцию `p` опустевшего места: прежнего, а с `back` — нового.
@@ -995,7 +996,13 @@ impl AddressSpace {
         let Some(p) = self.vmas.covered(p) else {
             return Err(VmError::Fault);
         };
-        let _evicted = crate::smp::evict(self.root());
+        let evicted = crate::smp::evict(self.root());
+        self.relabel(p, prot, &evicted);
+        if whole { Ok(()) } else { Err(VmError::Fault) }
+    }
+
+    /// Права уже отображённых страниц `p`.
+    fn relabel(&mut self, p: Pages, prot: Prot, _evicted: &crate::smp::Evicted) {
         let mut shared = 0;
         self.walk(p.start(), p.end(), |_, entry| {
             let old = flags_of(entry);
@@ -1013,7 +1020,6 @@ impl AddressSpace {
             leaf(frame_of(entry), flags)
         });
         self.image_dropped(shared);
-        if whole { Ok(()) } else { Err(VmError::Fault) }
     }
 
     /// Есть ли в `p` отображение файла, в который пишут программы (`/data`,

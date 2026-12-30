@@ -654,6 +654,40 @@ mod tests {
         assert!(c.attempt("a").is_none());
     }
 
+    /// Поставщик вернул присланное внутри своей ошибки.
+    #[test]
+    fn an_echoed_code_does_not_reach_the_program() {
+        let dir = scratch("customers-code-echo");
+        let refused = |error: &str| {
+            let body = format!("{{\"error\":\"{error}\"}}");
+            format!("HTTP/1.1 400 -\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let echoes = ["invalid_grant:co/de-1", "invalid_grant:co%2fde-1", "bad:veri-1", "bad:client%20secret"];
+        let mut answers: Vec<_> = echoes.iter().map(|e| refused(e)).collect();
+        // Слово из `grant_type` — не тайна.
+        answers.push(refused("no_authorization_code"));
+        let tokens = upstream(answers);
+        let policy = format!(
+            "[token.t]\ngrant = \"authorization_code\"\nurl = \"{}/token\"\nclient_id = \"app\"\nsecret = \"k\"\n{}",
+            tokens.url,
+            rules("https://a.test", "token = \"t\"")
+        );
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        for (name, text) in [("k", "client secret"), ("s", "sealing secret")] {
+            std::fs::write(dir.join("secrets").join(name), text).unwrap();
+        }
+        let gate = Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let body = "{\"id\":\"u1\",\"code\":\"co/de-1\",\"redirect_uri\":\"https://me.test/back\",\"code_verifier\":\"veri-1\"}";
+        for echo in echoes {
+            let out = call(&gate, "POST /c/keys", body);
+            assert!(out.contains("HTTP 400") && !out.contains(echo), "{out}");
+        }
+        let out = call(&gate, "POST /c/keys", body);
+        assert!(out.contains("no_authorization_code"), "{out}");
+        tokens.requests();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn customers_sign_in_through_the_gateway() {
         let dir = scratch("customers-code");

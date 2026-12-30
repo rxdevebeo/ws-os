@@ -20,6 +20,24 @@ pub mod segment;
 
 pub use notice::Notice;
 
+/// Время записей одного лога: у каждой своё, и по нему узнают, какие записи
+/// из памяти уже вытеснены, а какие ещё там.
+pub struct Stamps(u64);
+
+impl Stamps {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// Время очередной записи: `now_us` или, если оно не больше прежнего, —
+    /// следующая микросекунда.
+    pub fn next(&mut self, now_us: u64) -> u64 {
+        self.0 = now_us.max(self.0 + 1);
+        self.0
+    }
+}
+
 use core::fmt::{self, Write};
 
 /// Наибольшая запись в двоичном виде, байт: сообщение длиннее обрезается.

@@ -2276,6 +2276,8 @@ async fn pi_lock(t: &mut Thread, addr: u64, op: u32, timeout: u64) -> i64 {
             Err(e) => return e,
         },
     };
+    // Попытка не ждёт, и в Linux сигнал её не прерывает: EINTR программа не ждёт.
+    t.sig.shield(cmd == pi::TRYLOCK);
     let (proc, tid) = (t.proc.clone(), t.tid);
     let wait = loop {
         let queued = pi::next(proc.pid, addr).is_some();
@@ -2318,6 +2320,9 @@ async fn pi_unlock(t: &mut Thread, addr: u64) -> i64 {
     if !addr.is_multiple_of(4) {
         return -EINVAL;
     }
+    // Как в Linux, сигнал не прерывает: glibc после EINTR не повторяет, и
+    // мьютекс остался бы за этим потоком навсегда.
+    t.sig.shield(true);
     let (pid, tid) = (t.proc.pid, t.tid);
     loop {
         let next = pi::next(pid, addr);

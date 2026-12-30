@@ -7,7 +7,9 @@
 #   - зеркало выпусков на двух NVMe, один диск отказал: ответ на команду
 #     говорит, что решение только на другом;
 #   - заголовки пары одинаковы, а база цела только на первом диске: выпуск без
-#     базы отклонён, с базой — записан на оба.
+#     базы отклонён, с базой — записан на оба;
+#   - на диске с более новым заголовком испорчен ключ в подписи выпуска: слот
+#     восстановлен с отставшего диска.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -178,5 +180,44 @@ out=$(set_v3 "$work/v3.img.base") || fail "выпуск с базой после
 stop
 cmp "$work/a.img" "$work/b.img" || fail "база записана не на оба диска"
 echo "ok   зеркало выпусков: база, испорченная на одном диске, не считается сохранённой"
+
+# 5. Отставший диск цел, а на новом испорчен ключ в подписи.
+heads() { # heads ОТКУДА КУДА — оба блока заголовка
+    local at
+    for at in 0 $((last / 4096)); do dd if="$1" of="$2" bs=4096 skip="$at" seek="$at" count=1 conv=notrunc status=none; done
+}
+heads "$work/b.img" "$work/old.heads"
+disk "$work/b.img"
+boot
+wait_log "trial boot" 60 || fail "проба не началась: $(grep -a 'release' "$log")"
+wait_log "user: v2" 60 || fail "проба не запустилась: $(grep -a 'release\|user' "$log")"
+stop
+heads "$work/old.heads" "$work/b.img"
+cmp -s "$work/a.img" "$work/b.img" && fail "заголовки пары не разошлись"
+signature() { dd if="$1" bs=4096 skip=1 count=1 status=none | sha256sum; }
+whole=$(signature "$work/b.img")
+[[ $(signature "$work/a.img") == "$whole" ]] || fail "подписи пары разошлись до порчи"
+python3 -I - "$work/a.img" <<'EOF'
+import base64, sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(4096)  # подпись — первый блок слота A
+    text = f.read(4096).rstrip(b"\0")
+    head, tail = b"-----BEGIN SSH SIGNATURE-----", b"-----END SSH SIGNATURE-----"
+    blob = bytearray(base64.b64decode(text.split(head)[1].split(tail)[0]))
+    key = blob.index(b"ssh-ed25519") + 11 + 4
+    blob[key + 5] ^= 1
+    data = base64.b64encode(blob)
+    lines = [data[i:i + 70] for i in range(0, len(data), 70)]
+    f.seek(4096)
+    f.write(b"\n".join([head, *lines, tail, b""]).ljust(4096, b"\0"))
+EOF
+[[ $(signature "$work/a.img") != "$whole" ]] || fail "подпись не испорчена"
+disk "$work/b.img"
+boot
+wait_log "NVMe releases mirror in sync" 60 || fail "пара с испорченной подписью не собралась: $(grep -a 'release' "$log")"
+log_has "a damaged slot is mended from the other release disk" || fail "порча подписи не замечена: $(grep -a 'release' "$log")"
+stop
+[[ $(signature "$work/a.img") == "$whole" && $(signature "$work/b.img") == "$whole" ]] || fail "подпись не восстановлена на обоих дисках"
+echo "ok   зеркало выпусков: испорченный ключ в подписи не считается целым слотом"
 no_panic "$log" || fail "ошибка в логе ядра"
 rm -rf "$work"

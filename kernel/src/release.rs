@@ -1141,8 +1141,8 @@ fn kernel_change(kernel_ref: Option<&[u8]>) -> Result<Option<[u8; 32]>, String> 
 }
 
 /// Длина контейнера слота, если он на диске `dev` цел: SHA-256 контейнера и базы —
-/// те, что в заголовке, подпись — к этому контейнеру. Отозван ли её ключ,
-/// решает загрузка.
+/// те, что в заголовке, подпись — к этому контейнеру. Доверен ли её ключ и не
+/// отозван ли, решает загрузка: выпуск, подписанный до смены ключей образа, цел.
 fn whole_slot(dev: &mut blk::Device, header: &Header, index: usize, keys: &Keys) -> Option<u64> {
     let blocks = dev.blocks();
     let slot = &header.slots[index];
@@ -1167,9 +1167,13 @@ fn whole_slot(dev: &mut blk::Device, header: &Header, index: usize, keys: &Keys)
         if slot.sha256.is_some_and(|want| want != own) {
             return None;
         }
-        if let Some(kind) = keys.kind(&sig.key) {
-            verify(&(sig, kind), &signed.finish()).ok()?;
-        }
+        // Чужой ключ — тоже проверка: испорченный на диске не сойдётся с
+        // подписью, и такой слот не заменит исправный на другом диске.
+        let kind = keys.kind(&sig.key).unwrap_or(match sig.stamp {
+            Some(_) => KeyKind::Touch,
+            None => KeyKind::File,
+        });
+        verify(&(sig, kind), &signed.finish()).ok()?;
     }
     if let Some(base) = header.bases[index] {
         let [_, at] = mirror::parts(blocks, header, index, app).ok()?;

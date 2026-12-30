@@ -1,6 +1,6 @@
 use wsos_logrec::ring::Ring;
 use wsos_logrec::segment::{self, Header};
-use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Record, Utc, Value, encode, set_unix};
+use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Record, Stamps, Utc, Value, encode, set_unix};
 
 const T: u64 = 1_797_121_981_006_789;
 
@@ -489,4 +489,12 @@ fn request_records_survive_the_trip_and_damage() {
         }
     }
     assert_eq!(record_len(&[0, 0]), None);
+}
+
+/// Две записи в одну микросекунду и часы, отставшие на другом ядре.
+#[test]
+fn every_record_has_its_own_time() {
+    let mut stamps = Stamps::new();
+    let got = [0, 0, 100, 100, 99, 200].map(|now| stamps.next(now));
+    assert_eq!(got, [1, 2, 100, 101, 102, 200]);
 }

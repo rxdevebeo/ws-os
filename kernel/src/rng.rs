@@ -302,7 +302,12 @@ static DEVICE: IrqMutex<Option<Device>> = IrqMutex::new("virtio-rng", None);
 /// месте: вызывается один раз при загрузке, до исполнителя.
 pub fn virtio_seed() -> Option<[u8; 32]> {
     let mut device = Device::find()?;
-    let seed = embassy_futures::block_on(device.read(async || core::hint::spin_loop()))?;
+    let Some(seed) = embassy_futures::block_on(device.read(async || core::hint::spin_loop())) else {
+        // Как в `fresh`: молчащее устройство может не выполнить и сброс, а
+        // память очереди вернулась бы ядру.
+        core::mem::forget(device);
+        return None;
+    };
     device.log(format_args!("virtio-rng"), "");
     if !has_rdseed() && !has_rdrand() {
         *DEVICE.lock() = Some(device);

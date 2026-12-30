@@ -615,6 +615,10 @@ macro_rules! fatal_stub {
         #[unsafe(link_section = "wsos_entry")]
         pub extern "C" fn $name() {
             core::arch::naked_asm!(
+                // DF и AC — ещё программы, как в `ist_stub`.
+                "pushfq",
+                "and qword ptr [rsp], {clear_flags}",
+                "popfq",
                 "push rax",
                 "mov rax, cr3",
                 "cmp rax, [rsp + {shadow}]",
@@ -624,6 +628,7 @@ macro_rules! fatal_stub {
                 "2: pop rax",
                 "jmp {kernel}",
                 kernel = sym $kernel,
+                clear_flags = const $crate::user::trap::CLEAR_FLAGS,
                 shadow = const $note + 8,
             )
         }
