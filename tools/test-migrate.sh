@@ -7,6 +7,8 @@
 #   - совместимая подмена на ходу: снимок migrate-<SHA> перед заданием,
 #     подтверждение выпуска его удаляет;
 #   - задание ничего не записало: снимка нет, выкатка так и говорит;
+#   - задание, начатое поколением до прежнего, монопольная подмена
+#     останавливает до снимка;
 #   - ломающая миграция без флага: старые отвечают 500 недолго, затем запросы
 #     ждут новых; вывод задания — в выводе выкатки;
 #   - программа мигрирует сама при запуске: экземпляры стартуют по одному;
@@ -108,6 +110,11 @@ if ("$3" === "fail") { writeFileSync("/data/schema", "half"); console.log("migra
 await new Promise((r) => setTimeout(r, 2000));
 writeFileSync("/data/schema", "$2");
 EOF
+    cat >"$d/long.js" <<EOF
+import { writeFileSync } from "fs";
+console.log("long job writes");
+for (let i = 0; ; i++) { writeFileSync("/data/long", String(i)); await new Promise((r) => setTimeout(r, 200)); }
+EOF
     echo "$d"
 }
 manifest() { # manifest ФАЙЛ DATA_FORMAT [ЛИШНЕЕ У ЗАДАНИЯ]
@@ -125,6 +132,12 @@ profile = "bun"
 port = 3000
 instances = 2
 stop_timeout_s = 15
+
+[job.long]
+command = ["/bin/bun", "/app/long.js"]
+profile = "bun"
+console = true
+timeout_s = 3600
 
 [job.migrate]
 command = ["/bin/bun", "/app/migrate.js"]
@@ -267,6 +280,25 @@ grep -q "^job migrate| schema 1 is up to date$" <<<"$out" || fail "пустая 
 grep -q "^migrate-" <<<"$(snapshots)" && fail "пустая миграция: снимок остался: $(snapshots)"
 console release confirm </dev/null >/dev/null || fail "release confirm"
 echo "ok   задание ничего не записало: снимка нет"
+
+# --- Задание, которое подмена оставила дорабатывать, пишет в тот же том.
+console run long </dev/null >"$work/long.out" 2>&1 &
+wait_log "long job writes" 60 || fail "задание long не запустилось: $(cat "$work/long.out")"
+out=$(deploy v2 1 none --live) || fail "v2 при задании: $out"
+console release confirm </dev/null >/dev/null || fail "release confirm при задании"
+log_lacks "job long: exited" || fail "обычная подмена остановила задание"
+out=$(deploy v2 1 ok --live --exclusive) || fail "монопольная при задании: $out"
+log_settled
+python3 -I - "$log" <<'EOF' || fail "задание прежнего поколения не остановлено до миграции"
+import sys
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+at = lambda what: max((i for i, l in enumerate(lines) if what in l), default=-1)
+long, migrate = at("job long: exited"), at("job migrate: /bin/bun")
+print(long, migrate)
+sys.exit(not 0 <= long < migrate)
+EOF
+console release confirm </dev/null >/dev/null || fail "release confirm после монопольной"
+echo "ok   монопольная подмена останавливает и задание, начатое поколением до прежнего"
 
 export work keys base HOST_PORT
 export -f deploy app

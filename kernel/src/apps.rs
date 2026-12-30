@@ -2100,18 +2100,26 @@ pub fn jobs_held() -> bool {
 }
 
 /// Останавливает задания расписания и консоли поколения: `SIGTERM`, через
-/// [`wsos_manifest::STOP_TIMEOUT_S`] — `SIGKILL`.
-pub async fn stop_jobs(generation: u32) {
-    let Some(m) = of(generation) else { return };
-    for job in m.jobs.iter().filter(|j| !matches!(j.when, When::Before(_))) {
-        let name = &job.process.name;
-        if let Some(proc) = user::find_process_in(name, generation) {
+/// [`wsos_manifest::STOP_TIMEOUT_S`] — `SIGKILL`. `all` — и начатые прежними
+/// поколениями: подмена их не трогает, а данные у них общие. Ошибка — что не
+/// остановилось.
+pub async fn stop_jobs(generation: u32, all: bool) -> Result<(), String> {
+    let mut jobs: Vec<(String, u32)> = Vec::new();
+    if let Some(m) = of(generation) {
+        let own = m.jobs.iter().filter(|j| !matches!(j.when, When::Before(_)));
+        jobs.extend(own.map(|j| (j.process.name.clone(), generation)));
+    }
+    if all {
+        let begun = ACTIVE.lock().clone();
+        jobs.extend(begun.into_iter().filter(|j| j.1 != generation).map(|(n, g)| (String::from(n), g)));
+    }
+    for (name, generation) in jobs {
+        if let Some(proc) = user::find_process_in(&name, generation) {
             let how = stop_process(&proc, None, wsos_manifest::STOP_TIMEOUT_S).await;
             log!("apps", "job {name}: {how}");
         }
     }
-    // Процессы поколения вызывающий ждёт сам, а об остальном сказано в логе.
-    let _ = jobs_over(Some(generation)).await;
+    jobs_over((!all).then_some(generation)).await
 }
 
 /// Задания расписания и консоли, начатые и не оконченные: от подготовки файлов

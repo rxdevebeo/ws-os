@@ -819,8 +819,10 @@ async fn apply_stopped(
     retire(old, &[]);
     crate::gateway::close_idle_of(old);
     stop(old, true, &[]).await;
-    apps::stop_jobs(old).await;
-    let stopped = gone(old).await;
+    let jobs = apps::stop_jobs(old, exclusive).await;
+    // Идущее задание мешает только миграции: рядом с новой программой оно
+    // работает и при обычной подмене.
+    let stopped = gone(old).await.and(if exclusive { jobs } else { Ok(()) });
     let stop_ms = (crate::time::uptime_us() - started) / 1000;
     // Без снимка неудачу не вернуть, а прежние программы писали бы вместе с
     // новыми: монопольная миграция не начинается.
@@ -1080,8 +1082,8 @@ async fn revert_stopped(
     retire(cur, &[]);
     crate::gateway::close_idle_of(cur);
     stop(cur, true, &[]).await;
-    apps::stop_jobs(cur).await;
-    let stopped = gone(cur).await;
+    let jobs = apps::stop_jobs(cur, data).await;
+    let stopped = gone(cur).await.and(if data { jobs } else { Ok(()) });
     let data = match (data, stopped) {
         (true, Ok(())) => Some(crate::migrate::restore(why).await),
         (true, Err(e)) => Some(Err(e)),
