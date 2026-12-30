@@ -75,7 +75,7 @@ const EDESTADDRREQ: i64 = 89;
 const EACCES: i64 = 13;
 const EMSGSIZE: i64 = 90;
 const ENOBUFS: i64 = 105;
-const ECONNRESET: i64 = 104;
+pub const ECONNRESET: i64 = 104;
 
 /// Соединений в очереди слушающего сокета (сокетов пула), сколько есть у каждого.
 /// Больше — от кучи программы ([`local_backlog`], [`terminator_backlog`]).
@@ -1860,6 +1860,9 @@ impl Socket {
             _ => return Err(-ENOTCONN),
         };
         self.take_connect_error()?;
+        if self.mail().is_some_and(|m| m.is_stuck()) {
+            return Err(-EAGAIN);
+        }
         self.with_tcp(handle, |s| {
             if matches!(s.state(), TcpState::SynSent | TcpState::SynReceived) {
                 return Err(-EAGAIN);

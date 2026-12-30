@@ -436,15 +436,31 @@ impl Mailbox {
     }
 
     /// Есть ли место для записи; нет — о нём сообщит событие.
-    pub fn has_room(&self) -> bool {
-        with_socket(self.handle, |s| {
-            self.mail.lock().flush(s);
-            let room = !s.may_send() || s.can_send();
+    pub fn has_room(self: &Arc<Self>) -> bool {
+        let (room, queue) = with_socket(self.handle, |s| {
+            let mut mail = self.mail.lock();
+            mail.flush(s);
+            let stuck = !mail.tx.is_empty();
+            let room = !s.may_send() || (!stuck && s.can_send());
             if !room {
                 s.register_send_waker(&self.writer);
             }
-            room
-        })
+            // Память под записанное появится — сообщит опрос ([`drain`]).
+            mail.starved |= stuck;
+            (room, stuck && !core::mem::replace(&mut mail.queued, true))
+        });
+        if queue {
+            QUEUE.lock().push(self.clone());
+            PENDING.store(true, Ordering::Release);
+            crate::smp::notify_bsp();
+        }
+        room
+    }
+
+    /// Записанному раньше не нашлось памяти в сокете: новое ушло бы перед ним.
+    pub fn is_stuck(&self) -> bool {
+        let empty = self.mail.lock().tx.is_empty();
+        !empty && self.with(|_, waiting| waiting > 0)
     }
 
     /// Ушёл ли собеседник; нет — об изменении сообщит событие.
