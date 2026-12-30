@@ -152,9 +152,12 @@ static void *writes(void *arg) {
 
 /* close() in one thread while another one writes: both may not report success
  * when the data is dropped. The script slows the disk down: the write waits for
- * it, and close() comes in the middle. */
+ * it, and close() comes in the middle. How long the write takes depends on the
+ * disk, so a close that met it is followed by a later one, a late close by an
+ * earlier one. */
 static void close_during_write(int flags, int parts) {
     int met = 0;
+    unsigned pause = 0; /* us */
     for (int i = 0; i < ROUNDS; ++i) {
         pthread_t thread;
         int fd = start(NAME, O_TRUNC);
@@ -165,8 +168,9 @@ static void close_during_write(int flags, int parts) {
         pthread_create(&thread, NULL, writes, NULL);
         while (!job.begun)
             sched_yield();
-        usleep((unsigned)i * 1000);
+        usleep(pause);
         int early = !job.ended;
+        pause = !early ? pause / 4 : pause < 10000 ? pause * 2 + 100 : pause;
         int closed = close(job.fd), error = errno;
         pthread_join(thread, NULL);
         if (job.written != NEW)

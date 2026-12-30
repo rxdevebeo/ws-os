@@ -288,11 +288,21 @@ for ((i = 0; i < 10; i++)); do put "$work/s9" after >/dev/null 2>&1 && break; sl
 same after "$work/s9" || fail "запись после освобождения места"
 echo "ok   $FILES_BUS: удаление возвращает место; полный диск — ENOSPC ($out), после удаления пишется снова"
 
-# Диск вырос.
+# Диск вырос. У nvme QEMU размера на ходу не меняет: рост — при загрузке.
 was=$(stat -c %s "$work/files.img")
-qmp block_resize "{\"device\": \"files\", \"size\": $((was + (128 << 20)))}" >/dev/null || fail "qmp block_resize"
-out=$(console files grow) || fail "files grow: $out"
-[[ $out == *"-> $(((was >> 20) + 128)) MiB" ]] || fail "files grow: $out"
+if [[ $FILES_BUS == nvme ]]; then
+    reset
+    truncate -s $((was + (128 << 20))) "$work/files.img"
+    boot
+    out=$(console files) || fail "files: $out"
+    [[ $out == "/files: $(((was >> 20) + 128)) MiB, "* ]] || fail "рост при загрузке: $out"
+    same after "$work/s9" || fail "after после роста диска"
+    out="/files: $((was >> 20)) -> $(((was >> 20) + 128)) MiB при загрузке"
+else
+    qmp block_resize "{\"device\": \"files\", \"size\": $((was + (128 << 20)))}" >/dev/null || fail "qmp block_resize"
+    out=$(console files grow) || fail "files grow: $out"
+    [[ $out == *"-> $(((was >> 20) + 128)) MiB" ]] || fail "files grow: $out"
+fi
 echo "ok   $FILES_BUS: $out"
 reset
 grep -aq "EXCEPTION\|panicked\|checksum mismatch\|commit failed" "$work/all.log" && fail "ошибка в логе ядра: $(grep -a 'EXCEPTION\|panicked\|checksum\|commit failed' "$work/all.log" | head -3)"
