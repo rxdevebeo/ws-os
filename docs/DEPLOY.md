@@ -56,7 +56,10 @@ way back is instant. So:
   program for that time and says so;
 - a program that must not run twice, such as a database, has
   `replace = "stop-first"`. It is the default with `listen`. A database that did not
-  change is not touched.
+  change is not touched, unless the release has something to run before it: a new or
+  changed `before` job, one with files from `/app`, or another `data_format`;
+- such a program starts only after the old one has ended. If the old one does not end
+  within 10 seconds after `SIGKILL`, the release is cancelled.
 
 ## Trial, confirmation, rollback
 

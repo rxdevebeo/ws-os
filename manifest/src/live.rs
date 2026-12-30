@@ -5,7 +5,7 @@
 //! лимиты новое поколение берёт из своего манифеста. Остальное ядро читает
 //! один раз при загрузке — тут нужен `reboot`.
 
-use crate::{Manifest, Program};
+use crate::{Job, Manifest, Process, Program, When};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,19 +23,29 @@ impl Manifest {
 
     /// Программы, которых подмена на `new` не касается: две версии рядом не
     /// живут (`replace = "stop-first"`), а менять нечего. Команда с файлами
-    /// `/app` и файлы `config` меняются с выпуском.
+    /// `/app` и файлы `config` меняются с выпуском. Задание `before` идёт
+    /// перед запуском программы: новое или другое без её перезапуска не
+    /// выполнилось бы.
     pub fn kept_programs(&self, new: &Manifest) -> Vec<String> {
-        let from_release = |p: &Program| {
-            let mut texts = p.process.command.iter().chain(&p.process.env);
-            !p.config.is_empty() || texts.any(|t| t.contains("/app"))
+        let in_app = |p: &Process| p.command.iter().chain(&p.env).any(|t| t.contains("/app"));
+        let jobs_done = |o: usize, n: usize| {
+            let mut wanted = new.jobs_before(n).peekable();
+            (wanted.peek().is_none() || self.data_format == new.data_format)
+                && wanted.all(|j| !in_app(&j.process) && self.jobs_before(o).any(|was| was.process == j.process))
         };
         new.programs
             .iter()
-            .filter(|n| n.stop_first && n.port.is_none() && n.instances == 1)
-            .filter(|n| !from_release(n))
-            .filter(|n| self.programs.iter().any(|o| o == *n))
-            .map(|n| n.process.name.clone())
+            .enumerate()
+            .filter(|(_, n)| n.stop_first && n.port.is_none() && n.instances == 1)
+            .filter(|(_, n)| n.config.is_empty() && !in_app(&n.process))
+            .filter(|&(i, n)| self.programs.iter().position(|o| o == n).is_some_and(|o| jobs_done(o, i)))
+            .map(|(_, n)| n.process.name.clone())
             .collect()
+    }
+
+    /// Задания `before` программы с номером `program`.
+    fn jobs_before(&self, program: usize) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(move |j| j.when == When::Before(program))
     }
 
     /// Программы `new`, которым мешает прежняя: то же имя или те же порты
@@ -185,6 +195,22 @@ mod tests {
         let other = parse(&format!("{BASE}{db}memory_mib = 600\n"));
         assert!(old.kept_programs(&other).is_empty());
         assert_eq!(old.replaced_in_place(&other), ["db"]);
+        // Задание before перед программой: новое, другое или из файлов выпуска
+        // без её перезапуска не прошло бы.
+        let job = "[job.convert]\ncommand = [\"/bin/convert\"]\nprofile = \"mariadb\"\nbefore = \"db\"\n";
+        let with = parse(&format!("{BASE}{db}{job}"));
+        assert_eq!(old.replaced_in_place(&with), ["db"]);
+        assert_eq!(with.kept_programs(&with), ["db"]);
+        assert_eq!(with.kept_programs(&old), ["db"], "the job is gone: nothing to run");
+        let changed = parse(&format!("{BASE}{db}{}", job.replace("convert\"]", "convert\", \"2\"]")));
+        assert_eq!(with.replaced_in_place(&changed), ["db"]);
+        let script = parse(&format!("{BASE}{db}{}", job.replace("convert\"]", "convert\", \"/app/1.sql\"]")));
+        assert_eq!(script.replaced_in_place(&script), ["db"]);
+        let format = parse(&format!("volume = true\ndata_format = 2\n{BASE}{db}{job}"));
+        assert_eq!(with.replaced_in_place(&format), ["db"]);
+        // Задание другой программы её не касается.
+        let web = parse(&format!("{BASE}{db}{}", job.replace("\"db\"", "\"web\"")));
+        assert_eq!(old.kept_programs(&web), ["db"]);
         // Настройки из выпуска: их файл мог смениться.
         let conf = db.replace("mariadbd\"", "mariadbd\", \"--defaults-file=/app/my.cnf\"");
         let conf = parse(&format!("{BASE}{conf}"));
