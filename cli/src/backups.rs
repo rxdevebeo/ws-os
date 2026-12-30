@@ -401,7 +401,9 @@ fn entries(file: &mut File) -> Result<Found, String> {
     for (path, to, hard) in links {
         if hard && let Some(place) = places.get(&to).copied() {
             places.insert(path.clone(), place);
-            aliases.insert(path.clone(), to.clone());
+            // Ссылка на ссылку — имя того же первого файла.
+            let first = aliases.get(&to).unwrap_or(&to).clone();
+            aliases.insert(path.clone(), first);
         }
         files.insert(path, Item { link: Some(to), hard: Some(hard), ..Item::default() });
     }
@@ -923,6 +925,29 @@ mod tests {
         let before = state.len();
         state.push(times[599] + 365 * DAY);
         assert!(kept(&state, &steps).len() >= before - 3);
+    }
+
+    #[test]
+    fn a_link_to_a_link_is_a_name_of_the_file() {
+        use wsos_tar::{Entry, Kind};
+        let mut out = Vec::new();
+        for (path, kind) in [
+            ("a.db", Kind::File(512)),
+            ("b", Kind::Link("a.db".into())),
+            ("c", Kind::Link("b".into())),
+        ] {
+            wsos_tar::header(&mut out, &Entry { path: path.into(), mode: 0o640, mtime: 7, kind });
+            if path == "a.db" {
+                out.extend_from_slice(&[1; 512]);
+            }
+        }
+        out.extend_from_slice(&wsos_tar::END);
+        let path = std::env::temp_dir().join(format!("wsos-cli-links-{}.tar", std::process::id()));
+        fs::write(&path, out).unwrap();
+        let (files, places, aliases) = entries(&mut File::open(&path).unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!((files.len(), places.len()), (3, 3));
+        assert!(["b", "c"].iter().all(|n| aliases[*n] == "a.db"));
     }
 
     #[test]

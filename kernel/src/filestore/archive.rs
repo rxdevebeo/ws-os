@@ -253,13 +253,42 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
 
 /// Загружает архив [`export`] (с путями): файлы добавляются и заменяют
 /// одноимённые (кроме таких же), остальные остаются. Программы при этом работают. Оборванный
-/// архив оставляет то, что уже принято целиком.
+/// архив и любая другая ошибка оставляют то, что уже принято целиком; ответ
+/// говорит, сколько это файлов.
 pub async fn import(input: &mut impl crate::release::Source) -> Result<String, String> {
     ready().map_err(|e| e.1)?;
+    let mut done = Imported::default();
+    if let Err(e) = receive(input, &mut done).await {
+        return Err(format!("{e}: {} files are in place", done.files + done.kept));
+    }
+    let what = format!(
+        "import: {} files, {} KiB, {} were in place",
+        done.files,
+        done.bytes / 1024,
+        done.kept
+    );
+    log!("files", "{what}");
+    crate::audit::record("files", &what);
+    Ok(format!("{what}\n"))
+}
+
+/// Сколько файлов архива уже на месте.
+#[derive(Default)]
+struct Imported {
+    /// Записаны и сохранены.
+    files: u64,
+    bytes: u64,
+    /// Такие же были и до загрузки.
+    kept: u64,
+}
+
+async fn receive(
+    input: &mut impl crate::release::Source,
+    done: &mut Imported,
+) -> Result<(), String> {
     let mut reader = tar::Reader::new();
     let mut current: Option<(String, Arc<Writer>, u64)> = None;
     let mut buf = alloc::vec![0u8; 64 * 1024];
-    let (mut files, mut bytes, mut kept) = (0u64, 0u64, 0u64);
     loop {
         let n = input.chunk(&mut buf).await?;
         if n == 0 {
@@ -273,11 +302,11 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
                 crate::executor::detached(async move { w.finish().await.map(drop) })
                     .await
                     .map_err(|e| explain(&path, e))?;
-                files += 1;
+                done.files += 1;
             }
             match reader
                 .next(&mut piece)
-                .map_err(|e| format!("bad archive: {}: {files} files are in place", e.0))?
+                .map_err(|e| format!("bad archive: {}", e.0))?
             {
                 tar::Event::Entry(entry) => {
                     let path = entry.path;
@@ -289,7 +318,7 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
                                 Ok(super::Found::Dir(_)) => {}
                                 _ => {
                                     return Err(format!(
-                                        "{}: a directory in the archive, but a file here: remove or rename it first; {files} files are in place",
+                                        "{}: a directory in the archive, but a file here, remove or rename it first",
                                         path.escape_debug()
                                     ));
                                 }
@@ -298,7 +327,7 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
                         },
                         // Тот же файл уже на месте (как у rsync, по длине и
                         // времени): второй раз место под него не нужно.
-                        tar::Kind::File(size) if same(&path, size, entry.mtime) => kept += 1,
+                        tar::Kind::File(size) if same(&path, size, entry.mtime) => done.kept += 1,
                         tar::Kind::File(size) => {
                             let w = Writer::open(path.clone(), true, None)
                                 .map_err(|e| explain(&path, e))?;
@@ -319,25 +348,16 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
                         return Err(explain(path, -5));
                     }
                     *left = left.saturating_sub(n as u64);
-                    bytes += n as u64;
+                    done.bytes += n as u64;
                 }
                 tar::Event::More | tar::Event::End => break,
             }
         }
     }
     if !reader.finished() {
-        return Err(format!(
-            "the archive is cut short: {files} files are in place"
-        ));
+        return Err(String::from("the archive is cut short"));
     }
-    commit().await.map_err(|e| explain("commit", e))?;
-    let what = format!(
-        "import: {files} files, {} KiB, {kept} were in place",
-        bytes / 1024
-    );
-    log!("files", "{what}");
-    crate::audit::record("files", &what);
-    Ok(format!("{what}\n"))
+    commit().await.map_err(|e| explain("commit", e))
 }
 
 fn same(path: &str, size: u64, mtime: u64) -> bool {

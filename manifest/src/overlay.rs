@@ -443,15 +443,22 @@ impl Lists {
     }
 
     /// Применяет поверх `done` изменения `from`, сделанные отдельно. Отказ —
-    /// такое здесь уже есть. `true` — что-то добавилось.
-    pub fn carry(&mut self, done: &mut Vec<Change>, from: &[Change]) -> bool {
+    /// такое здесь уже есть. Не поместились — уплотняются от списков манифеста
+    /// `base`. `true` — что-то добавилось.
+    pub fn carry(&mut self, base: &Lists, done: &mut Vec<Change>, from: &[Change]) -> bool {
         let before = done.len();
         for c in from {
             if self.apply(c).is_ok() {
                 done.push(c.clone());
             }
         }
-        done.len() > before
+        let added = done.len() > before;
+        if done.len() > MAX_CHANGES
+            && let Some(short) = compact(base, self)
+        {
+            *done = short;
+        }
+        added
     }
 }
 

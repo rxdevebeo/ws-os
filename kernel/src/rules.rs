@@ -213,18 +213,16 @@ pub fn init(m: &wsos_manifest::Manifest) -> bool {
         ),
         None => (st.changes.clone(), None),
     });
-    let carried = lists.carry(&mut changes, &before);
-    if changes.len() > overlay::MAX_CHANGES
-        && let Some(short) = overlay::compact(&base, &lists)
-    {
-        changes = short;
-    }
+    let carried = lists.carry(&base, &mut changes, &before);
     // Изменение доступа к SSH ждёт и дальше: срок и сеанс прежние, а откат
     // вернёт и то, что пришло с тома (аудит 25 декабря 2026, CON-6).
     let mut pending = None;
     if let Some((all, id, until_us, session)) = waiting {
         let confirmed = (lists.clone(), changes.clone());
-        lists.carry(&mut changes, &all);
+        // Подтверждённое из `all` уже применено; после уплотнения его там не
+        // отделить, и список идёт целиком.
+        let rest = all.strip_prefix(before.as_slice()).unwrap_or(&all);
+        lists.carry(&base, &mut changes, rest);
         if lists.ssh != confirmed.0.ssh {
             pending = Some(Pending {
                 lists: confirmed.0,

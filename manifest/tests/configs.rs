@@ -349,4 +349,7 @@ fn a_choice_is_about_the_edit_it_saw() {
     assert_eq!(moved(&was, &seen(&other, &now("a"))), file, "changed");
     assert_eq!(moved(&was, &seen(&[], &now("a"))), file, "removed");
     assert_eq!(moved(&seen(&[], &now("a")), &was), file, "added");
+    // Выпуск сменился: правленого файла в прежнем списке не было.
+    assert_eq!(moved(&seen(&[], &[]), &was), file, "new file");
+    assert_eq!(moved(&seen(&[], &[]), &seen(&[], &now("a"))), None, "new file, no edit");
 }

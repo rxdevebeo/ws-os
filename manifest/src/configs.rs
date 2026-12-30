@@ -350,10 +350,12 @@ pub fn seen(entries: &[Edit], now: &[(String, String, Sha)]) -> Seen {
 }
 
 /// Файл, правка которого с тех пор, как решали по `was`, другая. Выбор
-/// относился к прежней.
-pub fn moved<'a>(was: &'a Seen, is: &Seen) -> Option<(&'a str, &'a str)> {
-    let same = |w: &&(String, String, Option<Sha>)| !is.contains(w);
-    was.iter().find(same).map(|(program, path, _)| (program.as_str(), path.as_str()))
+/// относился к прежней. Правка файла, которого в `was` нет, — тоже: о ней не
+/// спрашивали.
+pub fn moved<'a>(was: &'a Seen, is: &'a Seen) -> Option<(&'a str, &'a str)> {
+    let gone = was.iter().find(|w| !is.contains(w));
+    let new = || is.iter().find(|i| i.2.is_some() && !was.contains(i));
+    gone.or_else(new).map(|(program, path, _)| (program.as_str(), path.as_str()))
 }
 
 /// Чему верить, когда разошлись правка и новый выпуск (`--config`).

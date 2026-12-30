@@ -962,7 +962,7 @@ fn dns_answers() {
 /// тома: повтор не удваивается, а неподтверждённое отделимо.
 #[test]
 fn overlay_carries_console_changes() {
-    use wsos_manifest::overlay::{Change, Lists, Target};
+    use wsos_manifest::overlay::{Change, Lists, MAX_CHANGES, Target};
     let m = Manifest::parse(
         "ssh_allow = [\"203.0.113.0/24\"]\n\
          [program.app]\ncommand = [\"/bin/app\"]\nprofile = \"bun\"\nport = 3000\n",
@@ -973,18 +973,29 @@ fn overlay_carries_console_changes() {
     let confirmed = [stored.clone(), change("allow app add 192.0.2.7")];
     let waiting = [confirmed.as_slice(), &[change("allow ssh add 198.51.100.7")]].concat();
 
-    let mut lists = Lists::from_manifest(&m);
+    let base = Lists::from_manifest(&m);
+    let mut lists = base.clone();
     lists.apply(&stored).unwrap();
     let mut changes = vec![stored.clone()];
-    assert!(!lists.clone().carry(&mut changes, &[stored]), "уже есть");
-    assert!(lists.carry(&mut changes, &confirmed));
+    assert!(!lists.clone().carry(&base, &mut changes, &[stored]), "уже есть");
+    assert!(lists.carry(&base, &mut changes, &confirmed));
     assert_eq!(changes, confirmed);
 
     let before = lists.clone();
-    assert!(lists.carry(&mut changes, &waiting));
+    assert!(lists.carry(&base, &mut changes, &waiting));
     assert_eq!(changes, waiting);
     let new = [198, 51, 100, 7].into();
     assert!(lists.admits(&Target::Ssh, new) && !before.admits(&Target::Ssh, new));
+
+    // Больше предела список не растёт: лишнее при загрузке не прочлось бы.
+    let toggle = [change("allow app add 192.0.2.9"), change("allow app del 192.0.2.9")];
+    let many = vec![toggle; MAX_CHANGES / 2].concat();
+    let full = lists.clone();
+    assert!(lists.carry(&base, &mut changes, &many));
+    assert!(changes.len() <= MAX_CHANGES && lists == full);
+    let mut again = base.clone();
+    assert!(!again.carry(&base, &mut Vec::new(), &[]));
+    assert!(changes.iter().all(|c| again.apply(c).is_ok()) && again == full);
 }
 
 #[test]

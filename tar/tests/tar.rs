@@ -123,12 +123,18 @@ fn large_size_goes_to_pax() {
 
 #[test]
 fn a_late_time_goes_to_pax() {
-    for mtime in [0, (1 << 33) - 1, 1 << 33, i64::MAX as u64] {
+    for mtime in [0, (1 << 33) - 1, 1 << 33, i64::MAX as u64, u64::MAX] {
         let mut late = entry("late", Kind::File(0));
         late.mtime = mtime;
         let mut out = Vec::new();
         header(&mut out, &late);
         assert_eq!(out.len() > 512, mtime >> 33 != 0, "{mtime}");
+        // Strict readers want a number in the field of both headers.
+        let main = out.len() - 512;
+        for at in [0, main] {
+            let field = &out[at + 136..at + 148];
+            assert!(field[..11].iter().all(|b| matches!(b, b'0'..=b'7')), "{mtime}");
+        }
         // The time belongs to one entry only.
         header(&mut out, &entry("next", Kind::Dir));
         let mut reader = Reader::new();
@@ -139,6 +145,54 @@ fn a_late_time_goes_to_pax() {
             Ok(Event::Entry(entry("next", Kind::Dir)))
         );
     }
+}
+
+/// The time of an entry whose pax record says `mtime={value}`.
+fn pax_time(value: &str) -> Result<u64, Error> {
+    let mut late = entry("late", Kind::File(0));
+    late.mtime = 10_000_000_000;
+    let mut out = Vec::new();
+    header(&mut out, &late);
+    let mut record = format!("mtime={value}\n");
+    record = format!("{} {record}", record.len() + 3);
+    assert_eq!(record.len(), record[..2].parse().unwrap(), "two digits");
+    // The new record in place of the old one, and the header with its length.
+    out[512..1024].fill(0);
+    out[512..512 + record.len()].copy_from_slice(record.as_bytes());
+    out[124..136].copy_from_slice(format!("{:011o}\0", record.len()).as_bytes());
+    checksum(&mut out[..512]);
+    match Reader::new().next(&mut &out[..])? {
+        Event::Entry(entry) => Ok(entry.mtime),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn checksum(header: &mut [u8]) {
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&x| u32::from(x)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+#[test]
+fn pax_times() {
+    assert_eq!(pax_time("1700000000"), Ok(1_700_000_000));
+    assert_eq!(pax_time("1700000000.25"), Ok(1_700_000_000));
+    assert_eq!(pax_time("-1700000000.25"), Ok(0));
+    for bad in ["1700000000.abc", "1700000000.1.2", "1700000000.-5", "17e8xx", "--5xx", ".25xx"] {
+        assert_eq!(pax_time(bad), Err(Error("pax record")), "{bad}");
+    }
+}
+
+#[test]
+fn a_time_before_1970_is_zero() {
+    let mut out = Vec::new();
+    header(&mut out, &entry("old", Kind::File(0)));
+    // -1 as GNU tar writes it.
+    out[136..148].fill(0xff);
+    checksum(&mut out);
+    let mut old = entry("old", Kind::File(0));
+    old.mtime = 0;
+    assert_eq!(Reader::new().next(&mut &out[..]), Ok(Event::Entry(old)));
 }
 
 #[test]

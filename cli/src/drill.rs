@@ -246,8 +246,14 @@ impl<R: Read> Programs<R> {
 
     fn more(&mut self) -> std::io::Result<()> {
         let n = self.file.read(&mut self.buf)?;
-        if n == 0 {
+        if n == 0 && !self.reader.finished() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if n == 0 {
+            self.pad();
+            self.out.extend_from_slice(&wsos_tar::END);
+            self.done = true;
+            return Ok(());
         }
         let buf = std::mem::take(&mut self.buf);
         let mut input = &buf[..n];
@@ -266,13 +272,9 @@ impl<R: Read> Programs<R> {
                 }
                 Ok(wsos_tar::Event::Data(data)) if !self.skip => self.out.extend_from_slice(data),
                 Ok(wsos_tar::Event::Data(_)) => {}
-                Ok(wsos_tar::Event::More) => break,
-                Ok(wsos_tar::Event::End) => {
-                    self.pad();
-                    self.out.extend_from_slice(&wsos_tar::END);
-                    self.done = true;
-                    break;
-                }
+                // За концом бывают только нули: файл дочитывается, чтобы это
+                // проверить.
+                Ok(wsos_tar::Event::More | wsos_tar::Event::End) => break,
                 Err(e) => return Err(std::io::Error::other(e.0)),
             }
         }
@@ -628,6 +630,17 @@ mod tests {
         let cut = &from[..from.len() - 2000];
         assert!(Programs::new(cut).read_to_end(&mut Vec::new()).is_err());
         assert!(contents(cut, Store::Data).unwrap_err().contains("cut short"));
+
+        // Записи за ранним концом — и в следующем куске чтения тоже ошибка.
+        let mut early = archive(&[(".apps/app/a", Some(&big[..64 * 1024 - 1536]))]);
+        assert_eq!(early.len(), 64 * 1024);
+        let mut padded = Vec::new();
+        let zeros = [&early[..], &[0; 9000]].concat();
+        Programs::new(&zeros[..]).read_to_end(&mut padded).unwrap();
+        assert!(padded == early);
+        early.extend_from_slice(&from);
+        let e = Programs::new(&early[..]).read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(e.to_string().contains("after the end"), "{e}");
     }
 
     #[test]

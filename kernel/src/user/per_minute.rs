@@ -28,13 +28,12 @@ impl PerMinute {
         if earned > 0 {
             self.left = (u64::from(self.left) + earned).min(per_min) as u32;
             // Остаток деления не теряется: время сдвигается на заработанное.
-            // Полный счёт дальше не копится: иначе после тишины он дал бы
-            // больше предела.
-            self.since_us = if self.left == self.per_min {
-                now_us
-            } else {
-                self.since_us + earned * MINUTE_US / per_min
-            };
+            self.since_us += earned * MINUTE_US / per_min;
+        }
+        // Полный счёт дальше не копится, даже доля места: иначе после тишины
+        // он дал бы больше предела.
+        if self.left == self.per_min {
+            self.since_us = now_us;
         }
         if self.left == 0 {
             return false;
@@ -61,6 +60,18 @@ mod tests {
         assert!(m.take(1_000_000));
         assert!(!m.take(1_000_000));
         assert_eq!((0..100).filter(|_| m.take(600 * 1_000_000)).count(), 60);
+    }
+
+    #[test]
+    fn a_short_silence_earns_nothing_over_a_full_count() {
+        for per_min in [1, 7, 60] {
+            let step = MINUTE_US / u64::from(per_min);
+            let mut m = PerMinute::new(per_min, 0);
+            let taken = (0..100).filter(|_| m.take(step - 1)).count();
+            assert_eq!(taken, per_min as usize);
+            assert!(!m.take(step), "{per_min}");
+            assert!(m.take(2 * step), "{per_min}");
+        }
     }
 
     #[test]

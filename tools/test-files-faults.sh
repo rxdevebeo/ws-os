@@ -161,6 +161,7 @@ sleep 1
 ctl fail flush 1 >/dev/null
 out=$(import "$work/again.tar") && fail "files import при ошибке диска: $out"
 hit "сброс при files import"
+[[ $out == *"app/again: "*"0 files are in place"* ]] || fail "ошибка диска не говорит, сколько файлов на месте: $out"
 out=$(import "$work/again.tar") || fail "повтор files import: $out"
 out=$(get /saved/again)
 [[ $out == ok ]] && same again "$work/small" || fail "повтор files import не записал файл заново: $out"

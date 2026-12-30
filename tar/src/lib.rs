@@ -66,7 +66,10 @@ fn block(out: &mut Vec<u8>, name: &[u8], entry: &Entry, kind: u8, link: &[u8], s
     octal(&mut b[108..116], 0);
     octal(&mut b[116..124], 0);
     octal(&mut b[124..136], size);
-    octal(&mut b[136..148], entry.mtime);
+    // A time that does not fit is in a pax record; the field stays a number.
+    if !octal(&mut b[136..148], entry.mtime) {
+        octal(&mut b[136..148], 0);
+    }
     b[148..156].fill(b' ');
     b[156] = kind;
     put(&mut b[157..257], link);
@@ -196,9 +199,14 @@ fn number(field: &[u8]) -> Result<u64, Error> {
 
 /// Whole seconds of a pax time: `1700000000.25`; before 1970 — 0.
 fn seconds(value: &str) -> Option<u64> {
-    let whole = value.split_once('.').map_or(value, |(whole, _)| whole);
-    let whole: i64 = whole.parse().ok()?;
-    Some(whole.max(0) as u64)
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match whole.strip_prefix('-') {
+        Some(before) => before.parse::<u64>().ok().map(|_| 0),
+        None => whole.parse().ok(),
+    }
 }
 
 fn text(field: &[u8]) -> Result<String, Error> {
@@ -353,7 +361,11 @@ impl Reader {
             None => text(&b[157..257])?,
         };
         let size = self.size.take().unwrap_or(size);
-        let mtime = number(&b[136..148])?;
+        // GNU tar writes a time before 1970 as a negative base-256 number.
+        let mtime = match &b[136..148] {
+            [0xff, ..] => 0,
+            field => number(field)?,
+        };
         let mtime = self.mtime.take().unwrap_or(mtime);
         let kind = match kind {
             b'5' => Kind::Dir,
