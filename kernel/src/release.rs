@@ -1753,6 +1753,19 @@ pub fn cancel_note() -> &'static str {
     "WARNING: the release disk did not save the cancellation: a reboot now may try this release again; the kernel repeats the write, release cancel does it at once\n"
 }
 
+/// Решение записал только один диск пары: загрузка с одного второго его не
+/// знает. Строка для ответа — пустая, если пара цела или диск один.
+pub fn lone_note() -> &'static str {
+    let lone = STATE.lock().as_ref().is_some_and(|st| match &st.disk.disk {
+        blk::Device::ReleasePair(_, peer) => peer.lock().is_none(),
+        _ => false,
+    });
+    match lone {
+        true => "WARNING: one of the two release disks has failed: this change is only on the other one; do not start the server from the failed disk alone, it may run a release you cancelled\n",
+        false => "",
+    }
+}
+
 pub fn header_unwritten() -> bool {
     STATE.lock().as_ref().is_some_and(|st| st.unwritten)
 }
@@ -2099,6 +2112,7 @@ pub fn text() -> String {
         t.push_str(HOLD_NOTE);
     }
     drop(g);
+    t.push_str(lone_note());
     match *RUNNING_BASE.lock() {
         Some((_, r)) => {
             let _ = writeln!(
@@ -2431,8 +2445,9 @@ pub async fn cancel() -> Result<String, Refusal> {
     trial_over();
     crate::vaultkey::changed();
     crate::audit::record("release", "trial cancelled");
-    Ok(String::from(
-        "trial release cancelled: the next boot runs the release in effect\n",
+    Ok(alloc::format!(
+        "trial release cancelled: the next boot runs the release in effect\n{}",
+        lone_note()
     ))
 }
 
@@ -2520,7 +2535,7 @@ pub async fn rollback() -> Result<String, Refusal> {
     trial_over();
     crate::vaultkey::changed();
     crate::audit::record("release", &alloc::format!("rollback: {msg}"));
-    Ok(alloc::format!("{msg}\nreboot to apply: ssh HOST reboot\n"))
+    Ok(alloc::format!("{msg}\nreboot to apply: ssh HOST reboot\n{}", lone_note()))
 }
 
 /// Источник байтов `release set` (канал SSH): `None` — конец.
@@ -3386,12 +3401,13 @@ pub async fn set_held(
         crate::audit::record("release", kernel_note.trim_end());
     }
     Ok(alloc::format!(
-        "release {} ({} KiB{base_note}) stored in slot {}, signature ok\n{kernel_note}{rights}{config_note}it is tried from the next boot (ssh HOST reboot) within {} h, otherwise cancelled; not confirmed in {} boots — back to the release in effect\n",
+        "release {} ({} KiB{base_note}) stored in slot {}, signature ok\n{kernel_note}{rights}{config_note}it is tried from the next boot (ssh HOST reboot) within {} h, otherwise cancelled; not confirmed in {} boots — back to the release in effect\n{}",
         rel::short(&id),
         len / 1024,
         slot_name(slot),
         ARMED_EXPIRY_US / 3_600_000_000,
-        rel::MAX_TRIAL_BOOTS
+        rel::MAX_TRIAL_BOOTS,
+        lone_note()
     ))
 }
 
