@@ -253,6 +253,44 @@ answers "edited 5"
 [[ $(console config get web /app/web.conf --release | head -1) == "release 2" ]] || fail "работает не v2"
 echo "ok   тот же текст снимает правку; правка после записи выпуска замечена"
 
+# Тот же ответ на остальных ветках: выше db и reader заменены на месте и удачно.
+sed '/^\[program\.db\]/,$d' "$work/m.toml" >"$work/web.toml"
+cat >"$work/bad" <<'TOML'
+
+[program.bad]
+command = ["/bin/config-app", "check", "/app/no-such.conf"]
+profile = "python"
+listen = ["3399"]
+restart = false
+TOML
+cat "$work/m.toml" "$work/bad" >"$work/place-bad.toml"
+cat "$work/web.toml" "$work/bad" >"$work/web-bad.toml"
+choose() { # choose МАНИФЕСТ ПРАВКА — записать выпуск, сменить правку, включить
+    rel=$work/$1.img
+    console release confirm >/dev/null 2>&1 || true
+    console config reset web /app/web.conf >/dev/null || fail "$1, config reset"
+    answers "release 2"
+    tools/wsos bundle "$rel" --rootfs "$work/layer" --base "$work/base" --manifest "$work/$1.toml" >/dev/null || fail "$1, bundle"
+    tools/wsos sign "$rel" --key "$work/release" --namespace wsos-release >/dev/null || fail "$1, sign"
+    out=$(cat "$rel.sig" "$rel" | as client release set) || fail "$1, release set: $out"
+    set_config web /app/web.conf "$2" >/dev/null || fail "$2"
+    answers "$2"
+    console release live --config keep
+}
+kept="config web /app/web.conf: the edit from the console is kept"
+out=$(choose place-bad "edited 6") && fail "выпуск с падающей программой включён: $out"
+[[ $out == *"the running release serves again"*"$kept"* ]] || fail "неудачная замена на месте молчит о выборе: $out"
+answers "edited 6"
+# О правках программ, которых в выпуске нет, он тоже спросил бы.
+for f in db reader; do console config reset $f /app/$f.conf >/dev/null || fail "config reset $f"; done
+out=$(choose web-bad "edited 7") && fail "выпуск с падающей программой включён: $out"
+[[ $out == *"the running one keeps serving"*"$kept"* ]] || fail "неудачная подмена молчит о выборе: $out"
+answers "edited 7"
+out=$(choose web "edited 8") || fail "подмена без замены на месте: $out"
+[[ $out == *"$kept"* && $out != *"in place"* ]] || fail "подмена молчит о выборе: $out"
+answers "edited 8"
+echo "ok   release live называет выбор и при обычной подмене, и при неудачной"
+
 kill "$qemu"
 wait "$qemu" 2>/dev/null || true
 mv "$log" "$log.boot2"
