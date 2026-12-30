@@ -343,7 +343,10 @@ async fn stored(st: &State, top: &str, slices: &mut Option<Slices>) -> Result<Ve
 /// Служебные файлы ядра, которые не такие, как в хранилище.
 fn kernel(st: &State) -> Result<Vec<Entry>, Error> {
     let dir = KERNEL_DIR.trim_end_matches('/');
-    let have = st.store.resolve(dir).ok();
+    // Файл на месте каталога заменяется каталогом: содержимого у него нет, и
+    // каждая фиксация тома кончалась бы ошибкой (аудит 25 декабря 2026, VOL-3).
+    let is_dir = |id: &u32| st.store.row(*id).is_ok_and(|r| r.kind == Kind::Dir);
+    let have = st.store.resolve(dir).ok().filter(is_dir);
     let want = |what, mode| {
         Some(Want {
             what,
