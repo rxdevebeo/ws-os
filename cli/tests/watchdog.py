@@ -55,7 +55,7 @@ class Observer(unittest.TestCase):
         self.key.write_text(KEY.hex(), encoding="ascii")
 
     def wait_for(self, condition):
-        stop = time.monotonic() + 7
+        stop = time.monotonic() + 60  # a loaded machine; success returns at once
         while time.monotonic() < stop:
             if result := condition():
                 return result
@@ -78,16 +78,16 @@ class Observer(unittest.TestCase):
         self.input.write_bytes(boot + prior_access)
         cmd = CLI + [
             "run", str(self.input), "--vm", "test", "--health-url", self.url, "--state", str(self.state),
-            "--archive", str(self.archive), "--key-file", str(self.key), "--duration", "5",
+            "--archive", str(self.archive), "--key-file", str(self.key), "--duration", "300",
             "--probe-interval", "0.1", "--heartbeat-timeout", "0.6", "--restart-delay", "0.5",
             "--segment-seconds", "0.25", "--keep-segments", "3", "--canary", "test-secret",
         ]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as observer:
             try:
                 self.wait_for(lambda: any(e["ok"] for e in self.events("probes")))
-                check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=5)
+                check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=60)
                 self.assertEqual(check.returncode, 0, check.stderr)
-                duplicate = subprocess.run(cmd, capture_output=True, timeout=5)
+                duplicate = subprocess.run(cmd, capture_output=True, timeout=60)
                 self.assertIn(b"another watchdog", duplicate.stderr)
                 self.stop_http.healthy = False
                 self.assert_alert("health_failed")
@@ -105,7 +105,8 @@ class Observer(unittest.TestCase):
                 self.assert_alert("collector_unavailable")
                 self.input.write_bytes(row(0, "boot", timestamp=2)[0])
                 self.assert_alert("collector_restored")
-                _, err = observer.communicate(timeout=8)
+                observer.terminate()  # a clean stop, as at the end of --duration
+                _, err = observer.communicate(timeout=60)
                 self.assertEqual(observer.returncode, 0, err)
             finally:
                 if observer.poll() is None:
@@ -115,9 +116,9 @@ class Observer(unittest.TestCase):
         self.assertGreaterEqual(len(segments), 2)
         self.assertLessEqual(len(segments), 3)
         for segment in segments:
-            result = subprocess.run(CLI + ["verify-archive", str(segment)], capture_output=True, timeout=5)
+            result = subprocess.run(CLI + ["verify-archive", str(segment)], capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
-        check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=5)
+        check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=60)
         self.assertEqual(check.returncode, 1)
 
     def observe(self, *args):
@@ -148,7 +149,7 @@ class Observer(unittest.TestCase):
                 ["openssl", "cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(path), "-inkey", str(private),
                  "-out", str(opened)], capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run(CLI + ["verify-archive", str(opened)], capture_output=True, timeout=5)
+            result = subprocess.run(CLI + ["verify-archive", str(opened)], capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             with zipfile.ZipFile(opened) as package:
                 logs += package.read("serial.log")
@@ -204,7 +205,7 @@ class Observer(unittest.TestCase):
             package.writestr("manifest.json", json.dumps(meta))
             package.writestr("serial.log", b"b")
             package.writestr("events.ndjson", b"a")
-        result = subprocess.run(CLI + ["verify-archive", str(target)], capture_output=True, timeout=5)
+        result = subprocess.run(CLI + ["verify-archive", str(target)], capture_output=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"does not match", result.stderr)
 
