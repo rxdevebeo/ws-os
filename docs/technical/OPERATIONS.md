@@ -321,7 +321,9 @@ config_check_error = "[ERROR]"
   ends with code 0. For a `Caddyfile` in FrankenPHP use
   `["/bin/frankenphp", "validate", "--config", "/app/Caddyfile"]`.
 - **Then a restart**, one instance at a time. If the program does not come up,
-  the previous file returns. `--no-restart` leaves the restart to you.
+  the previous file returns. The new one is saved on the volume only after the
+  restart: if the power fails before that, the server boots with the previous
+  file. `--no-restart` saves it at once and leaves the restart to you.
 - **Limits.** UTF-8 text up to 64 KiB, 16 files per program. The program itself
   can only read the file. The journal gets the name and the SHA-256, not the
   text.

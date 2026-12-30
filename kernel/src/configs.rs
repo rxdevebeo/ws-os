@@ -8,6 +8,8 @@
 //! - Правка сначала проходит `config_check` (отдельный процесс, рабочий
 //!   `/data` ему не виден), затем программа перезапускается по одному
 //!   экземпляру; не поднялась — возвращается прежний файл, как у `env set`.
+//!   На том правка попадает после перезапуска: пропало питание посреди него —
+//!   загрузка идёт с прежним файлом, а не с непроверенным.
 //! - Служебный файл тома `.wsos/configs`; без тома — до перезагрузки.
 //! - В журнале — имя файла и SHA-256, без содержимого: там может быть пароль.
 
@@ -26,6 +28,9 @@ pub const FILE: &str = "configs";
 static ENTRIES: IrqMutex<Vec<Edit>> = IrqMutex::new("configs", Vec::new());
 /// Записи программы до первого изменения, не проверенного перезапуском.
 static BEFORE: IrqMutex<Vec<(String, Vec<Edit>)>> = IrqMutex::new("configs before", Vec::new());
+/// Программа, которую перезапускают с новой правкой ([`finish`]): на томе пока
+/// её прежние записи.
+static TRYING: IrqMutex<Option<String>> = IrqMutex::new("config on trial", None);
 /// Меняется одно за раз: проверка идёт до минуты.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -217,7 +222,30 @@ fn in_use() -> impl Fn(&Edit) -> bool {
 
 fn render() -> Vec<u8> {
     let reset = crate::apps::get().and_then(|m| m.rules_reset.as_deref());
-    configs::render(reset, &ENTRIES.lock())
+    let mut entries = ENTRIES.lock().clone();
+    if let Some(program) = &*TRYING.lock()
+        && let Some((_, before)) = BEFORE.lock().iter().find(|(p, _)| p == program)
+    {
+        entries.retain(|e| e.program != *program);
+        entries.extend(before.iter().cloned());
+    }
+    configs::render(reset, &entries)
+}
+
+/// Пока жив, на том идут прежние записи программы ([`TRYING`]).
+struct Trying;
+
+impl Trying {
+    fn start(program: &str) -> Trying {
+        *TRYING.lock() = Some(program.into());
+        Trying
+    }
+}
+
+impl Drop for Trying {
+    fn drop(&mut self) {
+        *TRYING.lock() = None;
+    }
 }
 
 pub async fn save() -> &'static str {
@@ -412,10 +440,11 @@ async fn finish(
     sha: Sha,
     restart: bool,
 ) -> Result<String, Refusal> {
+    let trying = restart.then(|| Trying::start(program));
     crate::audit::record("config", what);
     log!("config", "{what}");
-    let _ = writeln!(t, "{program} {path}: {}", save().await);
     if !restart {
+        let _ = writeln!(t, "{program} {path}: {}", save().await);
         let _ = writeln!(
             t,
             "the program sees it after restart {program} (if it does not come up, the previous file returns)"
@@ -424,10 +453,14 @@ async fn finish(
     }
     let started = crate::apps::start_stopped(program);
     if started > 0 {
+        drop(trying);
+        let _ = writeln!(t, "{program} {path}: {}", save().await);
         let _ = writeln!(t, "{program} was not running: starting; see status and log");
         return Ok(t);
     }
     if let Err(e) = crate::apps::restart(program) {
+        drop(trying);
+        let _ = writeln!(t, "{program} {path}: {}", save().await);
         let _ = writeln!(
             t,
             "not restarted: {e}; it takes effect at the next start of {program}"
@@ -437,12 +470,14 @@ async fn finish(
     while crate::apps::restarting(program) {
         crate::timer::sleep_ms(100).await;
     }
+    drop(trying);
     let base = base(crate::apps::live(), path);
     if active(program, path, &base).map_or(base, |e| e.sha) != sha {
         return Err(Code::ProgramFailed.with(alloc::format!(
             "{t}{program} did not come up with this file: the previous one is back; see log --program {program}"
         )));
     }
+    let _ = writeln!(t, "{program} {path}: {}", save().await);
     let _ = writeln!(t, "{program} restarted with it");
     Ok(t)
 }

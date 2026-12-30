@@ -4,6 +4,8 @@
 #     пишет; config get отдаёт файл как есть; в журнале текста нет;
 #   - проверка: код не 0 и config_check_error — отказ, программа не тронута;
 #   - программа не поднялась (с port и только с listen) — прежний файл;
+#   - питание пропало, пока программа перезапускается с новым файлом: после
+#     загрузки — прежний;
 #   - чужой отпечаток, чужой файл, ключ выкатки — отказ;
 #   - выпуск с другим файлом: отказ с именем; --config keep и release; откат
 #     возвращает правку; правка переживает перезагрузку; config reset;
@@ -207,12 +209,21 @@ set_config web /app/web.conf "edited 1" >/dev/null || fail "прежняя пр�
 answers "edited 1"
 echo "ok   правка, сменившаяся во время заливки, требует нового выбора"
 
-kill "$qemu"
+# Файл прошёл проверку, но программа с ним не встаёт: перезапуск ещё идёт.
+set_config web /app/web.conf "crash 3" >"$work/cut.out" 2>&1 &
+cut=$!
+log_has 'web: config "crash 3"' || fail "программа не видела новый файл"
+sleep 2
+grep -aq "config files reverted" <(tail -n 5 "$log") && fail "питание пропало поздно: файл уже возвращён"
+kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
+wait "$cut" && fail "правка принята, хотя питание пропало: $(cat "$work/cut.out")"
 mv "$log" "$log.boot1"
 start_server configs out/test-configs.img
 trap cleanup EXIT
 answers "edited 1" 120
+[[ $(console config get web /app/web.conf) == "edited 1" ]] || fail "на томе непроверенный файл"
+echo "ok   питание пропало во время проверки перезапуском — в работе прежний файл"
 out=$(set_config web /app/web.conf "edited 3" --no-restart) || fail "--no-restart: $out"
 answers "edited 1"
 console restart web >/dev/null || fail "restart"
