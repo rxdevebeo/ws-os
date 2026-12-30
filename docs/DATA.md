@@ -410,6 +410,8 @@ about.
    again; a copy that fails is `BAD` for `list`, `check` and `wsos drill` too. A copy
    whose description (the `.json` file) is lost is `UNKNOWN`: `check` does not count it
    and `pull` does not remove it until `verify` has written the description again.
+   A description that exists but cannot be read, for example without the rights to it,
+   is left as it is: `verify` reports an error, for it may hold the only good checksum.
 
 3. Check separately that copies are fresh, and connect the exit code to an alert:
 

@@ -366,6 +366,26 @@ class Backups(unittest.TestCase):
         self.assertIn("after the end of the archive", r.stderr)
 
     @unittest.skipIf(os.geteuid() == 0, "root читает всё")
+    def test_an_unreadable_description_is_not_replaced(self):
+        self.archive({".apps/app/note": b"one"})
+        for name in ("20200101T000000Z", "20200102T000000Z"):
+            self.assertEqual(self.pull("--last", "9").returncode, 0)
+            self.age(next(n for n in self.names() if not n.startswith("2020")), name)
+        about = self.store / "20200102T000000Z.json"
+        text = about.read_text()
+        path = self.store / "20200102T000000Z.tar"
+        path.chmod(0o600)
+        self.archive({".apps/app/note": b"two"})
+        path.write_bytes(self.source.read_bytes())
+        about.chmod(0)
+        r = self.run_tool("verify", self.store)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot be read and is left as it is", r.stderr)
+        self.assertIn("20200101T000000Z: good", r.stdout)
+        about.chmod(0o600)
+        self.assertEqual(about.read_text(), text)
+        self.assertIn("has changed", self.run_tool("verify", self.store).stderr)
+
     def test_a_backup_replaces_the_old_file_only_when_it_is_on_the_disk(self):
         """`wsos backup`: диск отказал при сбросе."""
         code, shim = self.root / "shim.c", self.root / "shim.so"

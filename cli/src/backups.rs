@@ -18,7 +18,7 @@ use crate::sqlite::{self, Bytes, Db};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -137,9 +137,18 @@ struct About {
 }
 
 impl About {
-    /// `None` — описания нет или оно не читается: о копии ничего не известно.
-    fn read(path: &Path) -> Option<About> {
-        let v = Value::parse(&fs::read_to_string(path).ok()?).ok()?;
+    /// `None` — описания нет или оно испорчено: о копии ничего не известно.
+    /// Ошибка — файл есть, но его не прочитать: в нём может быть целая сумма.
+    fn read(path: &Path) -> Result<Option<About>, String> {
+        match fs::read(path) {
+            Ok(text) => Ok(std::str::from_utf8(&text).ok().and_then(About::parse)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at(path, e)),
+        }
+    }
+
+    fn parse(text: &str) -> Option<About> {
+        let v = Value::parse(text).ok()?;
         let Value::Bool(ok) = *v.get("ok") else { return None };
         let number = |v: &Value| match v {
             Value::Num(n) => n.parse().unwrap_or(0),
@@ -404,6 +413,8 @@ struct Kept {
     time: i64,
     /// `None` — о копии ничего не известно ([`About::read`]).
     about: Option<About>,
+    /// Описание есть, но не читается: почему.
+    unread: Option<String>,
 }
 
 impl Kept {
@@ -439,8 +450,11 @@ fn copies(root: &Path) -> Result<Vec<Kept>, String> {
         if path.extension().is_some_and(|x| x == "tar")
             && let Some(time) = time_of(name)
         {
-            let about = About::read(&path.with_extension("json"));
-            out.push(Kept { name: name.into(), time, about });
+            let (about, unread) = match About::read(&path.with_extension("json")) {
+                Ok(about) => (about, None),
+                Err(e) => (None, Some(e)),
+            };
+            out.push(Kept { name: name.into(), time, about, unread });
         }
     }
     out.sort_by_key(|k| k.time);
@@ -450,6 +464,9 @@ fn copies(root: &Path) -> Result<Vec<Kept>, String> {
 fn one(root: &Path, name: &str) -> Result<About, String> {
     let found = copies(root)?.into_iter().find(|k| k.name == name);
     let found = found.ok_or_else(|| format!("no copy {}", clean(name)))?;
+    if let Some(e) = found.unread {
+        return Err(e);
+    }
     found.about.ok_or_else(|| format!("{name} has no description: run wsos backups verify"))
 }
 
@@ -731,6 +748,12 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
     let store = all.iter().rev().map(Kept::store).find(|s| *s != Store::Unknown);
     let mut good = true;
     for k in chosen {
+        // Новое описание стёрло бы сумму, с которой копию сверяют.
+        if let Some(e) = &k.unread {
+            eprintln!("{}: BAD: its description cannot be read and is left as it is: {}", k.name, clean(e));
+            good = false;
+            continue;
+        }
         let path = root.join(format!("{}.tar", k.name));
         let before = k.about.as_ref();
         let store = match k.store() {
