@@ -8,6 +8,8 @@
 #     они остаются как есть, остальное возвращается;
 #   - служебный файл, подписанный другим `vault/key`, не принимается:
 #     добавленный в него ключ входа не действует;
+#   - на месте каталога `.wsos` — обычный файл: ядро заменяет его каталогом, и
+#     файлы программ и самого ядра записываются как обычно;
 #   - испорчены все суперблоки, рядом пустой диск: ядро его не размечает, а
 #     уходит в режим восстановления.
 #   DATA_BUS — как в tools/test-volume.sh
@@ -158,6 +160,20 @@ log_lacks "answers EIO" || fail "файл всё ещё испорчен"
 [[ $(get "/read?name=bad.txt") == bad-v2 ]] || fail "bad.txt после записи заново"
 stop
 echo "ok   файл, записанный заново, снова цел"
+
+cargo run -q -p wsos-store --example system_file --target-dir "$WSOS_TARGET_DIR/host" -- "$data" ||
+    fail "каталог .wsos не заменён файлом"
+boot sysfile "$ready"
+[[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt рядом с файлом .wsos"
+[[ $(get "/file?name=good.txt&data=good-v3") == ok ]] || fail "good.txt не записать: на месте .wsos файл"
+out=$(console client key add "$(cat "$keys/second.pub")" </dev/null) || fail "key add, когда на месте .wsos файл: $out"
+grep -qi "not saved" <<<"$out" && fail "служебный файл не записан: $out"
+stop
+boot sysdir "$ready"
+[[ $(get "/read?name=good.txt") == good-v3 ]] || fail "запись рядом с файлом .wsos пропала"
+console second version </dev/null >/dev/null || fail "служебный файл, записанный вместо файла .wsos, пропал"
+stop
+echo "ok   файл на месте каталога .wsos заменён каталогом, том записывается"
 
 # Все суперблоки: метка цела, сумма — нет.
 python3 -I - "$data" <<'EOF'
