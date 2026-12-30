@@ -58,13 +58,6 @@ wait_https() {
     done
     return 1
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 not_after() { date -d "$(openssl x509 -in "$certs/$1.pem" -noout -enddate | cut -d= -f2)" +%s; }
 reboot() {
     log_settled

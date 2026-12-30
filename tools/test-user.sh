@@ -31,13 +31,6 @@ start_user() {
     start_server "user-$1"
 }
 # wait_log <шаблон> <секунды>
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -q "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 
 start_user hello
 wait_log "hello\[.*\]: exited with code -*[0-9]" 60 || fail "hello не завершилась: $(grep -a 'user' "$log" | tail -3)"

@@ -165,13 +165,6 @@ slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
 # Без KVM программы поднимаются дольше: запросы ждут их дольше 30 с.
 export WSOS_GATEWAY_DRAIN_HOLD_MS=$((30000 * slow)) LOAD_TIMEOUT_S=$((60 * slow)) TIMEOUT=$((900 * slow))
-wait_log() {
-    for ((i = 0; i < $2 * slow; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 deploy() { # deploy ВЕРСИЯ СХЕМА МИГРАЦИЯ [ключи wsos deploy]
     local v=$1 s=$2 mig=$3
     shift 3
@@ -271,7 +264,7 @@ grep -q "^migrate-" <<<"$(snapshots)" || fail "нет снимка перед м
 grep -q "migration snapshot migrate-.* (compatible mode)" <<<"$(console release </dev/null)" ||
     fail "release не показывает снимок миграции: $(console release </dev/null)"
 out=$(console release confirm </dev/null) || fail "release confirm: $out"
-wait_log "migrate: snapshot migrate-.* dropped: the release is confirmed" 30 || fail "снимок не удалён подтверждением"
+wait_log "migrate: snapshot migrate-.* dropped: the release is confirmed" $((30 * slow)) || fail "снимок не удалён подтверждением"
 grep -q "^migrate-" <<<"$(snapshots)" && fail "снимок остался после подтверждения: $(snapshots)"
 [[ $(get /race) == "one by one" ]] || fail "новые экземпляры мигрировали разом"
 grep -q "^job migrate| migrating to schema 1$" <<<"$v2_out" || fail "в выводе выкатки нет строк задания: $v2_out"
@@ -287,7 +280,7 @@ echo "ok   задание ничего не записало: снимка не�
 
 # --- Задание, которое подмена оставила дорабатывать, пишет в тот же том.
 console run long </dev/null >"$work/long.out" 2>&1 &
-wait_log "long job writes" 60 || fail "задание long не запустилось: $(cat "$work/long.out")"
+wait_log "long job writes" $((60 * slow)) || fail "задание long не запустилось: $(cat "$work/long.out")"
 out=$(deploy v2 1 none --live) || fail "v2 при задании: $out"
 console release confirm </dev/null >/dev/null || fail "release confirm при задании"
 log_lacks "job long: exited" || fail "обычная подмена остановила задание"
@@ -377,7 +370,7 @@ reboot_wait || fail "v5 не поднялся"
 grep -q "migration snapshot migrate-.* (exclusive mode)" <<<"$(console release </dev/null)" ||
     fail "нет монопольного снимка: $(console release </dev/null)"
 reboot_wait || fail "v5 после повторной загрузки не поднялся"
-wait_log "snapshot migrate-.* kept: the state before the first attempt" 30 || fail "снимок переснят при повторной загрузке"
+wait_log "snapshot migrate-.* kept: the state before the first attempt" $((30 * slow)) || fail "снимок переснят при повторной загрузке"
 # Роль agent отменяет пробы «без данных»: здесь отмена вернула бы и /data.
 ssh-keygen -q -t ed25519 -N "" -C agent -f "$keys/agent"
 out=$(console "key add role=agent $(cat "$keys/agent.pub")" </dev/null) || fail "key add role=agent: $out"
@@ -399,7 +392,7 @@ echo "ok   пробная загрузка с mode = exclusive: снимок н�
 out=$(deploy bad6 6 ok --live --exclusive) || fail "bad6: $out"
 grep -q "is live after an exclusive migration" <<<"$out" || fail "bad6: $out"
 for i in $(seq 30); do curl --silent --max-time 10 "$app_url/" >/dev/null || true; done
-wait_log "trial release held, not reverted: " 60 || fail "проба с 5xx не удержана: $(grep -a 'boot:\|swap:' "$log" | tail -3)"
+wait_log "trial release held, not reverted: " $((60 * slow)) || fail "проба с 5xx не удержана: $(grep -a 'boot:\|swap:' "$log" | tail -3)"
 [[ $(get /schema) == 6 ]] || fail "удержание: схема $(get /schema || true): том откатан"
 [[ $(curl --silent --max-time 10 "$app_url/") == bad6 ]] || fail "удержание: отвечает не bad6, выпуск откатан"
 grep -q "trial" <<<"$(console release </dev/null)" || fail "удержанный выпуск не на пробе: $(console release </dev/null)"
@@ -525,7 +518,7 @@ while ((full < 20)) && console volume snapshot "full-$full" </dev/null >/dev/nul
 ((full > 0 && full < 20)) || fail "места снимков не заполнились: $full"
 leave reboot
 boot_only
-wait_log "programs held: no snapshot before the exclusive migration" 90 || fail "нет удержания без снимка: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
+wait_log "programs held: no snapshot before the exclusive migration" $((90 * slow)) || fail "нет удержания без снимка: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
 log_lacks "migrating to schema 10" || fail "миграция началась без снимка"
 grep -q "no snapshot before the exclusive migration" <<<"$(console boot </dev/null)" || fail "boot не называет причину: $(console boot </dev/null)"
 for ((i = 0; i < full; i++)); do console volume drop "full-$i" </dev/null >/dev/null || fail "volume drop full-$i"; done
@@ -538,7 +531,7 @@ echo "ok   монопольная миграция: без места под с�
 console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
 boot || fail "v10, вторая пробная загрузка"
 boot_only
-wait_log "programs held: .*/data is not back to its snapshot" 90 || fail "нет удержания без возврата: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
+wait_log "programs held: .*/data is not back to its snapshot" $((90 * slow)) || fail "нет удержания без возврата: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
 sleep $((3 * slow))
 get / >/dev/null && fail "прежний выпуск запущен на данных новой схемы"
 grep -q "is not back to its snapshot" <<<"$(console boot </dev/null)" || fail "boot не называет причину: $(console boot </dev/null)"
@@ -560,7 +553,7 @@ console volume drop fault-forget </dev/null >/dev/null || fail "volume drop faul
 reboot_wait || fail "v12 не поднялся: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
 [[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "данные подтверждённого выпуска потеряны: $(get / || true) $(get /schema || true)"
 log_lacks "returning /data to snapshot" || fail "том возвращён к снимку подтверждённого выпуска"
-wait_log "snapshot migrate-.* dropped: its release is confirmed" 30 || fail "ненужный снимок не удалён"
+wait_log "snapshot migrate-.* dropped: its release is confirmed" $((30 * slow)) || fail "ненужный снимок не удалён"
 out=$(console release confirm </dev/null) || fail "v12, release confirm: $out"
 echo "ok   снимок подтверждённого выпуска пережил подтверждение: данные на месте, снимок удалён загрузкой"
 
@@ -603,7 +596,7 @@ with open(sys.argv[1], "r+b") as disk:
     disk.write(b"\xff" * 4096)
 EOF
 boot_only
-wait_log "programs held: release .* was confirmed, and the release disk does not hold it" 90 ||
+wait_log "programs held: release .* was confirmed, and the release disk does not hold it" $((90 * slow)) ||
     fail "потерянный выпуск не замечен: $(grep -a 'migrate:\|release:' "$log" | tail -4)"
 log_lacks "returning /data to snapshot" || fail "данные подтверждённого выпуска возвращены к снимку"
 grep -q "^migrate-" <<<"$(snapshots)" || fail "снимок миграции удалён без решения владельца"

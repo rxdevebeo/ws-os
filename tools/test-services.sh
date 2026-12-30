@@ -34,13 +34,6 @@ console() {
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 line() { grep -an "$1" "$log" | head -1 | cut -d: -f1; }
 value() { console metrics | awk -v n="$1" '$1 == n { print $2 }'; }
 pid() { curl -sf --max-time 5 "$app/pid" | awk '{ print $2 }'; }

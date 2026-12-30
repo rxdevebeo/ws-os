@@ -144,7 +144,6 @@ retry() { # retry СЕКУНД КОМАНДА…
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 shown() { grep -a "vault:\|release:\|chain:\|apps:\|panic\|EXCEPTION" "$log" | tail -25; }
 image=$work/one.img
 n=0

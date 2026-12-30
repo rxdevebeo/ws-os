@@ -198,13 +198,6 @@ deploy() { # deploy МАНИФЕСТ [ключи]
 get() { curl --silent --fail --max-time 20 -H "Host: ${2:-a.test}" "$app_url$1"; }
 code() { curl --silent --output /dev/null --write-out '%{http_code}' --max-time 20 -H "Host: ${2:-a.test}" "$app_url$1"; }
 info() { get /info "${2:-a.test}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
-wait_log() {
-    for ((i = 0; i < $2 * slow; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 boot() {
     if [[ -n ${qemu:-} ]]; then
         kill $qemu 2>/dev/null || true
@@ -292,7 +285,7 @@ only_200 "$out" || fail "под нагрузкой не все ответы 200:
 grep -q "+ program api" <<<"$out" || fail "в выводе нет новой программы: $out"
 new_manifest "после подмены"
 [[ $(get /kv) == "$kv" ]] || fail "неизменённая база перезапущена"
-wait_log "swap: kv: not changed, keeps running" 30 || fail "нет строки о базе"
+wait_log "swap: kv: not changed, keeps running" $((30 * slow)) || fail "нет строки о базе"
 [[ $(console ps </dev/null | grep -c 'web\.[012]') == 3 ]] || fail "не три экземпляра: $(console ps </dev/null)"
 log_has "audit: .*live with another manifest: .*program api" || fail "в журнале нет расширения прав"
 out=$(console release manifest </dev/null)
@@ -358,13 +351,13 @@ echo "ok   настройки загрузки: отказ с причинами
 
 out=$(deploy b --live) || fail "второй раз b: $out"
 console release confirm </dev/null >/dev/null || fail "release confirm"
-wait_log "generation .* freed" 30 || fail "прежнее поколение не освобождено"
+wait_log "generation .* freed" $((30 * slow)) || fail "прежнее поколение не освобождено"
 new_manifest "после подтверждения"
 out=$(console reboot </dev/null) || true
 for ((i = 0; i < 30 * slow; i++)); do kill -0 $qemu 2>/dev/null || break; sleep 1; done
 boot
 # boot ждёт web, а к закрытому порту api входная точка отвечает 502.
-wait_log "listening on port 4000 " 120 || fail "api не слушает порт: $(grep -a 'apps:' "$log" | tail -4)"
+wait_log "listening on port 4000 " $((120 * slow)) || fail "api не слушает порт: $(grep -a 'apps:' "$log" | tail -4)"
 new_manifest "после перезагрузки"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" <<<"$(cat "$log.boot1" "$log")" && fail "ошибка в логе ядра"

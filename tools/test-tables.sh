@@ -38,13 +38,6 @@ start_server tables
 trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$keys/client")
 console() { timeout 120 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@" </dev/null; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 
 wait_log "tables waiting" 300 || fail "tables не запустилась: $(grep -a 'tables' "$log" | tail -3)"
 console locks reset >/dev/null || fail "locks reset"

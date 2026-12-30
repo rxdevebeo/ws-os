@@ -22,13 +22,6 @@ rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=300
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -q "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 # run_bun <имя> <команда> — запускает команду как init и ждёт выхода Bun.
 run_bun() {
     WSOS_INIT=$2 start_server "bun-$1"

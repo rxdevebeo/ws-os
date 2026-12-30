@@ -87,7 +87,6 @@ retry() { # retry СЕКУНД КОМАНДА…
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 shown() { grep -a "vault:\|volume:\|db:\|files:\|apps:\|disk\|panic\|EXCEPTION" "$log" | tail -25; }
 n=0
 boot() { # boot ОБРАЗ

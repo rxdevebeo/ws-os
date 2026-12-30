@@ -140,13 +140,6 @@ console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
 # Без KVM (TCG) машина в разы медленнее: сроки ожидания длиннее.
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
-wait_log() {
-    for ((i = 0; i < $2 * slow; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 deploy() { # deploy ВЕРСИЯ [ключи wsos deploy]
     local v=$1
     shift
@@ -233,7 +226,7 @@ done
 [[ $(get /base-time) == 1600000002 ]] || fail "время файла базы после подмены: $(get /base-time || true)"
 shared=$(get /shared)
 [[ $shared == "v1 v1"* && $shared == *v2 ]] || fail "том не общий или before не прошёл в новом поколении: $shared"
-wait_log "swap: generation 0 stopped in" 30 || fail "поколение 0 не остановлено: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 0 stopped in" $((30 * slow)) || fail "поколение 0 не остановлено: $(grep -a 'swap:' "$log")"
 ! grep -aq "swap: generation 0 freed" "$log" || fail "поколение 0 освобождено до подтверждения (нечем откатиться)"
 log_has "app.*generation 0 stopped with code" || fail "старые экземпляры не остановлены надзором"
 echo "ok   deploy --live под нагрузкой: ${res#RESULT }"
@@ -246,26 +239,26 @@ echo "ok   том общий, before в новом поколении: $shared; 
 # Bun отдаёт ENOSYS из os.setPriority как ERR_SYSTEM_ERROR.
 out=$(get /nice) || fail "setpriority на пробе: процесс не ответил"
 [[ $out == ENOSYS || $out == ERR_SYSTEM_ERROR ]] || fail "setpriority на пробе: $out"
-wait_log "syscall 141 (setpriority) is outside profile bun: ENOSYS (trial release: logged only" 10 ||
+wait_log "syscall 141 (setpriority) is outside profile bun: ENOSYS (trial release: logged only" $((10 * slow)) ||
     fail "нет строки о вызове на пробе: $(grep -a 'setpriority' "$log" | tail -2)"
 log_lacks "setpriority) is outside profile bun: killed" || fail "на пробе процесс завершён"
 [[ $(get /) == v2 ]] || fail "после вызова вне профиля v2 не отвечает"
 echo "ok   проба выпуска: вызов вне профиля — ENOSYS и строка в логе, процесс жив"
 
 out=$(console release confirm </dev/null) || fail "release confirm: $out"
-wait_log "swap: generation 0 freed" 30 || fail "поколение 0 не освобождено после подтверждения: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 0 freed" $((30 * slow)) || fail "поколение 0 не освобождено после подтверждения: $(grep -a 'swap:' "$log")"
 out=$(deploy bad --live) && fail "выпуск с падающим before подменён: $out"
 grep -q "before job [a-z-]* failed with code 3 (its output: ssh HOST log): the release is cancelled" <<<"$out" || fail "bad: $out"
 [[ $(get /) == v2 ]] || fail "после неудачи не v2: $(get / || true)"
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "неудачный выпуск остался на пробе: $out"
-wait_log "swap: generation 2 freed" 30 || fail "неудачное поколение не освобождено: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 2 freed" $((30 * slow)) || fail "неудачное поколение не освобождено: $(grep -a 'swap:' "$log")"
 echo "ok   before упал: подмена отменена, работает v2, выпуск отменён"
 
 out=$(deploy v3 --live) || fail "v3: $out"
 [[ $(get /) == v3 ]] || fail "v3 не отвечает: $(get / || true)"
 out=$(console release confirm </dev/null) || fail "release confirm v3: $out"
-wait_log "swap: generation 1 freed" 30 || fail "поколение 1 не освобождено: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 1 freed" $((30 * slow)) || fail "поколение 1 не освобождено: $(grep -a 'swap:' "$log")"
 echo "ok   v3: поколение 3 в работе, подтверждён, поколение 1 освобождено"
 
 # Откат пробы вручную: назад к поколению 3 без перезагрузки, под нагрузкой.
@@ -281,7 +274,7 @@ for i in 1 2 3 4; do
 done
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "откаченный выпуск остался на пробе: $out"
-wait_log "swap: generation 4 freed" 30 || fail "поколение 4 не освобождено после отката: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 4 freed" $((30 * slow)) || fail "поколение 4 не освобождено после отката: $(grep -a 'swap:' "$log")"
 log_has "audit: .* release reverted: generation 3 in service" || fail "нет записи отката в журнале"
 echo "ok   release rollback во время пробы: v3 снова в работе без перезагрузки: ${res#RESULT }"
 
@@ -290,14 +283,14 @@ echo "ok   release rollback во время пробы: v3 снова в раб�
 export -f deploy app
 setsid bash -c 'deploy slow --live' >"$work/slow.out" 2>&1 &
 slow_pid=$!
-wait_log "swap: release .* as generation 5" 120 || fail "подмена slow не началась"
+wait_log "swap: release .* as generation 5" $((120 * slow)) || fail "подмена slow не началась"
 out=$(deploy v9 --live) && fail "release set во время release live принят: $out"
 grep -q "another release set or release live is in progress" <<<"$out" || fail "второй сеанс: $out"
 kill -9 -- "-$slow_pid"
 wait $slow_pid 2>/dev/null || true
 grep -aq "swap: generation 5 in service" "$log" && fail "подмена кончилась раньше обрыва: нечего проверять"
-wait_log "swap: generation 5 in service" 60 || fail "подмена не дошла до конца после обрыва SSH: $(grep -a 'swap:' "$log" | tail -5)"
-wait_log "swap: generation 3 stopped" 60 || fail "прежнее поколение не остановлено после обрыва SSH"
+wait_log "swap: generation 5 in service" $((60 * slow)) || fail "подмена не дошла до конца после обрыва SSH: $(grep -a 'swap:' "$log" | tail -5)"
+wait_log "swap: generation 3 stopped" $((60 * slow)) || fail "прежнее поколение не остановлено после обрыва SSH"
 for i in 1 2 3 4; do
     [[ $(get /) == slow ]] || fail "после подмены не slow: $(get / || true)"
 done
@@ -346,9 +339,9 @@ echo "ok   перезагрузка: работает подменённый и 
 export FEATURES=short-trial
 boot
 [[ $(get /) == slow ]] || fail "short-trial: после перезагрузки не slow: $(get / || true)"
-wait_log "boot: boot confirmed" 60 || fail "short-trial: загрузка не подтверждена"
+wait_log "boot: boot confirmed" $((60 * slow)) || fail "short-trial: загрузка не подтверждена"
 out=$(deploy crash --live) || fail "crash: $out"
-wait_log "swap: generation 0 in service again" 90 || fail "нездоровая проба не откачена: $(grep -a 'swap:\|boot:' "$log" | tail -6)"
+wait_log "swap: generation 0 in service again" $((90 * slow)) || fail "нездоровая проба не откачена: $(grep -a 'swap:\|boot:' "$log" | tail -6)"
 log_has "trial release unhealthy after 20 s: .*app.*crashed" || fail "нет причины отката: $(grep -a 'swap:' "$log" | tail -3)"
 for i in 1 2 3 4; do
     [[ $(get /) == slow ]] || fail "после автоотката ответ не slow: $(get / || true)"
@@ -365,7 +358,7 @@ echo "ok   нездоровая проба (падает после старта
 sleep 65
 out=$(deploy v2 --live) || fail "v2 на короткой пробе: $out"
 out=$(get /nice) || fail "setpriority на короткой пробе: процесс не ответил"
-wait_log "trial release not confirmed automatically: app: 1 system calls outside the profile" 90 ||
+wait_log "trial release not confirmed automatically: app: 1 system calls outside the profile" $((90 * slow)) ||
     fail "проба с вызовом вне профиля не удержана: $(grep -a 'boot:\|swap:' "$log" | tail -4)"
 [[ $(get /) == v2 ]] || fail "удержанная проба не отвечает: $(get / || true)"
 out=$(console release </dev/null)

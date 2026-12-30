@@ -29,13 +29,6 @@ clean_log() {
     [[ ! -s out/test-node-denied ]] || fail "отказы ядра: $(cat out/test-node-denied)"
 }
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-4}"; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 data=out/test-node-data.img
 export ROOTFS=$rootfs MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
 app=http://127.0.0.1:$((HOST_PORT + 2))

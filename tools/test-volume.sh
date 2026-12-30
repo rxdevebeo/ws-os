@@ -32,13 +32,6 @@ app=http://127.0.0.1:$((HOST_PORT + 2))
 tree=${TREE:-2000}
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || tree=${TREE:-100}
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-180}" "$app$1"; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 boot() {
     start_server "volume"
     wait_log "app\[[0-9]*\]: volume app listening" 180 || fail "приложение не запустилось: $(grep -a 'app\|volume' "$log" | tail -4)"

@@ -60,8 +60,28 @@ def helpers():
         assert time.monotonic() - started < 5, "log_lacks_now ждёт затихания лога"
 
 
+def waiting():
+    """wait_log ждёт не меньше 90 с, считает строки и не ждёт остановленную машину."""
+    with tempfile.TemporaryDirectory() as work:
+        log = Path(work, "log")
+        script = """
+            log=$1; source "$2/log.sh"
+            (sleep 3; echo ready >>"$log"; sleep 1; echo ready >>"$log") &
+            wait_log ready 1 || exit 1
+            wait_log ready 1 2 || exit 2
+            sleep 0 & qemu=$!; wait $qemu
+            wait_log ready 1 || exit 3
+            ! wait_log nothing 600 || exit 4
+        """
+        started = time.monotonic()
+        code = subprocess.run(["bash", "-c", script, "bash", log, TOOLS], stdout=subprocess.DEVNULL).returncode
+        assert code == 0, f"wait_log: код {code}"
+        assert time.monotonic() - started < 30, "wait_log ждёт остановленную машину"
+
+
 self_test()
 helpers()
+waiting()
 bad = [
     f"{path.name}:{number}"
     for path in sorted(TOOLS.glob("*.sh"))

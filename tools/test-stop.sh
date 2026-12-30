@@ -33,13 +33,6 @@ console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 manifest() { # manifest ЭКЗЕМПЛЯРОВ
     cat >"$work/m$1.toml" <<EOF
 gateway_rate_per_ip = 1000000

@@ -55,7 +55,6 @@ retry() { # retry СЕКУНД КОМАНДА…
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 n=0
 boot() { # новая загрузка; прежний лог — в $log.bootN
     if [[ -n ${qemu:-} ]]; then

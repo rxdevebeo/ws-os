@@ -105,13 +105,6 @@ get() { curl --silent --max-time 20 -H "Host: ${2:-site.test}" "http://127.0.0.1
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client")
 console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
-wait_log() {
-    for ((i = 0; i < $2 * slow; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 deploy() { # deploy ВЕРСИЯ --live|--no-reboot
     WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 WSOS_RELEASE_KEY=$work/release \
         tools/wsos deploy wsos@127.0.0.1 --untested --manifest "$MANIFEST" --base "$base" --app "$(app "$1")" "$2" 2>&1
@@ -286,7 +279,7 @@ log_lacks "swap: generation 1 freed" || fail "память v2 освобожде
 touch "$work/drain"
 wait $reader || fail "скачивание оборвано"
 [[ $(cat "$work/result") == same ]] || fail "файл v2 повреждён: $(cat "$work/result")"
-wait_log "swap: generation 1 freed" 30 || fail "память v2 не освобождена: $(grep -a 'swap:' "$log")"
+wait_log "swap: generation 1 freed" $((30 * slow)) || fail "память v2 не освобождена: $(grep -a 'swap:' "$log")"
 echo "ok   медленное скачивание пережило подмену, память выпуска освобождена после него"
 # Карантин: страница владельца у сайта, где она задана, иначе без имени системы.
 out=$(console quarantine app </dev/null) || fail "quarantine: $out"

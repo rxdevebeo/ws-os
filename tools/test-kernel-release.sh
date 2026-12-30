@@ -133,7 +133,6 @@ retry() { # retry СЕКУНД КОМАНДА…
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 shown() { grep -a "chain:\|release:\|panic\|EXCEPTION\|volume:" "$log" | tail -25; }
 app=http://127.0.0.1:$((HOST_PORT + 2))
 serves() { retry 90 curl -sf --max-time 5 "$app$1" -o "$work/answer"; }

@@ -41,13 +41,6 @@ console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 wait_log "app\[[0-9]*\]: load app listening" 180 && wait_log "closed\[[0-9]*\]: load app listening" 60 ||
     fail "программы не запустились: $(grep -a 'app\|closed\|apps:' "$log" | tail -4)"
 

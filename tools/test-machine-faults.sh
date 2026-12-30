@@ -64,7 +64,6 @@ img=out/test-machine-faults.img
 
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 retry() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 console() {
     timeout 120 ssh -F /dev/null -p "$((port + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@"

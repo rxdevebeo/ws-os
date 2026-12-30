@@ -64,7 +64,6 @@ retry() {
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 n=0
 boot() {
     if [[ -n ${qemu:-} ]]; then

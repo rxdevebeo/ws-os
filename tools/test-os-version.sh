@@ -89,10 +89,6 @@ refused() { # refused ИМЯ ЧТО-В-ОТВЕТЕ [КЛЮЧИ]
     store "$1" "${@:3}" && fail "выпуск $1 записан: $out"
     grep -q "$2" <<<"$out" && grep -q "the release is not stored" <<<"$out" || fail "отказ выпуску $1: $out"
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do grep -aq "$1" "$log" && return; sleep 1; done
-    return 1
-}
 boot() { start_server os-version "${1:-}"; trap cleanup EXIT; }
 reboot() {
     out=$(console reboot) || fail "reboot: $out"

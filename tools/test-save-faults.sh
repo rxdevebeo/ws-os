@@ -89,7 +89,6 @@ retry() {
     done
     return 1
 }
-wait_log() { retry "$2" grep -aq "$1" "$log"; }
 shown() { grep -a "boot:\|release:\|db:\|volume:\|saved " "$log" | tail -20; }
 n=0
 boot() {

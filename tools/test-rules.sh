@@ -55,13 +55,6 @@ shell() {
     timeout 120 ssh -tt -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 2>/dev/null | tr -d '\r'
 }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 boot() {
     start_server rules
     trap cleanup EXIT # start_server ставит свою ловушку: сервер БД остался бы жить

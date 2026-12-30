@@ -49,13 +49,6 @@ console() {
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
 get() { curl --silent --max-time 60 "$app$1"; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        [[ $(grep -ac "$1" "$log") -ge ${3:-1} ]] && return 0
-        sleep 1
-    done
-    return 1
-}
 
 start_server seal
 wait_log "app\[[0-9]*\]: listening: sealed: profile bun [0-9]* -> [0-9]* calls, files read-only outside /data and /tmp" 180 ||

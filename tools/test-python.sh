@@ -22,13 +22,6 @@ source tools/qemu-server.sh
 # Python без KVM (TCG) стартует десятки секунд: импорт FastAPI и pydantic.
 export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=600 APP_PORT=3000
 app=http://127.0.0.1:$((HOST_PORT + 2))
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 # wait_http ПУТЬ СЕКУНДЫ — ждать ответа 200 программы.
 wait_http() {
     for ((i = 0; i < $2; i++)); do

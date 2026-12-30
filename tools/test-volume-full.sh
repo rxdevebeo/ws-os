@@ -29,13 +29,6 @@ console() {
         -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 start_server "volume-full"
 wait_log "app\[[0-9]*\]: volume app listening" 180 || fail "приложение не запустилось: $(grep -a 'app\|volume' "$log" | tail -4)"
 

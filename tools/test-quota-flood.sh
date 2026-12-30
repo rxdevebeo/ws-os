@@ -25,13 +25,6 @@ grep -q "data_files = 1000000" "$manifest" || fail "предел small не по
 export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=${MEMORY:-1G} PROFILE=${PROFILE:-release} CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1
 app=http://127.0.0.1:$((HOST_PORT + 2))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
-wait_log() {
-    for ((i = 0; i < $2; i++)); do
-        grep -aq "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
-}
 say() { grep -a "commit of\|commit failed\|panicked\|used up\|flood" "$log" | grep -av metrics: | tail -"${1:-6}" | cut -c1-200; }
 phase() { get "/set?who=small&do=$1" >/dev/null || fail "фаза $1"; }
 ready() {
