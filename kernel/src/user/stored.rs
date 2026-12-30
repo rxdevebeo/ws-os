@@ -751,7 +751,8 @@ pub async fn sync(t: &mut Thread, fd: u64) -> Option<i64> {
     match &f.kind {
         FileKind::Draft(_) => Some(finish(t, f.clone()).await),
         FileKind::StoreDir(d) if d.db => None,
-        FileKind::Stored(_) | FileKind::StoreDir(_) => Some(code(filestore::commit().await)),
+        FileKind::Stored(r) => Some(code(filestore::sync(&r.file).await)),
+        FileKind::StoreDir(_) => Some(code(filestore::commit().await)),
         _ => None,
     }
 }

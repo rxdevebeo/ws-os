@@ -14,6 +14,7 @@
 //                      следующего и код; не больше C файлов — тогда код «more»
 //   GET /names         пустые файлы до ошибки: число и код
 //   GET /hold?name=F   открыть F на запись, записать и не закрывать
+//   GET /held          fsync и закрытие последнего такого файла: ok или код
 //   GET /fs?op=ИМЯ&a=P[&b=Q]  операция node:fs: результат, ok или код ошибки
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -61,8 +62,11 @@ const ways = {
 // запись клиенту можно после fsync.
 async function saved(path) {
   const f = await fsp.open(path, "r");
-  await f.sync();
-  await f.close();
+  try {
+    await f.sync();
+  } finally {
+    await f.close();
+  }
 }
 
 const code = (f) => {
@@ -230,6 +234,12 @@ const server = Bun.serve({
           fs.writeSync(fd, new Uint8Array(1 << 20));
           held.push(fd);
           return new Response("ok\n");
+        }
+        case "held": {
+          const fd = held.pop();
+          const synced = code(() => fs.fsyncSync(fd));
+          code(() => fs.closeSync(fd));
+          return new Response(`${synced}\n`);
         }
         case "fs": {
           const r = fs[`${q.get("op")}Sync`](q.get("a"), ...(q.has("b") ? [q.get("b")] : []));

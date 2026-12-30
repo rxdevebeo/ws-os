@@ -95,6 +95,18 @@ struct State {
     /// Удалённые файлы, которые были открыты: место за областью, пока их
     /// читают ([`State::settle`]).
     leaving: Vec<Leaving>,
+    /// Файлы с именем, данные которых ещё не на носителе или потеряны.
+    unsure: Vec<Unsure>,
+    /// Прежние файлы, замена которых не записалась, и её ошибка: о ней скажет
+    /// первый [`sync`].
+    kept: Vec<(Weak<File>, i64)>,
+}
+
+/// Файл, которому имя дали до удачной фиксации.
+struct Unsure {
+    file: Weak<File>,
+    /// [`LOST`] перед первой порцией его данных.
+    since: u64,
 }
 
 struct Leaving {
@@ -158,8 +170,12 @@ async fn io<B: BlockBuf>(op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
     let mut dev = with(|s| s.dev.clone()).map_err(|_| Error::Io)?;
     let alone = INFLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
     let _count = Count;
+    let write = matches!(op, Op::Write);
     let r = blk::run_shared(&mut dev, op, items, alone).await;
     if r.is_err() {
+        if write {
+            LOST.fetch_add(1, Ordering::Relaxed);
+        }
         metrics::FILES_ERRORS.inc();
     }
     r
@@ -286,6 +302,8 @@ pub fn init() {
         areas,
         drafts: Vec::new(),
         leaving: Vec::new(),
+        unsure: Vec::new(),
+        kept: Vec::new(),
     });
     publish();
     MOUNTED.store(true, Ordering::Release);
@@ -445,6 +463,18 @@ impl State {
         })
     }
 
+    /// Замена файла `path` не записалась.
+    fn keep(&mut self, path: &str, error: i64) {
+        self.kept.retain(|(f, _)| f.strong_count() > 0);
+        let Some(Node::File(old)) = self.store.get(path) else {
+            return;
+        };
+        let old = Arc::downgrade(old);
+        if !self.kept.iter().any(|(f, _)| f.ptr_eq(&old)) && self.kept.try_reserve(1).is_ok() {
+            self.kept.push((old, error));
+        }
+    }
+
     /// Имя снято: место вернётся области, когда файл `file` дочитают. Иначе
     /// программа держала бы весь диск удалёнными файлами.
     fn dropped(&mut self, path: &str, file: Option<Leaving>) {
@@ -537,6 +567,25 @@ pub async fn commit() -> Result<(), i64> {
     .await
 }
 
+/// `fsync` готового файла: фиксация, а если его данные диск мог потерять до
+/// неё — ошибка. Программа могла не узнать о ней при закрытии: Bun о ней молчит.
+/// Не записалась замена — по имени открыт прежний файл: он цел, и ошибка
+/// возвращается один раз.
+pub async fn sync(file: &Arc<File>) -> Result<(), i64> {
+    commit().await?;
+    let lost = LOST.load(Ordering::Relaxed);
+    let this = |f: &Weak<File>| f.as_ptr() == Arc::as_ptr(file);
+    with(|s| {
+        if let Some(i) = s.kept.iter().position(|(f, _)| this(f)) {
+            return Err(s.kept.swap_remove(i).1);
+        }
+        match s.unsure.iter().any(|u| u.since != lost && this(&u.file)) {
+            true => Err(EIO),
+            false => Ok(()),
+        }
+    })?
+}
+
 async fn committer() {
     loop {
         let wanted = poll_fn(|cx| {
@@ -593,23 +642,39 @@ fn blocks_of(start: u64, data: &mut [u8]) -> impl Iterator<Item = (u64, Slice<'_
 
 /// Одна фиксация; `false` — изменений не было.
 async fn write_changes() -> Result<bool, Error> {
-    let plan = with(|s| {
+    // Файлы, имена которых войдут в план: добавляют только в конец, а убирает
+    // только эта задача.
+    let (plan, named) = with(|s| {
+        s.unsure.retain(|u| u.file.strong_count() > 0);
         s.store.reap();
         let plan = s.store.prepare();
         if s.store.queued() == 0 {
             s.areas.values_mut().for_each(|u| u.queued = 0);
         }
-        plan
+        (plan, s.unsure.len())
     })
-    .map_err(|_| Error::Io)??;
-    let Some(plan) = plan else {
+    .map_err(|_| Error::Io)?;
+    let Some(plan) = plan? else {
         return Ok(false);
     };
     // Суммы — без замка: у большого каталога это миллисекунды.
     let mut plan = plan.seal();
-    let written = write_plan(&mut plan).await;
+    let lost = LOST.load(Ordering::Relaxed);
+    let mut written = write_plan(&mut plan).await;
+    // Пока план писался, не записалась порция чьего-то файла: вместе с ней диск
+    // мог забыть и блоки каталога.
+    if written.is_ok() && LOST.load(Ordering::Relaxed) != lost {
+        written = Err(Error::Io);
+    }
     with(|s| match written {
-        Ok(()) => s.store.applied(plan),
+        Ok(()) => {
+            s.store.applied(plan);
+            let mut i = 0;
+            s.unsure.retain(|u| {
+                i += 1;
+                i > named || u.since != lost
+            });
+        }
         Err(_) => s.store.failed(plan),
     })
     .map_err(|_| Error::Io)?;
@@ -639,9 +704,11 @@ async fn write_plan(plan: &mut wsos_files::Plan) -> Result<(), Error> {
     flush().await
 }
 
-/// Неудачных сбросов кэша диска. Записанное до такого сброса диск вправе
-/// потерять, даже подтвердив следующий, а повторить запись нечем: буферы
-/// отданы. Файлу с данными из-под него остаётся ошибка ([`Writer::safe`]).
+/// Неудачных записей и сбросов кэша диска. Записанное раньше диск после них
+/// вправе потерять (ошибка записи — это бывает и сброс контроллера), даже
+/// подтвердив следующий сброс, а повторить запись нечем: буферы отданы. Файлу
+/// с данными из-под такого сбоя остаётся ошибка ([`sync`]): успехом не ответит уже
+/// ни один `fsync`, программе остаётся записать файл заново.
 static LOST: AtomicU64 = AtomicU64::new(0);
 
 async fn flush() -> Result<(), Error> {
@@ -1691,8 +1758,8 @@ impl Writer {
             (b.end.clone(), b.unsaved)
         };
         if let Some(r) = ended {
-            if unsaved {
-                self.save().await?;
+            if let (true, Ok(file)) = (unsaved, &r) {
+                self.save(file).await?;
             }
             return r;
         }
@@ -1702,6 +1769,10 @@ impl Writer {
             // Место освобождается, когда в него уже никто не пишет.
             let _ = self.drained(0).await;
             self.abandon();
+            // EPERM — ошибка самой программы, а не потеря.
+            if self.replace && e != EPERM {
+                let _ = with(|s| s.keep(&self.path, e));
+            }
         }
         {
             let mut b = self.body.lock();
@@ -1711,26 +1782,15 @@ impl Writer {
             b.sums = Vec::new();
         }
         let file = r?;
-        self.save().await?;
+        self.save(&file).await?;
         Ok(file)
     }
 
     /// Фиксирует дописанный файл.
-    async fn save(&self) -> Result<(), i64> {
-        let saved = commit().await;
-        self.safe()?;
-        saved?;
+    async fn save(&self, file: &Arc<File>) -> Result<(), i64> {
+        sync(file).await?;
         self.body.lock().unsaved = false;
         Ok(())
-    }
-
-    /// Ошибка — диск мог потерять данные файла: успехом не ответит уже ни один
-    /// `fsync`, программе остаётся записать файл заново.
-    fn safe(&self) -> Result<(), i64> {
-        match self.body.lock().since {
-            Some(n) if n != LOST.load(Ordering::Relaxed) => Err(EIO),
-            _ => Ok(()),
-        }
     }
 
     async fn complete(self: &Arc<Self>) -> Result<Arc<File>, i64> {
@@ -1766,8 +1826,6 @@ impl Writer {
         }
         io(Op::Write, &mut items).await.map_err(errno)?;
         self.drained(0).await?;
-        // Имени такой файл не получит, прежний останется на месте.
-        self.safe()?;
         // Очередь имён освободит фиксация: терять из-за неё записанный файл
         // незачем.
         for _ in 0..QUEUE_WAITS {
@@ -1778,7 +1836,14 @@ impl Writer {
         }
         let mut b = self.body.lock();
         let mtime = b.mtime.unwrap_or_else(crate::fs::now_ns);
+        // Имени такой файл не получит, прежний останется на месте. Проверка —
+        // последней: сбой мог случиться и пока очередь ждала фиксации.
+        let since = b.since.unwrap_or_else(|| LOST.load(Ordering::Relaxed));
+        if since != LOST.load(Ordering::Relaxed) {
+            return Err(EIO);
+        }
         with_names(&self.path, |s| {
+            s.unsure.try_reserve(1).map_err(|_| ENOMEM)?;
             let file = File {
                 id: self.id,
                 size,
@@ -1799,6 +1864,10 @@ impl Writer {
                 .store
                 .finish(&mut b.draft, &self.path, file, self.replace)
                 .map_err(refusal)?;
+            s.unsure.push(Unsure {
+                file: Arc::downgrade(&file),
+                since,
+            });
             if replaced.is_some() {
                 s.dropped(&self.path, replaced);
             }

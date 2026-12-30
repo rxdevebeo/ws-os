@@ -503,7 +503,8 @@ async fn attempt_owing<R>(
             if gate.want.is_none() {
                 if !gate.writes.is_empty() {
                     owed.blocks.append(&mut gate.writes);
-                    io(Op::Write, &mut owed.blocks).await?;
+                    let r = io(Op::Write, &mut owed.blocks).await;
+                    owed.written(r)?;
                     owed.blocks_sent();
                 }
                 // Прочитанный блок могли освободить и занять другим.

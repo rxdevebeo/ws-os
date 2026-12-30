@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Ошибки диска хранилища /files в QEMU (tools/nbd-power.py): после неудачной
+# записи или сброса диск вправе забыть и записанное раньше, поэтому каждый
+# файл, который ещё не сохранён, отвечает на fsync ошибкой:
+#   - файл, чьи порции записались, а не удалась запись другого;
+#   - файл, у которого сбой пришёлся на любую запись или сброс фиксации, — и по
+#     имени, когда об ошибке закрытия программа не узнала (Bun.write), и когда
+#     по нему остался прежний файл;
+#   - записанный заново сохраняется и переживает сбой питания.
+#   FILES_BUS  blk (по умолчанию) или scsi
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip files-faults: нет $BUN"; exit 0; }
+source tools/env.sh
+export HOST_PORT=${HOST_PORT:-19980} FILES_BUS=${FILES_BUS:-blk}
+source tools/qemu-server.sh
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+mkdir -p out
+work=$(mktemp -d out/test-files-faults.XXXXXX)
+nbd_port=$((HOST_PORT + 20))
+truncate -s 256M "$work/files.img"
+cat >"$work/m.toml" <<'TOML'
+[program.app]
+command = ["/bin/bun", "/app/filestore.js"]
+profile = "bun"
+port = 3000
+files = true
+TOML
+export ROOTFS=$rootfs MANIFEST=$work/m.toml MEMORY=${MEMORY:-1G} CPU=max TIMEOUT=300 APP_PORT=3000 \
+    FILES_DISK=nbd:127.0.0.1:$nbd_port DISK= RELEASE_DISK= DATA_DISK= MACHINE=q35
+app=http://127.0.0.1:$((HOST_PORT + 2))
+qemu=
+nbd=
+stop() {
+    kill -9 $qemu $nbd 2>/dev/null || true
+    wait $qemu $nbd 2>/dev/null || true
+    qemu=
+    nbd=
+}
+cleanup() {
+    stop
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+ctl() { python3 -I tools/nbd-power.py ctl $((nbd_port + 1)) "$@"; }
+counter() { ctl stats | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+get() { curl --silent --show-error --max-time 120 "$app$1"; }
+put() { curl --silent --show-error --max-time 120 --upload-file "$1" "$app/up/$2"; }
+same() { [[ $(get "/sum/$1") == "$(sha256sum <"$2" | cut -d' ' -f1)" ]]; }
+boot() {
+    python3 -I tools/nbd-power.py "$work/files.img" "$nbd_port" $((nbd_port + 1)) >"$work/nbd.log" 2>&1 &
+    nbd=$!
+    sleep 1
+    start_server files-faults "$img"
+    trap cleanup EXIT
+    for ((i = 0; i < 180; i++)); do
+        grep -aq 'files app listening' "$log" && return
+        sleep 1
+    done
+    fail "программа не запустилась: $(tail -4 "$log")"
+}
+# Один отказ случился: иначе проверка ничего не проверила.
+hit() {
+    local now
+    now=$(counter errors)
+    ((now == errors + 1)) || fail "$1: отказов диска $((now - errors)), а не один"
+    errors=$now
+}
+
+img=out/test-files-faults-app.img
+WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >"$work/build.log" 2>&1 ||
+    { tail -20 "$work/build.log"; exit 1; }
+boot
+errors=0
+head -c 1000003 /dev/urandom >"$work/new"
+head -c 5000 /dev/urandom >"$work/small"
+head -c 5000 /dev/urandom >"$work/old"
+
+# Порции файла held на диске (сброса ещё не было), а запись другого не удалась.
+[[ $(get "/hold?name=held") == ok ]] || fail "/hold"
+was=-1
+for ((i = 0; i < 60; i++)); do
+    now=$(counter write)
+    ((now == was)) && break
+    was=$now
+    sleep 1
+done
+ctl fail write 1 >/dev/null
+out=$(put "$work/new" "other?way=sync")
+hit "запись"
+[[ $out == EIO ]] || fail "файл, который не записался: $out"
+out=$(get /held)
+[[ $out == EIO ]] || fail "fsync файла, записанного до ошибки диска: $out"
+out=$(get "/ls")
+[[ $out != *held* && $out != *other* ]] || fail "имена потерянных файлов: $out"
+[[ $(put "$work/new" "other?way=sync") == ok ]] && same other "$work/new" || fail "запись после ошибки"
+echo "ok   $FILES_BUS: не удалась запись одного файла: недописанный рядом тоже не сохранён"
+
+# Отказ на каждом шаге сохранения; об ошибке закрытия Bun.write молчит.
+[[ $(put "$work/old" "doc?way=write") == ok ]] || fail "запись doc"
+steps=0
+for kind in write flush; do
+    for ((skip = 0; skip < 12; skip++)); do
+        sleep 0.2
+        ctl fail "$kind" 1 "$skip" >/dev/null
+        out=$(put "$work/small" "doc?way=write")
+        if [[ $(counter errors) == "$errors" ]]; then
+            # Операций меньше, чем пропусков: шаги кончились.
+            ctl fail "$kind" 0 >/dev/null
+            [[ $out == ok ]] || fail "$kind без отказа: $out"
+            break
+        fi
+        hit "$kind $skip"
+        [[ $out == EIO ]] || fail "отказ $kind после $skip удачных: fsync ответил $out"
+        # Имя ведёт к одному из двух целых файлов.
+        same doc "$work/small" || same doc "$work/old" || fail "doc после отказа $kind $skip"
+        [[ $(put "$work/small" "doc?way=write") == ok ]] || fail "повтор после отказа $kind $skip"
+        steps=$((steps + 1))
+    done
+    ((skip > 0 && skip < 12)) || fail "$kind: шагов $skip"
+done
+same doc "$work/small" || fail "doc после повторов"
+echo "ok   $FILES_BUS: отказ на любой из $steps операций сохранения — EIO от fsync по имени, записанный заново сохранён"
+
+ctl cut 1 >/dev/null
+stop
+boot
+errors=0
+same doc "$work/small" && same other "$work/new" || fail "сохранённое потеряно: $(get /ls)"
+out=$(get /ls)
+[[ $out != *held* ]] || fail "потерянный файл виден: $out"
+! grep -aq "damaged\|EXCEPTION\|panicked" "$log" || fail "хранилище: $(grep -a 'damaged\|EXCEPTION\|panicked' "$log" | head -3)"
+echo "ok   $FILES_BUS: после сбоя питания сохранённое цело"

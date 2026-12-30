@@ -267,9 +267,15 @@ files_count = 100000
   ```js
   await Bun.write(path, file);
   const f = await fs.promises.open(path);
-  await f.sync();
-  await f.close();
+  try {
+    await f.sync();
+  } finally {
+    await f.close();
+  }
   ```
+
+  If the disk reports an error before the file is saved, `sync` fails with `EIO`.
+  Write the whole file again: a second `sync` does not help.
 
 - To send a file, check the rights and answer with `X-Accel-Redirect`:
 

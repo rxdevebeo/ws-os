@@ -101,6 +101,9 @@ jobs:
           # Целость данных: сбой питания посреди записи, SQLite, снимки тома.
           - area: power
             scenarios: power,volume-names
+          - area: files-faults
+            scenarios: files-faults
+            bun: true
           - area: snapshots
             scenarios: volume-snap
             bun: true
