@@ -41,7 +41,7 @@ run() {
 run boot qemu-exit \
     "kernel_main: WS-OS" "GDT, TSS and IDT loaded" "time: TSC" "mem: heap" \
     "heap ok" "via physical mapping" "returned from breakpoint" "stage 1 complete" \
-    "drivers: built: virtio-net, ena, gVNIC, e1000, netvsc, virtio-disk, nvme, ahci, storvsc, fbcon, itco" \
+    "drivers: built: virtio-net, ena, gVNIC, e1000, netvsc, mana, virtio-disk, nvme, ahci, storvsc, fbcon, itco" \
     "no writable and executable kernel pages"
 # KASLR: тот же образ ещё раз — другая база ядра и отображения памяти.
 where() { grep -a -o -m 1 "$1 0x[0-9a-f]*" "$2"; }

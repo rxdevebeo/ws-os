@@ -18,16 +18,17 @@ pub fn s5(table: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// Адрес блока, где прошивка Hyper-V второго поколения называет свободные
-/// диапазоны адресов: четыре слова по 32 бита ([`gaps`]). Их отдаёт устройствам
-/// метод `\_SB.VMOD._INI`, а блок — `OperationRegion (BIOS, SystemMemory, …)`,
-/// поля которого начинаются с `MG2B`, `MG2L`, `HMIB`, `HMIL`. Иная раскладка —
-/// `None`.
-#[cfg(any(test, feature = "vpci-test"))]
-pub fn gaps_block(table: &[u8]) -> Option<u64> {
+/// диапазоны адресов ([`gaps`]) и место поколения машины ([`generation`]):
+/// [`BLOCK`] байт словами по 32 бита. Диапазоны отдаёт устройствам метод
+/// `\_SB.VMOD._INI`, поколение — `\_SB.GENC.ADDR`, а блок — `OperationRegion (BIOS, SystemMemory, …)`,
+/// поля которого начинаются с `MG2B`, `MG2L`, `HMIB`, `HMIL`, `GCAL`, `GCAH`. Иная
+/// раскладка — `None`.
+#[cfg(any(test, feature = "vmbus"))]
+pub fn hyperv_block(table: &[u8]) -> Option<u64> {
     // ExtOpPrefix OpRegionOp, имя, SystemMemory, DWordConst.
     const REGION: &[u8] = b"\x5b\x80BIOS\0\x0c";
     // Имя области, доступ словами, поля по 32 бита.
-    const FIELDS: &[u8] = b"BIOS\x01MG2B\x20MG2L\x20HMIB\x20HMIL\x20";
+    const FIELDS: &[u8] = b"BIOS\x01MG2B\x20MG2L\x20HMIB\x20HMIL\x20GCAL\x20GCAH\x20";
     let body = table.get(36..)?;
     let at = body.windows(REGION.len()).position(|w| w == REGION)? + REGION.len();
     let address = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?);
@@ -37,10 +38,21 @@ pub fn gaps_block(table: &[u8]) -> Option<u64> {
     near.windows(FIELDS.len()).any(|w| w == FIELDS).then_some(u64::from(address))
 }
 
-/// Начало и длина свободных диапазонов из блока [`gaps_block`]: ниже 4 ГиБ (в
+/// Длина блока [`hyperv_block`].
+#[cfg(any(test, feature = "vmbus"))]
+pub const BLOCK: usize = 24;
+
+/// Физический адрес 16 байт поколения машины из блока [`hyperv_block`].
+#[cfg(any(test, feature = "vmbus"))]
+pub fn generation(block: &[u8; BLOCK]) -> Option<u64> {
+    let address = u64::from_le_bytes(*block.last_chunk()?);
+    (address != 0).then_some(address)
+}
+
+/// Начало и длина свободных диапазонов из блока [`hyperv_block`]: ниже 4 ГиБ (в
 /// байтах) и выше (в мебибайтах). `None` — диапазона нет или он невозможен.
-#[cfg(any(test, feature = "vpci-test"))]
-pub fn gaps(block: &[u8; 16]) -> [Option<(u64, u64)>; 2] {
+#[cfg(any(test, feature = "drv-netvsc"))]
+pub fn gaps(block: &[u8; BLOCK]) -> [Option<(u64, u64)>; 2] {
     let word = |i: usize| {
         let b = [block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]];
         u64::from(u32::from_le_bytes(b))
@@ -117,22 +129,25 @@ mod tests {
     #[test]
     fn hyper_v_names_its_free_addresses() {
         let azure = b"\x5b\x80BIOS\0\x0c\0\x90\xf8\x3f\x0a\xff\x5b\x81\x41\x06BIOS\x01MG2B\x20\
-            MG2L\x20HMIB\x20HMIL\x20GCAL\x20";
+            MG2L\x20HMIB\x20HMIL\x20GCAL\x20GCAH\x20PCNT\x20";
         let whole = table(azure);
-        assert_eq!(gaps_block(&whole), Some(0x3ff8_9000));
+        assert_eq!(hyperv_block(&whole), Some(0x3ff8_9000));
         for n in 0..whole.len() - 5 {
-            assert_eq!(gaps_block(&whole[..n]), None, "{n}");
+            assert_eq!(hyperv_block(&whole[..n]), None, "{n}");
         }
         // Поля в другом порядке, другой ширины или далеко от области.
         let swapped = b"\x5b\x80BIOS\0\x0c\0\x90\xf8\x3f\x0a\xff\x5b\x81\x41\x06BIOS\x01MG2L\x20MG2B\x20";
-        assert_eq!(gaps_block(&table(swapped)), None);
+        assert_eq!(hyperv_block(&table(swapped)), None);
         let far = [&azure[..14], &[0; 20], &azure[14..]].concat();
-        assert_eq!(gaps_block(&table(&far)), None);
-        assert_eq!(gaps_block(&table(b"MG2B HMIB")), None);
+        assert_eq!(hyperv_block(&table(&far)), None);
+        assert_eq!(hyperv_block(&table(b"MG2B HMIB")), None);
 
-        let block = |words: [u32; 4]| -> [u8; 16] {
+        let block = |w: [u32; 4]| -> [u8; BLOCK] {
+            let words = [w[0], w[1], w[2], w[3], 0x3ff8_a000, 1];
             words.map(u32::to_le_bytes).concat().try_into().unwrap()
         };
+        assert_eq!(generation(&block([0; 4])), Some(0x1_3ff8_a000));
+        assert_eq!(generation(&[0; BLOCK]), None);
         let azure = block([0x4000_0000, 0xbed4_0000, 0xfc00, 0x400]);
         let (low, high) = ((0x4000_0000, 0xbed4_0000), (0xf_c000_0000, 0x4000_0000));
         assert_eq!(gaps(&azure), [Some(low), Some(high)]);

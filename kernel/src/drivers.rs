@@ -68,6 +68,13 @@ pub static DRIVERS: &[Driver] = &[
         matches: |_| false,
     },
     Driver {
+        // За netvsc, на своей шине VMBus: в списке PCI её нет.
+        name: "mana",
+        feature: "drv-netvsc",
+        built: cfg!(feature = "drv-netvsc"),
+        matches: |_| false,
+    },
+    Driver {
         name: "virtio-disk",
         feature: "drv-virtio-disk",
         built: cfg!(feature = "drv-virtio-disk"),

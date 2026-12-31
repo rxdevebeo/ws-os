@@ -80,9 +80,11 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
   prediction of another (Spectre v2). Do not put programs that must not trust each other on
   one such machine. `ssh HOST boot` lists what the processor of your machine does not cover.
 - Network: virtio, AWS ENA, Google gVNIC, Intel e1000, e1000e and igb. On Azure
-  only the ordinary network and SCSI disks work: no accelerated networking and no sizes
-  that offer only NVMe (`v6`, `v7`). Linux also gets the accelerated card there: on
-  `Standard_D2s_v5` it answered up to about twice as many requests per second.
+  the ordinary network, the MANA card of [accelerated
+  networking](INSTALL.md#accelerated-networking-on-azure) and SCSI disks work. Mellanox
+  cards and sizes that offer only NVMe (`v6`, `v7`) do not. On `Standard_D2s_v5`, with the
+  same card, Ubuntu with nginx answered 1.2 to 1.5 times as many requests per second under
+  full load, and twice as many for files of 1 KiB over HTTPS.
 
 ## Versions
 

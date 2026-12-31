@@ -25,6 +25,8 @@ mod isn;
 pub mod links;
 pub mod names;
 #[cfg(feature = "drv-netvsc")]
+mod mana;
+#[cfg(feature = "drv-netvsc")]
 mod netvsc;
 pub(crate) mod nic;
 mod notify;

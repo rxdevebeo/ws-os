@@ -7,8 +7,9 @@
 //! не может. Отправка — без копии: пакет называет страницы кадра, а заголовок
 //! RNDIS лежит отдельно, в [`Card::headers`].
 //!
-//! Канал один (без vRSS), карта видна только через хост (без SR-IOV).
-//! Прерывание шины будит исполнитель, кольцо читает опрос сети.
+//! Канал один (без vRSS). Рядом хост может дать и саму карту: тогда кадры идут
+//! мимо него (`mana.rs`), а этот канал остаётся запасным путём и приносит
+//! широковещательные кадры. Прерывание шины будит исполнитель, кольцо читает опрос сети.
 //!
 //! Кольцо испорчено, отправка зависла или хост снял карту — канал закрывается и
 //! открывается заново в той же памяти ([`rise`]), с паузой между попытками.
@@ -17,6 +18,7 @@
 
 use super::QUEUE_SIZE;
 use super::device::{TSO, TSO_FRAME};
+use super::mana::{self, Buffer, Fast, Step};
 use super::nic::{RxChecksum, TxOffload, TxWatch};
 use crate::{memory, metrics, time, vmbus};
 use alloc::boxed::Box;
@@ -55,6 +57,10 @@ const PACKET: usize = 4096;
 const REPLY: usize = 512;
 /// Номер пакета с управляющим сообщением; у кадров — индекс буфера и 1.
 const CONTROL: u64 = 1 << 32;
+/// Номера просьб переключить путь кадров: от этого и дальше.
+const PATH: u64 = 2 << 32;
+/// Буферов приёма остаётся этому каналу, когда кадры идут через карту.
+const KEEP: usize = 32;
 const TIMEOUT_US: u64 = 2_000_000;
 /// Пауза перед повторным подъёмом карты: первая и наибольшая.
 const RETRY_MIN_US: u64 = 100_000;
@@ -116,6 +122,14 @@ struct Card {
     /// Завершений отправки не ждут: проверка сторожа (`WSOS_NETVSC_FAULT_TEST`).
     deaf: bool,
     tx_watch: TxWatch,
+    /// Просьб переключить путь было; ждём ответа на последнюю: пустить кадры
+    /// через карту.
+    path_asked: u64,
+    path_waits: bool,
+    /// Хост пустил кадры через карту.
+    path_open: bool,
+    /// Хост сказал, что карту забирает.
+    card_leaves: bool,
 }
 
 /// Закрывает канал, если он был открыт, и открывает заново.
@@ -125,6 +139,14 @@ async fn rise(mut card: Box<Card>) -> (Box<Card>, Result<u32, &'static str>) {
 }
 
 type Rising = Pin<Box<dyn Future<Output = (Box<Card>, Result<u32, &'static str>)> + Send>>;
+
+/// Где принятый кадр.
+enum Taken {
+    /// В буфере приёма хоста.
+    Host(Place),
+    /// Уже в буфере адаптера: столько байт.
+    Card(usize),
+}
 
 pub struct NetvscNic {
     /// `None` — карта у [`Self::rising`].
@@ -143,9 +165,13 @@ pub struct NetvscNic {
     mtu: usize,
     able: Capabilities,
     /// Свободные буферы приёма адаптера.
-    posted: VecDeque<usize>,
+    posted: VecDeque<Buffer>,
     /// Кадр, снятый `rx_next`, ждёт `rx_finish`.
-    taken: Option<Place>,
+    taken: Option<Taken>,
+    /// Карта, которой можно отдать кадры мимо хоста.
+    fast: Fast,
+    /// Буферы отправки, которые вернула карта, когда её закрыли.
+    done: VecDeque<usize>,
     tcp_ok: bool,
 }
 
@@ -178,6 +204,10 @@ impl Card {
             done: VecDeque::with_capacity(QUEUE_SIZE),
             deaf: false,
             tx_watch: TxWatch::new(),
+            path_asked: 0,
+            path_waits: false,
+            path_open: false,
+            card_leaves: false,
         })
     }
 
@@ -218,6 +248,7 @@ impl Card {
         self.dead = None;
         self.deaf = false;
         self.link = true;
+        (self.path_waits, self.path_open, self.card_leaves) = (false, false, false);
         self.tx_watch = TxWatch::new();
         Ok(())
     }
@@ -236,9 +267,8 @@ impl Card {
             }
         };
         let frame = (MTU + ETH_HEADER) as u32;
-        // Драйвера карты за `netvsc` ещё нет: её просит только стенд (`vpci.rs`).
-        let card = cfg!(feature = "vpci-test");
-        for setup in [Setup::Config { frame, card }, Setup::Ndis] {
+        // Без этого хост не предложит карту (`mana.rs`).
+        for setup in [Setup::Config { frame, card: true }, Setup::Ndis] {
             self.channel
                 .send(Kind::InBand, 0, &setup.packet())
                 .map_err(|_| "netvsc: cannot send a packet")?;
@@ -389,10 +419,10 @@ impl Card {
                         None => self.answers.extend(transaction),
                     }
                 }
-                // Таблица каналов и появление карты SR-IOV: не нужны.
+                // Таблица каналов не нужна.
                 Received::InBand { .. } => {
-                    if let Some(card) = net::card(packet.payload) {
-                        log!("net", "netvsc: serial number of the PCI card: {card:?}");
+                    if net::card(packet.payload) == Some(None) {
+                        self.card_leaves = true;
                     }
                 }
                 other => log!("net", "netvsc: skipped packet {other:?}"),
@@ -412,6 +442,12 @@ impl Card {
     fn sent(&mut self, transaction: u64, payload: &[u8]) {
         if transaction == CONTROL {
             self.control_sent = true;
+            return;
+        }
+        if transaction >= PATH {
+            if transaction == PATH + self.path_asked && self.path_waits {
+                (self.path_waits, self.path_open) = (false, true);
+            }
             return;
         }
         if self.deaf {
@@ -486,6 +522,16 @@ impl Card {
         }
     }
 
+    /// Просит хост вести кадры через карту или снова через этот канал.
+    fn switch(&mut self, card: bool) {
+        self.path_asked += 1;
+        (self.path_waits, self.path_open) = (card, false);
+        let number = PATH + self.path_asked;
+        if self.channel.send(Kind::Request, number, &net::path(card)).is_err() {
+            self.die("cannot switch the path of frames");
+        }
+    }
+
     fn can_send(&self) -> bool {
         self.dead.is_none() && self.channel.room() >= SEND_ROOM
     }
@@ -557,6 +603,8 @@ impl NetvscNic {
             posted: VecDeque::with_capacity(QUEUE_SIZE),
             taken: None,
             tcp_ok: false,
+            fast: Fast::new(card.mac),
+            done: VecDeque::with_capacity(QUEUE_SIZE),
             card: Some(card),
         };
         log!(
@@ -597,7 +645,7 @@ impl NetvscNic {
                 }
             }
             card.pump();
-            let Some(why) = card.dead else { return };
+            let Some(why) = card.dead else { return self.accelerate() };
             log!("net", "ERROR: netvsc: stopped: {why}; opening the channel again");
             metrics::NETVSC_RESETS.inc();
             self.live = false;
@@ -605,7 +653,10 @@ impl NetvscNic {
             self.retry_us = RETRY_MIN_US;
             // Принятое, но не разобранное теряется: TCP повторит.
             card.places.clear();
+            // Без этого канала хост карту не держит.
+            self.lose("the channel of the host is closed");
         }
+        self.accelerate();
         let mut rising = match self.rising.take() {
             Some(rising) => rising,
             None => {
@@ -646,6 +697,50 @@ impl NetvscNic {
         log!("net", "netvsc: not up: {why}; again in {} ms", self.retry_us / 1000);
     }
 
+    /// Шаг карты за хостом: поднять, пустить через неё кадры, закрыть.
+    fn accelerate(&mut self) {
+        match self.fast.poll(self.live) {
+            Step::Same => {}
+            Step::Ready => {
+                while self.posted.len() > KEEP {
+                    let Some(buffer) = self.posted.pop_back() else { break };
+                    // SAFETY: буфер отдан карте в `rx_post` и ещё не вернулся.
+                    if !unsafe { self.fast.post(buffer) } {
+                        self.posted.push_back(buffer);
+                        break;
+                    }
+                }
+                self.fast.flush();
+                self.switch(true);
+            }
+            Step::Lost => self.switch(false),
+            Step::Closed(receiving, sending) => {
+                self.posted.extend(receiving);
+                self.done.extend(sending);
+            }
+        }
+        let Some(card) = self.card.as_mut().filter(|_| self.live) else { return };
+        if core::mem::take(&mut card.path_open) {
+            self.fast.activate();
+        }
+        if core::mem::take(&mut card.card_leaves) {
+            self.lose("the host takes the card away");
+        }
+    }
+
+    fn switch(&mut self, to_card: bool) {
+        if let Some(card) = self.card.as_mut().filter(|_| self.live) {
+            card.switch(to_card);
+        }
+    }
+
+    /// Дальше кадры идут через хост.
+    fn lose(&mut self, why: &'static str) {
+        if let Step::Lost = self.fast.drop_card(why) {
+            self.switch(false);
+        }
+    }
+
     /// С каких пор карта не поднимается.
     pub fn down_since(&self) -> Option<u64> {
         self.down_since
@@ -678,16 +773,30 @@ impl NetvscNic {
 
     /// # Safety
     /// См. `Nic::rx_post`. Буфер до `rx_finish` не используется.
-    pub unsafe fn rx_post(&mut self, index: usize, _buf: &mut [u8]) {
-        self.posted.push_back(index);
+    pub unsafe fn rx_post(&mut self, index: usize, buf: &mut [u8]) {
+        let buffer = (index, mana::piece(buf));
+        // SAFETY: условие передаётся вызывающему.
+        if self.posted.len() < KEEP || !unsafe { self.fast.post(buffer) } {
+            self.posted.push_back(buffer);
+        }
     }
 
     /// Кадр или непрочитанный пакет: им может оказаться и завершённая отправка.
     pub fn rx_ready(&self) -> bool {
-        self.working().is_some_and(|c| !c.places.is_empty() || c.channel.has_input())
+        self.fast.has_input()
+            || self.working().is_some_and(|c| !c.places.is_empty() || c.channel.has_input())
     }
 
     pub fn rx_next(&mut self) -> Option<usize> {
+        match self.fast.receive() {
+            Ok(Some((index, frame))) => {
+                self.tcp_ok = frame.tcp_ok;
+                self.taken = Some(Taken::Card(frame.len));
+                return Some(index);
+            }
+            Ok(None) => {}
+            Err(e) => self.lose(e),
+        }
         if self.working().is_none_or(|c| c.places.is_empty()) {
             self.maintain();
         }
@@ -696,15 +805,18 @@ impl NetvscNic {
         if card.places.is_empty() {
             return None;
         }
-        let index = self.posted.pop_front()?;
-        self.taken = card.places.pop_front();
+        let (index, _) = self.posted.pop_front()?;
+        self.taken = card.places.pop_front().map(Taken::Host);
         Some(index)
     }
 
     /// # Safety
     /// См. `Nic::rx_finish`.
     pub unsafe fn rx_finish(&mut self, _index: usize, buf: &mut [u8]) -> (usize, usize) {
-        let place = self.taken.take().expect("rx_finish without rx_next");
+        let place = match self.taken.take().expect("rx_finish without rx_next") {
+            Taken::Host(place) => place,
+            Taken::Card(len) => return (0, len),
+        };
         let Some(card) = self.card.as_mut() else {
             return (0, 0);
         };
@@ -715,7 +827,7 @@ impl NetvscNic {
         let frame = net::frame(head, place.len).filter(|f| f.len <= buf.len() && f.vlan == 0);
         let len = match frame {
             Some(frame) => {
-                self.tcp_ok = frame.tcp_ok;
+                self.tcp_ok = frame.tcp_ok && self.able.tcp4;
                 card.copy(place.offset + frame.start, &mut buf[..frame.len]);
                 frame.len
             }
@@ -729,10 +841,13 @@ impl NetvscNic {
     }
 
     pub fn rx_checksum(&self) -> RxChecksum {
-        if self.tcp_ok && self.able.tcp4 { RxChecksum::TcpOk } else { RxChecksum::Unknown }
+        if self.tcp_ok { RxChecksum::TcpOk } else { RxChecksum::Unknown }
     }
 
     pub fn can_send(&self) -> bool {
+        if self.fast.active {
+            return self.fast.can_send();
+        }
         self.working().is_some_and(Card::can_send)
     }
 
@@ -744,6 +859,10 @@ impl NetvscNic {
         buf: &mut [u8],
         offload: Option<TxOffload>,
     ) -> bool {
+        if self.fast.active {
+            // SAFETY: условие передаётся вызывающему.
+            return unsafe { self.fast.send(index, buf, offload) };
+        }
         if self.working().is_none() {
             return false;
         }
@@ -753,10 +872,34 @@ impl NetvscNic {
 
     pub fn tx_done_ready(&mut self) -> bool {
         self.maintain();
-        self.card.as_ref().is_some_and(|c| !c.done.is_empty())
+        self.fast.has_sent()
+            || !self.done.is_empty()
+            || self.card.as_ref().is_some_and(|c| !c.done.is_empty())
+    }
+
+    /// Кадр разбудит процессор: карта — своим прерыванием, хост — прерыванием
+    /// шины. Пока кадры идут только через хост, их ищет опрос.
+    pub fn wakes(&self) -> bool {
+        self.fast.active
+    }
+
+    pub fn arm_wakeup(&mut self, tx: bool) {
+        if self.fast.active
+            && let Err(e) = self.fast.arm(tx)
+        {
+            self.lose(e);
+        }
     }
 
     pub fn tx_next(&mut self) -> Option<usize> {
+        match self.fast.sent() {
+            Ok(None) => {}
+            Ok(index) => return index,
+            Err(e) => self.lose(e),
+        }
+        if let Some(index) = self.done.pop_front() {
+            return Some(index);
+        }
         if self.card.as_ref().is_none_or(|c| c.done.is_empty()) {
             self.maintain();
         }
@@ -770,6 +913,7 @@ impl NetvscNic {
     }
 
     pub fn flush(&mut self) {
+        self.fast.flush();
         if self.working().is_none() {
             return;
         }

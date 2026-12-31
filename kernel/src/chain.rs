@@ -609,6 +609,8 @@ pub fn boot(file: &[u8], chosen: &Chosen) -> Result<core::convert::Infallible, &
         crate::serial::flush();
     }
     // Иначе хост писал бы в память нового ядра, а то не подключилось бы к шине.
+    #[cfg(feature = "drv-netvsc")]
+    crate::vpci::stop();
     #[cfg(feature = "vmbus")]
     crate::vmbus::stop();
     crate::pci::stop_dma();

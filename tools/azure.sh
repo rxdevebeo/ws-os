@@ -12,8 +12,8 @@
 #                                 машина выключится сама, без принудительного выключения
 #   tools/azure.sh down           удалить группу ресурсов со всем, что в ней
 #
-# Шина PCI с картой MANA (kernel/src/vpci.rs): FEATURES=vpci-test tools/azure.sh image, затем
-# AZURE_FAST_NET=true tools/azure.sh run Standard_D2s_v5; строка `vpci-test` — в `ssh … log 2000`.
+# Карта MANA (kernel/src/net/mana.rs): AZURE_FAST_NET=true tools/azure.sh run Standard_D2s_v5;
+# в логе — «mana: frames go through the card», в метриках — mana_active 1.
 #
 # Нужен Azure CLI (`az login`). Всё создаётся в группе AZURE_GROUP (по умолчанию wsos-test)
 # в регионе AZURE_LOCATION (westeurope) и стоит денег, пока существует: после серии — down.
@@ -22,8 +22,8 @@
 # не поднимается, и машина перезагружается через WSOS_NIC_DOWN_S секунд.
 # Пробной подписке B1s закрыта; 30 декабря 2026 прошло AZURE_LOCATION=swedencentral и
 # `run Standard_B2ts_v2`. Доступные размеры: az vm list-skus -l РЕГИОН --size Standard_B --all.
-# Машина — без Trusted Launch (Secure Boot не пустит неподписанный загрузчик) и без
-# ускоренной сети (её карту ядро не видит). Порты HTTP и SSH открыты только для адреса этой
+# Машина — без Trusted Launch (Secure Boot не пустит неподписанный загрузчик).
+# Ускоренная сеть — AZURE_FAST_NET=true; карту MANA Azure даёт и без неё. Порты HTTP и SSH открыты только для адреса этой
 # машины. Сборка тестовая (WSOS_TEST_ROUTES=1, /metrics снаружи); ключ входа — одноразовый
 # (out/azure/ssh_key), Azure отдаёт его машине через службу метаданных. Запускать из WSL
 # или Linux.

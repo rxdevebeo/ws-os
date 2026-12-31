@@ -190,8 +190,8 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
 - **Azure:** make a fixed-size VHD with
   `python3 -I tools/vhd.py out/wsos.vhd --image out/wsos-azure.img`, upload it as a page
   blob and create an image of generation 2 from it. Create the machine with the security
-  type `Standard`, without the Azure agent and without accelerated networking: the kernel
-  has no driver for its card. Disks must be SCSI, not NVMe.
+  type `Standard` and without the Azure agent. Disks must be SCSI, not NVMe.
+  [Accelerated networking](#accelerated-networking-on-azure) may be on.
 - **Azure with a virtual TPM**, for [sealed secrets](SECRETS.md#tpm) and
   [encrypted disks](SECRETS.md#encrypted-disks): the security type is `TrustedLaunch` with
   Secure Boot **off**, because the loader is not signed for it. Tested this way: make a
@@ -204,7 +204,7 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
   az disk create -g GROUP -n wsos-data --size-gb 4 --sku Premium_LRS
   az vm create -g GROUP -n wsos --size Standard_D2s_v5 --attach-os-disk wsos-os --os-type Linux \
     --security-type TrustedLaunch --enable-secure-boot false --enable-vtpm true \
-    --accelerated-networking false --attach-data-disks wsos-data
+    --accelerated-networking true --attach-data-disks wsos-data
   ```
 - Do not put login keys into an image that several people can use. With
   `ssh_keys = ["metadata", "disk"]` in the manifest the machine takes them from the
@@ -213,6 +213,19 @@ PLATFORM=gce PROFILE=release MANIFEST=install.toml SECRETS=$HOME/.config/wsos/se
 - Open ports 22, 80 and 443 in the firewall of the cloud.
 - Google Cloud machines have a virtual TPM: [secrets need not be in the
   image](SECRETS.md#tpm).
+
+### Accelerated networking on Azure
+
+With `--accelerated-networking true` Azure gives the machine a second way for the same
+network card: frames go past the host, which is faster. The kernel has a driver for the
+MANA card, which machines such as `Standard_D2s_v5` get. On older hardware Azure gives a
+Mellanox card instead: the kernel does not use it, and frames go through the host. With
+`false` a `Standard_D2s_v5` got the MANA card all the same.
+
+Nothing has to be set up. The log says `mana: frames go through the card`, and the metric
+`mana_active` is 1. When Azure takes the card away for maintenance or the card fails, frames
+go through the host again; connections stay open. The kernel then tries to open the card
+again by itself.
 
 ### NVMe disks
 

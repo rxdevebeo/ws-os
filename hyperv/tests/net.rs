@@ -232,6 +232,8 @@ fn the_host_names_the_card_behind() {
     assert_eq!(wsos_hyperv::net::card(&message([128, 1, 7])), Some(Some(7)));
     assert_eq!(wsos_hyperv::net::card(&message([128, 0, 7])), Some(None));
     assert_eq!(wsos_hyperv::net::card(&message([133, 1, 7])), None);
+    assert_eq!(wsos_hyperv::net::path(true)[..12], message([129, 1, 0]));
+    assert_eq!(wsos_hyperv::net::path(false)[..12], message([129, 0, 0]));
     let whole = message([128, 1, 7]);
     for n in 0..whole.len() {
         assert_eq!(wsos_hyperv::net::card(&whole[..n]), None, "{n}");

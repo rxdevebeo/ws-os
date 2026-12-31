@@ -235,9 +235,10 @@ Each procedure is recorded in the signed journal.
 - `noexec NAME` forbids running files the program wrote, from the console.
 - `release rollback --data` returns code and `/data` to the snapshot made before
   a migration; per-program data comes back from volume snapshots.
-- On QEMU and KVM, a machine that was cloned or restored from a snapshot with memory
-  notices it (ACPI VMGENID), reseeds its random number generator, closes the network and
-  reboots. The kernel does not understand the VMGENID device of other hypervisors.
+- On QEMU, KVM, Hyper-V and Azure, a machine that was cloned or restored from a snapshot
+  with memory notices it (ACPI VMGENID), reseeds its random number generator, closes the
+  network and reboots. The kernel does not understand the VMGENID device of other
+  hypervisors, such as VMware.
 
 ### Secrets and keys
 
@@ -286,7 +287,7 @@ Each procedure is recorded in the signed journal.
 | Hetzner Cloud | Works: virtio |
 | AWS Nitro | Works: ENA, NVMe |
 | Google Cloud | Works: virtio or gVNIC, NVMe or virtio-scsi. gVNIC only on machine types whose card offers the DQO format (tested on C3); on others, such as N2, set `nic-type=VIRTIO_NET` |
-| Azure | Works on generation 2 machines with SCSI disks (`Standard_B2ts_v2`, `Standard_D2s_v5`, `Standard_D2as_v5`), also with the virtual TPM; without accelerated networking |
+| Azure | Works on generation 2 machines with SCSI disks (`Standard_B2ts_v2`, `Standard_D2s_v5`, `Standard_D2as_v5`), also with the virtual TPM and with accelerated networking on a MANA card |
 | Hyper-V outside Azure | Drivers tested in OpenVMM only |
 
 **Network addresses.** IPv4 comes from DHCP or from a static address in the

@@ -120,7 +120,7 @@ impl Shared {
     }
 
     /// Обнуляет кадры, которых хост не видит.
-    fn clear(&self) {
+    pub fn clear(&self) {
         // SAFETY: кадры отображены по смещению и принадлежат этой памяти.
         unsafe { self.at::<u8>(0).cast_mut().write_bytes(0, self.frames as usize * PAGE) };
     }
@@ -686,7 +686,7 @@ pub fn stop() {
 }
 
 /// Номер этого процессора у гипервизора.
-#[cfg(feature = "vpci-test")]
+#[cfg(feature = "drv-netvsc")]
 pub fn processor() -> u32 {
     read(VP_INDEX) as u32
 }

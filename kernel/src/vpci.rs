@@ -9,15 +9,18 @@
 
 use crate::sync::IrqMutex;
 use crate::{acpi, memory, time, vmbus};
+use alloc::vec::Vec;
 use wsos_hyperv::message::Offer;
 use wsos_hyperv::pci::{self, CONFIG, Device, Event, MAX_DEVICES, Message, VERSIONS, WINDOW};
 use wsos_hyperv::ring::{Kind, Received};
 
 type Failure = &'static str;
 
-/// Страниц в кольце канала на направление.
-const RING_FRAMES: u64 = 4;
+/// Страниц в кольцах канала, на оба направления.
+pub const RING_FRAMES: u64 = 8;
 const TIMEOUT_US: u64 = 2_000_000;
+/// Столько ждать, пока хост отзовёт канал карты, которую забрал.
+const RESCIND_US: u64 = 10_000_000;
 /// Наибольший пакет хоста.
 const PACKET: usize = 512;
 
@@ -31,22 +34,60 @@ const MSIX: u8 = 0x11;
 const MSIX_ENABLE: u32 = 1 << 31;
 const MSIX_MASK_ALL: u32 = 1 << 30;
 
-/// Занятое начало верхнего свободного диапазона.
-static NEXT: IrqMutex<u64> = IrqMutex::new("vpci addresses", 0);
+/// Участок свободных адресов, который занимали карты.
+struct Place {
+    phys: u64,
+    size: u64,
+    busy: bool,
+    /// Куда отображён целиком: отображения ядро не снимает.
+    virt: Option<u64>,
+}
 
-/// Свободный участок адресов под `size` байт (степень двойки), навсегда. Берётся
-/// из диапазона выше 4 ГиБ: в нижнем лежит кадровый буфер.
+/// Выданные участки по возрастанию адресов.
+static PLACES: IrqMutex<Vec<Place>> = IrqMutex::new("vpci addresses", Vec::new());
+
+/// Свободный участок адресов под `size` байт (степень двойки). Берётся из
+/// диапазона выше 4 ГиБ: в нижнем лежит кадровый буфер.
 fn place(size: u64) -> Result<u64, Failure> {
     const FULL: Failure = "no free address space for the card";
     let (start, len) = acpi::free_memory().ok_or("the firmware names no free address space")?;
-    let mut next = NEXT.lock();
-    let at = (*next).max(start).checked_next_multiple_of(size).ok_or(FULL)?;
-    let end = at.checked_add(size).ok_or(FULL)?;
-    if end > start + len {
+    let mut places = PLACES.lock();
+    if let Some(place) = places.iter_mut().find(|p| !p.busy && p.size == size) {
+        place.busy = true;
+        return Ok(place.phys);
+    }
+    let used = places.last().map_or(start, |p| p.phys + p.size);
+    let phys = used.checked_next_multiple_of(size).ok_or(FULL)?;
+    if phys.checked_add(size).is_none_or(|end| end > start + len) {
         return Err(FULL);
     }
-    *next = end;
-    Ok(at)
+    places.push(Place { phys, size, busy: true, virt: None });
+    Ok(phys)
+}
+
+/// Где участок `phys` отображён.
+fn mapped(phys: u64) -> Result<u64, Failure> {
+    let mut places = PLACES.lock();
+    let place = places.iter_mut().find(|p| p.phys == phys).ok_or("not our address")?;
+    Ok(*place.virt.get_or_insert_with(|| memory::map_mmio(place.phys, place.size)))
+}
+
+/// Участком больше никто не пользуется.
+fn vacate(phys: u64) {
+    if let Some(place) = PLACES.lock().iter_mut().find(|p| p.phys == phys) {
+        place.busy = false;
+    }
+}
+
+/// Карты, которым открыт доступ к памяти.
+static MASTERS: IrqMutex<Vec<Config>> = IrqMutex::new("vpci cards", Vec::new());
+
+/// Закрывает картам доступ к памяти: перед передачей управления другому ядру,
+/// пока шина VMBus ещё подключена.
+pub fn stop() {
+    for config in core::mem::take(&mut *MASTERS.lock()) {
+        config.write(COMMAND, 0);
+    }
 }
 
 /// Память за регистром карты.
@@ -59,9 +100,10 @@ pub struct Region {
 /// Шина с одной картой.
 pub struct Bus {
     channel: vmbus::Channel,
-    /// Отображённое окно настроек.
-    window: u64,
-    pub device: Device,
+    /// Окно настроек: физический адрес; `None` — шина ещё не включена.
+    window: Option<u64>,
+    /// Пустая, пока карта не найдена.
+    pub device: Option<Device>,
     pub bars: [Option<Region>; 6],
     next_request: u64,
     /// Хост забирает карту.
@@ -72,8 +114,6 @@ pub struct Bus {
 /// Таблица прерываний карты.
 #[derive(Clone, Copy)]
 struct Msix {
-    /// Место в настройках.
-    offset: u16,
     /// Отображённая таблица и число записей.
     table: u64,
     entries: u16,
@@ -115,24 +155,44 @@ async fn ask<'b>(
 }
 
 impl Bus {
-    /// Открывает шину и включает первую её карту.
-    pub async fn open(offer: &Offer) -> Result<Self, Failure> {
-        let memory = vmbus::Shared::new(2 * RING_FRAMES).ok_or("no memory")?;
-        let mut channel = vmbus::Channel::new(offer, memory)?;
-        channel.open().await?;
-        let (window, device, bars) = Self::start(&mut channel).await?;
-        Ok(Self { channel, window, device, bars, next_request: 100, ejected: false, msix: None })
+    /// Шина на канале `offer`; память колец — [`RING_FRAMES`] страниц, до успеха
+    /// [`Self::close`] она у хоста.
+    pub fn new(offer: &Offer, memory: vmbus::Shared) -> Result<Self, Failure> {
+        Ok(Self {
+            channel: vmbus::Channel::new(offer, memory)?,
+            window: None,
+            device: None,
+            bars: [None; 6],
+            next_request: 0,
+            ejected: false,
+            msix: None,
+        })
     }
 
-    async fn start(
-        channel: &mut vmbus::Channel,
-    ) -> Result<(u64, Device, [Option<Region>; 6]), Failure> {
+    async fn ask<'b>(
+        &mut self,
+        payload: &[u8],
+        buffer: &'b mut [u8; PACKET],
+        devices: &mut [Option<Device>; MAX_DEVICES],
+    ) -> Result<&'b [u8], Failure> {
+        self.next_request += 1;
+        let ejected = &mut self.ejected;
+        ask(&mut self.channel, self.next_request, payload, buffer, |event| match event {
+            Event::Devices(found) => *devices = found,
+            Event::Eject(_) => *ejected = true,
+        })
+        .await
+    }
+
+    /// Открывает шину и включает первую её карту. После ошибки — [`Self::close`].
+    pub async fn open(&mut self) -> Result<(), Failure> {
+        self.channel.open().await?;
         let mut buffer = [0; PACKET];
-        let mut number = 1;
+        let mut devices = [None; MAX_DEVICES];
         let mut version = None;
         for v in VERSIONS {
-            number += 1;
-            if pci::accepted(ask(channel, number, &pci::version(v), &mut buffer, |_| ()).await?) {
+            let answer = self.ask(&pci::version(v), &mut buffer, &mut devices).await?;
+            if pci::accepted(answer) {
                 version = Some(v);
                 break;
             }
@@ -140,31 +200,23 @@ impl Bus {
         let version = version.ok_or("the host knows none of our versions of the PCI bus")?;
 
         let window = place(WINDOW)?;
-        let mut devices = [None; MAX_DEVICES];
+        self.window = Some(window);
         // Список карт хост присылает до ответа на это.
-        let entered = ask(channel, number + 1, &pci::enter(window), &mut buffer, |e| {
-            if let Event::Devices(found) = e {
-                devices = found;
-            }
-        })
-        .await?;
-        if !pci::accepted(entered) {
+        if !pci::accepted(self.ask(&pci::enter(window), &mut buffer, &mut devices).await?) {
             return Err("the host did not switch the PCI bus on");
         }
         let device = devices.into_iter().flatten().next().ok_or("the PCI bus is empty")?;
+        self.device = Some(device);
         let request = pci::requirements(device.slot);
-        let needs = ask(channel, number + 2, &request, &mut buffer, |_| ()).await?;
+        let needs = self.ask(&request, &mut buffer, &mut devices).await?;
         let masks = pci::bars(needs).ok_or("the host does not tell the size of the card")?;
-        let request = pci::start(device.slot);
-        if !pci::accepted(ask(channel, number + 3, &request, &mut buffer, |_| ()).await?) {
+        if !pci::accepted(self.ask(&pci::start(device.slot), &mut buffer, &mut devices).await?) {
             return Err("the host did not start the card");
         }
 
-        let window = memory::map_mmio(window, WINDOW);
-        let config = Config { window, slot: device.slot.number() };
-        let mut bars = [None; 6];
+        let config = self.config()?;
         let mut index = 0;
-        while index < bars.len() {
+        while index < self.bars.len() {
             let Some((size, wide)) = pci::bar_size(&masks, index) else {
                 index += 1;
                 continue;
@@ -173,12 +225,13 @@ impl Bus {
                 return Err("the card wants addresses below 4 GiB");
             }
             let phys = place(size)?;
+            self.bars[index] = Some(Region { phys, size });
             let at = BAR + 4 * index as u16;
             config.write(at, phys as u32 | masks[index] & 0xf);
             config.write(at + 4, (phys >> 32) as u32);
-            bars[index] = Some(Region { phys, size });
             index += 2;
         }
+        MASTERS.lock().push(config);
         config.write(COMMAND, MEMORY_AND_MASTER);
         log!(
             "vpci",
@@ -188,22 +241,80 @@ impl Bus {
             device.serial,
             version >> 16,
             version & 0xffff,
-            bars.iter().flatten().map(|r| (r.phys, r.size)).collect::<alloc::vec::Vec<_>>()
+            self.bars.iter().flatten().map(|r| (r.phys, r.size)).collect::<Vec<_>>()
         );
-        Ok((window, device, bars))
+        Ok(())
     }
 
-    fn config(&self) -> Config {
-        Config { window: self.window, slot: self.device.slot.number() }
-    }
-
-    /// Отображает `len` байт памяти за регистром `bar` с места `offset`.
-    pub fn map(&self, bar: usize, offset: u64, len: u64) -> Result<u64, Failure> {
-        let region = self.bars.get(bar).copied().flatten().ok_or("the card has no such register")?;
-        match offset.checked_add(len) {
-            Some(end) if end <= region.size => Ok(memory::map_mmio(region.phys + offset, len)),
-            _ => Err("the place is outside the card"),
+    /// Разбирает, что сказал хост. `false` — карту он забрал или забирает.
+    pub fn alive(&mut self) -> bool {
+        let mut buffer = [0; PACKET];
+        while !self.ejected && !self.channel.gone() && self.channel.has_input() {
+            match self.channel.receive(&mut buffer) {
+                Ok(Some(packet)) => match Event::parse(packet.payload) {
+                    Some(Event::Eject(_)) => self.ejected = true,
+                    Some(Event::Devices(found)) => {
+                        self.ejected = !found.iter().flatten().any(|d| Some(d.slot) == self.slot());
+                    }
+                    None => {}
+                },
+                Ok(None) => break,
+                Err(_) => self.ejected = true,
+            }
         }
+        !self.ejected && !self.channel.gone()
+    }
+
+    fn slot(&self) -> Option<pci::Slot> {
+        self.device.map(|d| d.slot)
+    }
+
+    /// Выключает карту и шину и закрывает канал: ни карта, ни хост больше не
+    /// трогают ничего из отданной им памяти. `true` — устройства больше нет, хост
+    /// предложит его заново. После ошибки вызов можно повторить.
+    pub async fn close(&mut self) -> Result<bool, Failure> {
+        if let Ok(config) = self.config() {
+            MASTERS.lock().retain(|c| *c != config);
+            config.write(COMMAND, 0);
+        }
+        if let Some(slot) = self.slot()
+            && !self.channel.gone()
+        {
+            if self.ejected {
+                _ = self.channel.send(Kind::InBand, 0, &pci::ejected(slot));
+                let until = time::uptime_us() + RESCIND_US;
+                while !self.channel.gone() && time::uptime_us() < until {
+                    vmbus::pause().await;
+                }
+            } else {
+                _ = self.channel.send(Kind::InBand, 0, &pci::release(slot));
+                let mut buffer = [0; PACKET];
+                _ = self.ask(&pci::exit(), &mut buffer, &mut [None; MAX_DEVICES]).await;
+            }
+        }
+        let rescinded = self.channel.close().await?;
+        for bar in &mut self.bars {
+            if let Some(region) = bar.take() {
+                vacate(region.phys);
+            }
+        }
+        if let Some(window) = self.window.take() {
+            vacate(window);
+        }
+        self.device = None;
+        Ok(rescinded)
+    }
+
+    fn config(&self) -> Result<Config, Failure> {
+        const NONE: Failure = "the card is not found yet";
+        let window = mapped(self.window.ok_or(NONE)?)?;
+        Ok(Config { window, slot: self.slot().ok_or(NONE)?.number() })
+    }
+
+    /// Память за регистром `bar`: где отображена и её размер.
+    pub fn map(&self, bar: usize) -> Result<(u64, u64), Failure> {
+        let region = self.bars.get(bar).copied().flatten().ok_or("the card has no such register")?;
+        Ok((mapped(region.phys)?, region.size))
     }
 
     /// Находит таблицу прерываний; все записи закрыты.
@@ -212,7 +323,7 @@ impl Bus {
             return Ok(found);
         }
         const NONE: Failure = "the card has no table of interrupts";
-        let config = self.config();
+        let config = self.config()?;
         let mut at = config.read(CAPABILITIES) as u8 & !3;
         // Список с петлёй от хоста загрузку не повесит.
         for _ in 0..48 {
@@ -232,9 +343,14 @@ impl Bus {
         let entries = (word >> 16 & 0x7ff) as u16 + 1;
         let place = config.read(u16::from(at) + 4);
         let len = u64::from(entries) * 16;
-        let table = self.map((place & 7) as usize, u64::from(place & !7), len)?;
+        let (base, size) = self.map((place & 7) as usize)?;
+        let offset = u64::from(place & !7);
+        if offset + len > size {
+            return Err("the table of interrupts is outside the card");
+        }
+        let table = base + offset;
         config.write(at.into(), word | MSIX_ENABLE | MSIX_MASK_ALL);
-        let msix = Msix { offset: at.into(), table, entries };
+        let msix = Msix { table, entries };
         for entry in 0..entries {
             msix.write(entry, 3, 1);
         }
@@ -250,30 +366,27 @@ impl Bus {
         entry: u16,
         vector: u8,
         processor: u16,
-    ) -> Result<Message, Failure> {
+    ) -> Result<(), Failure> {
         let msix = self.msix()?;
         if entry >= msix.entries {
             return Err("the card has fewer interrupts");
         }
-        let request = pci::interrupt(self.device.slot, vector, &[processor]);
+        let slot = self.slot().ok_or("the card is not found yet")?;
+        let request = pci::interrupt(slot, vector, &[processor]);
         let request = request.ok_or("bad request for an interrupt")?;
         let mut buffer = [0; PACKET];
-        self.next_request += 1;
-        let ejected = &mut self.ejected;
-        let answer = ask(&mut self.channel, self.next_request, &request, &mut buffer, |e| {
-            *ejected |= matches!(e, Event::Eject(_));
-        });
-        let message = Message::parse(answer.await?).ok_or("the host refused an interrupt")?;
+        let answer = self.ask(&request, &mut buffer, &mut [None; MAX_DEVICES]).await?;
+        let message = Message::parse(answer).ok_or("the host refused an interrupt")?;
         msix.write(entry, 0, message.address as u32);
         msix.write(entry, 1, (message.address >> 32) as u32);
         msix.write(entry, 2, message.data);
         msix.write(entry, 3, 0);
-        Ok(message)
+        Ok(())
     }
 }
 
 /// Настройки карты через окно шины.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Config {
     window: u64,
     slot: u32,
@@ -307,42 +420,4 @@ impl Msix {
         // SAFETY: запись внутри отображённой таблицы (проверено выше).
         unsafe { (at as *mut u32).write_volatile(value) };
     }
-}
-
-/// Ждёт карту и читает её первые регистры (стенд `tools/azure.sh`). Хост
-/// предлагает карту после подъёма `netvsc`.
-pub fn spawn_test() {
-    crate::executor::spawn(async {
-        loop {
-            for offer in vmbus::take(wsos_hyperv::class::PCI) {
-                match test(&offer).await {
-                    // Шина остаётся открытой до перезагрузки.
-                    Ok(bus) => core::mem::forget(bus),
-                    Err(e) => log!("test", "FAIL vpci-test: {e}"),
-                }
-            }
-            crate::timer::sleep_ms(500).await;
-        }
-    });
-}
-
-async fn test(offer: &Offer) -> Result<Bus, Failure> {
-    let mut bus = Bus::open(offer).await?;
-    let base = bus.map(0, 0, 0x40)?;
-    // SAFETY: регистр внутри отображённого участка карты.
-    let read = |at: u64| unsafe { ((base + at) as *const u32).read_volatile() };
-    let version = read(0);
-    let words = [8, 12, 16, 24, 28, 32].map(read);
-    let message = bus.interrupt(0, crate::apic::NET_VECTOR, vmbus::processor() as u16).await?;
-    let msix = bus.msix.ok_or("no table")?;
-    log!(
-        "test",
-        "ok   vpci-test: version {}.{}.{}, registers {words:x?}, {} interrupts ({:#x}), {message:x?}",
-        version >> 24,
-        version >> 16 & 0xff,
-        version & 0xffff,
-        msix.entries,
-        bus.config().read(msix.offset)
-    );
-    Ok(bus)
 }

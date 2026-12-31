@@ -1528,6 +1528,7 @@ dependencies = [
  "wsos-http1",
  "wsos-hyperv",
  "wsos-logrec",
+ "wsos-mana",
  "wsos-manifest",
  "wsos-runq",
  "wsos-sigframe",
@@ -1566,6 +1567,10 @@ dependencies = [
 
 [[package]]
 name = "wsos-logrec"
+version = "0.1.0"
+
+[[package]]
+name = "wsos-mana"
 version = "0.1.0"
 
 [[package]]

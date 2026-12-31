@@ -308,6 +308,8 @@ impl Nic {
             Nic::Virtio(n) => n.wakes(),
             #[cfg(feature = "drv-e1000")]
             Nic::Intel(n) => n.wakes(),
+            #[cfg(feature = "drv-netvsc")]
+            Nic::Netvsc(n) => n.wakes(),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -321,6 +323,8 @@ impl Nic {
             Nic::Virtio(n) => n.arm_wakeup(tx),
             #[cfg(feature = "drv-e1000")]
             Nic::Intel(n) => n.arm_wakeup(tx),
+            #[cfg(feature = "drv-netvsc")]
+            Nic::Netvsc(n) => n.arm_wakeup(tx),
             #[allow(unreachable_patterns)]
             _ => {
                 let _ = tx;

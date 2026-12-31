@@ -29,7 +29,8 @@ drv-e1000 = []
 drv-itco = []
 drv-gve = ["dep:wsos-gve"]
 # Сеть Hyper-V и Azure (на шине VMBus).
-drv-netvsc = ["vmbus"]
+# С картой MANA (Azure) за netvsc: `src/net/mana.rs`.
+drv-netvsc = ["vmbus", "dep:wsos-mana"]
 # Диски: virtio-blk и virtio-scsi (QEMU, Hetzner Cloud), NVMe (AWS,
 # выделенные серверы), AHCI (диск сайта в QEMU и VirtualBox).
 drv-virtio-disk = []
@@ -39,9 +40,6 @@ drv-ahci = []
 drv-storvsc = ["vmbus"]
 # Шина VMBus; включают её драйверы.
 vmbus = ["dep:wsos-hyperv"]
-# Шина PCI, которую хост Hyper-V отдаёт машине (`src/vpci.rs`): открыть при
-# загрузке и прочитать регистры карты (стенд Azure). Драйвера карты ещё нет.
-vpci-test = ["vmbus"]
 # Консоль на экране (фреймбуфер загрузчика): VNC-консоль облака, монитор.
 drv-fbcon = []
 platform-qemu = ["all-drivers"]
@@ -159,6 +157,7 @@ seal-cut-test = []
 [dependencies]
 wsos-gve = { path = "../gve", optional = true }
 wsos-hyperv = { path = "../hyperv", optional = true }
+wsos-mana = { path = "../mana", optional = true }
 bootloader_api = "=0.11.17"
 x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 virtio-drivers = { version = "=0.13.0", default-features = false, features = ["alloc"] }

@@ -12,11 +12,12 @@
 //!   зафиксированы, а всё унаследованное состояние исчезает вместе с
 //!   памятью.
 //!
-//! Где лежат 16 байт, говорит SSDT: устройство с `_CID "VM_Gen_Counter"` и
-//! методом `ADDR`. Интерпретатора AML в ядре нет, поэтому понимается только
-//! раскладка QEMU/KVM: имя `VGIA` с адресом блока, поколение — в блоке со
-//! смещения 40. Иное — предупреждение: снимок с памятью на таком гипервизоре
-//! ядро не заметит.
+//! Где лежат 16 байт, говорит устройство ACPI с `_CID "VM_Gen_Counter"` и
+//! методом `ADDR`. Интерпретатора AML в ядре нет, поэтому понимаются только две
+//! раскладки. QEMU/KVM: в SSDT имя `VGIA` с адресом блока, поколение — в блоке
+//! со смещения 40. Hyper-V и Azure: в DSDT адрес поколения назван в блоке
+//! прошивки (`aml::generation`). Иное — предупреждение: снимок с памятью на
+//! таком гипервизоре ядро не заметит.
 
 use crate::memory;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,12 +43,27 @@ fn block_address(table: &[u8]) -> Option<u64> {
 
 /// Таблица SSDT при разборе ACPI.
 pub fn ssdt(table: &[u8]) {
-    const ID: &[u8] = b"VM_Gen_Counter";
-    if !table.windows(ID.len()).any(|w| w.eq_ignore_ascii_case(ID)) {
-        return;
+    if has_device(table) {
+        start(block_address(table).map(|a| a + OFFSET));
     }
-    let address = block_address(table)
-        .map(|a| a + OFFSET)
+}
+
+/// Таблица DSDT машины Hyper-V; `address` — где, по словам прошивки, поколение.
+#[cfg(feature = "vmbus")]
+pub fn dsdt(table: &[u8], address: Option<u64>) {
+    if has_device(table) {
+        start(address);
+    }
+}
+
+fn has_device(table: &[u8]) -> bool {
+    const ID: &[u8] = b"VM_Gen_Counter";
+    table.windows(ID.len()).any(|w| w.eq_ignore_ascii_case(ID))
+}
+
+/// Запоминает поколение по физическому адресу `address`.
+fn start(address: Option<u64>) {
+    let address = address
         // Слова читаются целиком, и страница должна быть отображена.
         .filter(|&a| a % 8 == 0 && memory::phys_mapped(a, 16))
         .map(memory::phys_to_virt);
@@ -68,7 +84,7 @@ pub fn ssdt(table: &[u8]) {
 
 fn read(address: u64) -> [u64; 2] {
     let p = address as *const u64;
-    // SAFETY: адрес проверен в `ssdt`: отображён и выровнен; пишет туда
+    // SAFETY: адрес проверен в `start`: отображён и выровнен; пишет туда
     // только гипервизор, поэтому чтение — volatile.
     unsafe { [p.read_volatile(), p.add(1).read_volatile()] }
 }

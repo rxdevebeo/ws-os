@@ -30,6 +30,7 @@ const RNDIS: u32 = 107;
 const RNDIS_COMPLETE: u32 = 108;
 const CONFIG: u32 = 125;
 const CARD: u32 = 128;
+const PATH: u32 = 129;
 const SUCCESS: u32 = 1;
 
 fn words<const N: usize>(words: &[u32]) -> [u8; N] {
@@ -94,6 +95,12 @@ pub fn card(message: &[u8]) -> Option<Option<u32>> {
     (u32_at(message, 0)? == CARD).then_some(())?;
     let (present, serial) = (u32_at(message, 4)?, u32_at(message, 8)?);
     Some((present != 0).then_some(serial))
+}
+
+/// Frames of the network go to the PCI device, or back to this card. The host
+/// answers when it is so.
+pub fn path(card: bool) -> [u8; PACKET] {
+    words(&[PATH, card.into()])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +202,7 @@ pub fn header(frame: &mut [u8], offload: Option<Offload>) -> ([u8; HEADER], usiz
 
 /// For cutting the length and the checksum of IPv4 are zero, and the pseudo
 /// header is summed without the length of the segment.
-fn for_segments(frame: &mut [u8], tcp: usize) -> Option<()> {
+pub fn for_segments(frame: &mut [u8], tcp: usize) -> Option<()> {
     const IP: usize = 14;
     let len = u16::try_from(frame.len().checked_sub(tcp)?).ok()?;
     let sum: &mut [u8; 2] = frame.get_mut(tcp + 16..)?.first_chunk_mut()?;

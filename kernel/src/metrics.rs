@@ -609,6 +609,13 @@ pub static ENA_RECOVERED: Counter = Counter::new();
 /// Канал карты Hyper-V закрывали и поднимали заново.
 pub static NETVSC_RESETS: Counter = Counter::new();
 pub static NETVSC_RECOVERED: Counter = Counter::new();
+/// Кадры идут через карту MANA, мимо хоста (1) или через хост (0).
+pub static MANA_ACTIVE: Counter = Counter::new();
+/// Карту MANA закрывали: сбой или её забрал хост.
+pub static MANA_STOPS: Counter = Counter::new();
+/// Кадры, принятые и отправленные через карту MANA.
+pub static MANA_RX_FRAMES: Counter = Counter::new();
+pub static MANA_TX_FRAMES: Counter = Counter::new();
 /// Счётчики самой карты (`GET_STATS`, раз в 5 с): пакеты, отброшенные или
 /// задержанные сетью EC2 сверх пределов машины (ENI), и отбросы устройства.
 pub static ENA_BW_IN_EXCEEDED: Counter = Counter::new();
@@ -1034,6 +1041,10 @@ const ALL: &[(&str, &Counter)] = &[
     ("ena_recovered", &ENA_RECOVERED),
     ("netvsc_resets", &NETVSC_RESETS),
     ("netvsc_recovered", &NETVSC_RECOVERED),
+    ("mana_active", &MANA_ACTIVE),
+    ("mana_stops", &MANA_STOPS),
+    ("mana_rx_frames", &MANA_RX_FRAMES),
+    ("mana_tx_frames", &MANA_TX_FRAMES),
     ("ena_bw_in_allowance_exceeded", &ENA_BW_IN_EXCEEDED),
     ("ena_bw_out_allowance_exceeded", &ENA_BW_OUT_EXCEEDED),
     ("ena_pps_allowance_exceeded", &ENA_PPS_EXCEEDED),
