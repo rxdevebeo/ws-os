@@ -241,7 +241,7 @@ used=$(console volume snapshots </dev/null | grep -c '^before-')
 ((used == 2)) || fail "снимков before-: $used, ждали 2"
 # От снимка идут нынешние файлы и те, что были до возврата.
 out=$(console volume drop "$before" </dev/null) && fail "удалён снимок, от которого идут два состояния"
-grep -q "drop the other first" <<<"$out" || fail "volume drop: $out"
+grep -q "drop the newer one first" <<<"$out" || fail "volume drop: $out"
 left=$(console volume snapshots </dev/null | grep -o '^before-[0-9-]*' | grep -vxF "$before")
 grep -Eq ' app\.db$' <<<"$(console volume ls .apps/app "$left" </dev/null)" || fail "в снимке $left нет прежних файлов"
 console volume drop "$left" </dev/null >/dev/null || fail "volume drop $left"
