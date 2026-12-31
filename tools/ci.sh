@@ -109,6 +109,7 @@ step "host tests" cargo test -q --target-dir "$WSOS_TARGET_DIR/host"
 step "gVNIC driver with two queue pairs" cargo test -q -p wsos-kernel-tests --features gve-ap --test gve --target-dir "$WSOS_TARGET_DIR/host"
 step "Python tests" python_tests
 step "tls terminator tests" tls_tests
+step "tls terminator: the same bytes in any folder" bash tools/test-tls-same.sh
 step "vendor tests (smoltcp, picoserve, sunset, virtio-drivers)" tools/test-vendor.sh
 step "TLA+ models (skipped without java)" tools/test-models.sh
 

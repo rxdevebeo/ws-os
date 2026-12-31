@@ -157,6 +157,9 @@ requests wait longer, and the migration starts only if there is room for two sna
   (`out.toml`) and files of the release named in its `OUT_*` variables. This works when
   `command` of the program starts `wsos-out` directly, not through a script. A new base
   with another build of `wsos-out` therefore also needs the working key.
+  The same version of WS-OS gives the same file in any folder, but only on the same
+  Linux distribution: a base built on Windows, or on another distribution, differs. Build
+  releases for one server on one system, for example always in CI.
 
 `wsos` writes the SHA-256 of these files into the release. `release set` compares them
 with the running ones, and before the programs start the kernel compares them with the
