@@ -84,6 +84,10 @@ static CHANGED: IrqMutex<Vec<u64>> = IrqMutex::new("changed files", Vec::new());
 /// Номера файлов, изменённых с прошлого вызова. `None` — нет кучи, список
 /// остался.
 pub fn take_changed() -> Option<Vec<u32>> {
+    #[cfg(feature = "save-race-test")]
+    if race_test("fault-heap") {
+        return None;
+    }
     let mut words = CHANGED.lock();
     let n: u32 = words.iter().map(|w| w.count_ones()).sum();
     let mut out = Vec::new();
@@ -98,6 +102,13 @@ pub fn take_changed() -> Option<Vec<u32>> {
         }
     }
     Some(out)
+}
+
+/// Просит ли программа race паузу или отказ `what`.
+#[cfg(feature = "save-race-test")]
+pub fn race_test(what: &str) -> bool {
+    let path = alloc::format!("{}/{what}", area_dir("race"));
+    with(crate::apps::live(), |t| t.get(&path).is_some()).unwrap_or(false)
 }
 
 /// Из номеров `ids` — изменённые с прошлого вызова; остальные ждут
@@ -917,6 +928,10 @@ impl MemFile {
                     return Err(-ENOSPC);
                 }
                 at += n as u64;
+                #[cfg(feature = "save-race-test")]
+                if end <= PIECE as u64 && race_test("pause-copy") {
+                    crate::timer::sleep_ms(3000).await;
+                }
                 crate::user::yield_now().await;
             }
             if copy.len() > 0 || !whole {
@@ -1391,6 +1406,11 @@ impl DataOwner {
         let dir = area_dir(&self.area);
         let (used, limit) = with(0, |t| t.area_names(&dir)).ok().flatten().unwrap_or((0, 0));
         (used as u64, if limit == usize::MAX { 0 } else { limit as u64 })
+    }
+
+    #[cfg(feature = "save-race-test")]
+    pub fn is(&self, area: &str) -> bool {
+        self.area == area
     }
 
     /// Несохранённое: байт в следующей фиксации.

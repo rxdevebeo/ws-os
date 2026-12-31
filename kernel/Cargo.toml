@@ -150,6 +150,9 @@ boot-save-test = []
 # (tools/test-save-faults.sh).
 restore-pause-test = []
 memory-out-test = []
+# Паузы и отказы посреди фиксации и ротации логов: их включают файлы
+# `/data/fault-…` и `/data/pause-…` программы race (tools/test-save-races.sh).
+save-race-test = []
 # Паузы между записями ключа хранилища и диска выпусков: в них обрывает
 # питание tools/test-sealing.sh.
 seal-cut-test = []

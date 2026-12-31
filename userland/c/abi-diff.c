@@ -732,7 +732,14 @@ static void file_sequence(void) {
         case 16: {
             // Владельцу — всё: у программы WS-OS права root, на Linux их может не быть.
             int mode = 0700 | below(64);
-            if (below(2)) line("chmod %s %o = %s", names[i], mode, err(chmod(path(names[i]), mode)));
+            if (below(3) == 0) {
+                // Время задано: «сейчас» у двух прогонов разное.
+                struct timespec set[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = 1000000 + below(1000)}};
+                struct stat s = {0};
+                const char *text = err(futimens(f[k], set));
+                (void)!fstat(f[k], &s);
+                line("futimens f%d %ld = %s mtime %ld", k, (long)set[1].tv_sec, text, (long)s.st_mtime);
+            } else if (below(2)) line("chmod %s %o = %s", names[i], mode, err(chmod(path(names[i]), mode)));
             else line("fchmod f%d %o = %s", k, mode, err(fchmod(f[k], mode)));
             break;
         }

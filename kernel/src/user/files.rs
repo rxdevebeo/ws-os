@@ -22,7 +22,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub const EBADF: i64 = 9;
 pub const EFAULT: i64 = 14;
@@ -154,29 +154,53 @@ pub enum FileKind {
 /// начинается за этим именем: по одному номеру записи она повторила бы имена
 /// или пропустила их, если в каталоге тем временем создали или удалили файл.
 ///
-/// Второе — при каком [`wsos_tmpfs::dir_moves`] каталог лежал по пути
+/// `moves` — при каком [`wsos_tmpfs::dir_moves`] каталог лежал по пути
 /// дескриптора: пока оно то же, искать его заново не нужно. 0 — не проверяли.
-pub struct Seen(IrqMutex<Option<(u64, Box<str>)>>, AtomicU64);
+///
+/// `times` — метки, которые у каталога видели последними: удалённого в дереве
+/// нет, а открытый дескриптор их показывает и меняет.
+pub struct Seen {
+    name: IrqMutex<Option<(u64, Box<str>)>>,
+    moves: AtomicU64,
+    times: [AtomicI64; 2],
+}
 
 impl Seen {
-    pub fn new() -> Self {
-        Self(IrqMutex::new("dir place", None), AtomicU64::new(0))
+    pub fn new(times: fs::Times) -> Self {
+        Self {
+            name: IrqMutex::new("dir place", None),
+            moves: AtomicU64::new(0),
+            times: [times.mtime, times.ctime].map(AtomicI64::new),
+        }
     }
 
     /// Каталог только что найден по своему пути, и дерево ещё заперто.
-    pub fn found() -> Self {
-        let seen = Self::new();
-        seen.1.store(wsos_tmpfs::dir_moves(), Ordering::Relaxed);
+    pub fn found(times: fs::Times) -> Self {
+        let seen = Self::new(times);
+        seen.moves.store(wsos_tmpfs::dir_moves(), Ordering::Relaxed);
         seen
     }
 
+    /// Метки каталога: `now` — нынешние, `None` — его уже удалили.
+    pub fn times(&self, now: Option<fs::Times>) -> fs::Times {
+        let [mtime, ctime] = &self.times;
+        if let Some(now) = now {
+            mtime.store(now.mtime, Ordering::Relaxed);
+            ctime.store(now.ctime, Ordering::Relaxed);
+        }
+        fs::Times {
+            mtime: mtime.load(Ordering::Relaxed),
+            ctime: ctime.load(Ordering::Relaxed),
+        }
+    }
+
     fn at(&self, pos: u64) -> Option<Box<str>> {
-        let seen = self.0.lock();
+        let seen = self.name.lock();
         seen.as_ref().filter(|s| s.0 == pos).map(|s| s.1.clone())
     }
 
     pub fn set(&self, pos: u64, name: Option<Box<str>>) {
-        *self.0.lock() = name.map(|n| (pos, n));
+        *self.name.lock() = name.map(|n| (pos, n));
     }
 }
 
@@ -1050,12 +1074,12 @@ pub fn dir_stands(tree: &fs::Look, f: &OpenFile) -> bool {
         return false;
     };
     let moves = wsos_tmpfs::dir_moves();
-    if seen.1.load(Ordering::Relaxed) == moves {
+    if seen.moves.load(Ordering::Relaxed) == moves {
         return true;
     }
     let stands = tree.dir_path(f.ino, &f.path).is_some_and(|now| now == f.path);
     if stands {
-        seen.1.store(moves, Ordering::Relaxed);
+        seen.moves.store(moves, Ordering::Relaxed);
     }
     stands
 }
@@ -1332,7 +1356,7 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
     }
     let kind = match &node.kind {
         Kind::Dir if writing => return -fs::EISDIR,
-        Kind::Dir => FileKind::Dir(Seen::new()),
+        Kind::Dir => FileKind::Dir(Seen::new(node.times)),
         _ if flags & O_DIRECTORY != 0 => return -fs::ENOTDIR,
         Kind::Symlink(_) => return -fs::ELOOP,
         Kind::File(data) if !writing && flags & O_TRUNC == 0 => FileKind::Data(Data::Static(data)),
@@ -2338,6 +2362,7 @@ fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
     let times = match &f.kind {
         // Файл мог остаться без имени.
         FileKind::Mem(m) => m.times(),
+        FileKind::Dir(seen) => seen.times(now.as_ref().map(node_times)),
         _ => now.as_ref().map(node_times).unwrap_or_default(),
     };
     let size = match &f.kind {
@@ -3744,6 +3769,10 @@ pub fn utimens(
                     m.set_times(changed_times(m.times(), mtime));
                     return 0;
                 }
+                (None, FileKind::Dir(seen)) => {
+                    seen.times(Some(changed_times(seen.times(None), mtime)));
+                    return 0;
+                }
                 _ => return -fs::ENOENT,
             }
         }
@@ -3800,7 +3829,8 @@ pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
     // памяти права — свои, имя для них не нужно.
     let Some((canon, mut node)) = current_node(t, &f) else {
         // Удалённый каталог виден только через дескриптор.
-        if let FileKind::Dir(_) = &f.kind {
+        if let FileKind::Dir(seen) = &f.kind {
+            seen.times(Some(changed_times(seen.times(None), NewTime::Keep)));
             f.mode.store((f.mode() & S_IFMT) | (mode as u32 & 0o7777), Ordering::Relaxed);
             return 0;
         }
