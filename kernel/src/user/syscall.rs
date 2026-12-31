@@ -606,10 +606,10 @@ pub async fn dispatch(t: &mut Thread) {
             Err(e) => e,
         },
         SYS_ACCEPT => {
-            blocking_with(t, a0, false, false, |t| socket::accept(t, a0, a1, a2, 0)).await
+            accept(t, a0, |t| socket::accept(t, a0, a1, a2, 0)).await
         }
         SYS_ACCEPT4 => {
-            blocking_with(t, a0, false, false, |t| socket::accept(t, a0, a1, a2, a3)).await
+            accept(t, a0, |t| socket::accept(t, a0, a1, a2, a3)).await
         }
         SYS_RECVFROM => {
             let dontwait = a3 & socket::MSG_DONTWAIT != 0;
@@ -1290,14 +1290,34 @@ async fn blocking_with(
     if r != -files::EAGAIN || dontwait {
         return r;
     }
+    waiting(t, fd, write, |_| poll::Change::default(), op).await
+}
+
+/// `accept` (`op`) в свою очередь: соединение будит один поток из ждущих.
+async fn accept(t: &mut Thread, fd: u64, mut op: impl FnMut(&mut Thread) -> i64) -> i64 {
+    let r = op(t);
+    if r != -files::EAGAIN {
+        return r;
+    }
+    waiting(t, fd, false, poll::Change::in_turn, op).await
+}
+
+/// `op` ответил `EAGAIN`: ждать изменения (`change`) и повторять.
+async fn waiting(
+    t: &mut Thread,
+    fd: u64,
+    write: bool,
+    change: impl FnOnce(&Arc<files::OpenFile>) -> poll::Change,
+    op: impl FnMut(&mut Thread) -> i64,
+) -> i64 {
     // Ждать и повторять — с тем же файлом: пока вызов ждёт, другой поток мог
     // закрыть дескриптор, и под его номером уже другой файл. Прерванный
     // сигналом вызов сюда не возвращается: `pinned` снимает цикл потока.
     let Some(file) = files::get(t, fd) else {
-        return r;
+        return -files::EAGAIN;
     };
     let added = t.pinned.add(fd, &file);
-    let r = wait_and_retry(t, &file, write, op).await;
+    let r = wait_and_retry(t, &file, write, change(&file), op).await;
     if added {
         t.pinned.remove(fd);
     }
@@ -1309,9 +1329,9 @@ async fn wait_and_retry(
     t: &mut Thread,
     file: &Arc<files::OpenFile>,
     write: bool,
+    mut change: poll::Change,
     mut op: impl FnMut(&mut Thread) -> i64,
 ) -> i64 {
-    let mut change = poll::Change::default();
     let mut deadline = None;
     loop {
         if file.nonblocking() {
