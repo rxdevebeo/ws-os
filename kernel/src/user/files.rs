@@ -153,11 +153,21 @@ pub enum FileKind {
 /// Последнее имя, отданное `getdents64`, и место после него. Следующая порция
 /// начинается за этим именем: по одному номеру записи она повторила бы имена
 /// или пропустила их, если в каталоге тем временем создали или удалили файл.
-pub struct Seen(IrqMutex<Option<(u64, Box<str>)>>);
+///
+/// Второе — при каком [`wsos_tmpfs::dir_moves`] каталог лежал по пути
+/// дескриптора: пока оно то же, искать его заново не нужно. 0 — не проверяли.
+pub struct Seen(IrqMutex<Option<(u64, Box<str>)>>, AtomicU64);
 
 impl Seen {
     pub fn new() -> Self {
-        Self(IrqMutex::new("dir place", None))
+        Self(IrqMutex::new("dir place", None), AtomicU64::new(0))
+    }
+
+    /// Каталог только что найден по своему пути, и дерево ещё заперто.
+    pub fn found() -> Self {
+        let seen = Self::new();
+        seen.1.store(wsos_tmpfs::dir_moves(), Ordering::Relaxed);
+        seen
     }
 
     fn at(&self, pos: u64) -> Option<Box<str>> {
@@ -531,12 +541,6 @@ impl FdTable {
     /// Флаг `FD_CLOEXEC` дескриптора.
     pub fn cloexec(&self, fd: u64) -> Option<bool> {
         Some(self.fds.get(fd as u32 as usize)?.as_ref()?.cloexec)
-    }
-
-    /// Путь, по которому открыли каталог дерева `fd`, и номер узла.
-    pub fn dir_path(&self, fd: u64) -> Option<(String, u64)> {
-        let f = &self.fds.get(fd as u32 as usize)?.as_ref()?.file;
-        matches!(f.kind, FileKind::Dir(_)).then(|| (f.path.clone(), f.ino))
     }
 
     /// Имя программы на другом конце принятого соединения с порта `port`
@@ -1034,9 +1038,26 @@ pub fn read_path(t: &Thread, addr: u64) -> Result<String, i64> {
 /// ни лежал, прочее — под именем, с которым открыт. `None` — каталога нет.
 pub fn dir_now(tree: &fs::Look, f: &OpenFile) -> Option<String> {
     match f.kind {
-        FileKind::Dir(_) => tree.dir_path(f.ino, &f.path),
+        FileKind::Dir(_) if !dir_stands(tree, f) => tree.dir_path(f.ino, &f.path),
         _ => Some(f.path.clone()),
     }
+}
+
+/// Лежит ли каталог `f` там же, где его открыли. Дерево ищет его заново, только
+/// если с прошлой проверки какой-нибудь каталог перенесли или удалили.
+pub fn dir_stands(tree: &fs::Look, f: &OpenFile) -> bool {
+    let FileKind::Dir(seen) = &f.kind else {
+        return false;
+    };
+    let moves = wsos_tmpfs::dir_moves();
+    if seen.1.load(Ordering::Relaxed) == moves {
+        return true;
+    }
+    let stands = tree.dir_path(f.ino, &f.path).is_some_and(|now| now == f.path);
+    if stands {
+        seen.1.store(moves, Ordering::Relaxed);
+    }
+    stands
 }
 
 /// Каталог, от которого считается относительный путь: cwd или каталог `dirfd`.
@@ -2805,7 +2826,7 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
             let extra = extra.iter().filter(|e| f.path == "/" && e.1);
             let all = [(".", S_IFDIR, f.ino), ("..", S_IFDIR, 0)]
                 .into_iter()
-                .chain(names.iter().map(|(n, x)| (&**n, x.mode() & S_IFMT, x.ino)))
+                .chain(names.iter().map(|(n, x)| (&**n, x.file_type(), x.ino)))
                 .chain(extra.map(|e| (e.0, S_IFDIR, 0)));
             let mut next = *pos;
             let mut more = false;
@@ -2868,7 +2889,7 @@ pub fn list_dir(
     let names = tree.entries(&dir_now(tree, f)?, from.as_deref())?;
     let mut more = false;
     for (name, n) in names.skip(skip as usize) {
-        if !put_dirent(out, room, name, n.mode() & S_IFMT, n.ino, next as i64 + 1) {
+        if !put_dirent(out, room, name, n.file_type(), n.ino, next as i64 + 1) {
             more = true;
             break;
         }

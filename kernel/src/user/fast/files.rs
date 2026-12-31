@@ -133,8 +133,11 @@ fn find<R>(
     } else if dirfd == CWD {
         fs::normalize(&proc.files.lock().cwd, path)
     } else {
-        let dir = from.insert(proc.files.lock().dir_path(dirfd as u64)?);
-        fs::normalize(&dir.0, path)
+        let dir = Open::get(proc, dirfd as u64)?;
+        if !matches!(dir.kind, FileKind::Dir(_)) {
+            return None;
+        }
+        fs::normalize(&from.insert(dir).path, path)
     };
     if files::may_be_synthetic(&full) {
         return None;
@@ -142,7 +145,7 @@ fn find<R>(
     let policy = &proc.policy;
     fs::peek(policy.generation, policy.binds.as_ref(), |tree| {
         // Каталог дескриптора переименовали или удалили.
-        if from.is_some_and(|(was, ino)| tree.dir_path(ino, &was).is_none_or(|now| now != was)) {
+        if from.as_ref().is_some_and(|dir| !files::dir_stands(tree, dir)) {
             return None;
         }
         if stored::leads(policy, tree, &full, follow) {
@@ -301,7 +304,7 @@ pub(super) fn open(proc: &Process, mem: &Mem, dirfd: i64, path: u64, flags: u64)
     let follow = flags & O_NOFOLLOW == 0 || fs::wants_dir(path);
     let found = find(proc, dirfd, path, follow, |canon, n| {
         let kind = match &n.kind {
-            Kind::Dir => FileKind::Dir(files::Seen::new()),
+            Kind::Dir => FileKind::Dir(files::Seen::found()),
             _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
             Kind::Symlink(_) => return Err(-fs::ELOOP),
             Kind::File(data) => FileKind::Data(Data::Static(data)),

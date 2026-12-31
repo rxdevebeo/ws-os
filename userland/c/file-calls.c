@@ -631,9 +631,10 @@ static void races(int seconds) {
 
 // ---- Speed ------------------------------------------------------------------
 
-enum kind { STAT, MISS, ACCESS, OPEN, READ, LIST, KINDS };
+enum kind { STAT, MISS, ACCESS, OPEN, READ, LIST, STATAT, KINDS };
 static const char *kinds[KINDS] = {"stat", "stat-missing", "access",
-                                   "open-fstat-close", "pread-4k", "list-200"};
+                                   "open-fstat-close", "pread-4k", "list-200",
+                                   "fstatat-dir"};
 static pthread_barrier_t line;
 static int kind, millis;
 static atomic_long done;
@@ -663,6 +664,9 @@ static void *speed(void *arg) {
         case LIST:
             CHECK(lseek(dir, 0, SEEK_SET) == 0);
             while (syscall(SYS_getdents64, dir, buf, sizeof buf) > 0) {}
+            break;
+        case STATAT:
+            CHECK(fstatat(dir, path + sizeof "many", &st, 0) == 0);
             break;
         }
     }

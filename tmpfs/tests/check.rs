@@ -1445,7 +1445,11 @@ fn a_directory_is_found_by_its_number() {
         assert_eq!(look(&t, work, "/data/up/work").as_deref(), Some("/data/up/work"));
         t.rename("/data/up/work", "/data/up/done", false).unwrap();
         let new = dir(&mut t, "/data/up/work");
+        // Перенос и удаление каталога видны и тому, кто пути не ищет.
+        let mut moves = wsos_tmpfs::dir_moves();
+        let mut moved = || wsos_tmpfs::dir_moves() > std::mem::replace(&mut moves, wsos_tmpfs::dir_moves());
         t.rename("/data/up", "/data/top", false).unwrap();
+        assert!(moved());
         for (ino, was, now) in [
             (work, "/data/up/work", "/data/top/done"),
             (new, "/data/up/work", "/data/top/work"),
@@ -1454,8 +1458,10 @@ fn a_directory_is_found_by_its_number() {
             assert_eq!(look(&t, ino, was).as_deref(), Some(now));
         }
         t.remove("/data/top/done", true).unwrap();
+        assert!(moved());
         assert_eq!(look(&t, work, "/data/up/work"), None);
         t.remove_dir("/data/top");
+        assert!(moved());
         t.assert_sums();
     }
     // Чужая область не находится и по номеру.

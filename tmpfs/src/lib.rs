@@ -122,6 +122,15 @@ impl Names {
     }
 }
 
+/// Сколько раз каталог перенесли или удалили (во всех деревьях, с единицы).
+static DIR_MOVES: AtomicU64 = AtomicU64::new(1);
+
+/// Не изменилось — все каталоги лежат там же, где лежали: путь, который был
+/// верен при прежнем значении, верен и теперь. Читать, пока дерево заперто.
+pub fn dir_moves() -> u64 {
+    DIR_MOVES.load(Relaxed)
+}
+
 /// Метки времени узла, наносекунды Unix (у файлов архива — его, 0 — нет). У файла в
 /// памяти они свои ([`Kind::Mem`]): их делят жёсткие ссылки и дескрипторы.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -190,6 +199,12 @@ impl<F: FileData> Node<'_, F> {
     /// Права и тип (`st_mode`).
     pub fn mode(&self) -> u32 {
         self.names().and_then(Names::mode).unwrap_or(self.mode)
+    }
+
+    /// Только тип (`S_IFMT`). Он не меняется, и к общим данным файла за ним
+    /// ходить не нужно: списку каталога это лишнее чтение на каждое имя.
+    pub fn file_type(&self) -> u32 {
+        self.mode & S_IFMT
     }
 
     /// У файла в памяти — сразу для всех его имён.
@@ -1267,6 +1282,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         let (count, bytes, _) = self.whole(&node, name.len());
         if matches!(node.kind, Kind::Dir) {
             self.dirs.remove(&node.ino);
+            DIR_MOVES.fetch_add(1, Relaxed);
         }
         self.shrunk(dir, count, bytes);
         Some(node)
@@ -1283,6 +1299,7 @@ impl<'d, F: FileData> Tree<'d, F> {
             && let Some(d) = self.dirs.get_mut(&node.ino)
         {
             (d.up, d.name) = (to.0, to.1.into());
+            DIR_MOVES.fetch_add(1, Relaxed);
         }
         let (count, bytes, len) = self.whole(&node, to.1.len());
         let key = Key {
@@ -1474,6 +1491,7 @@ impl<'d, F: FileData> Tree<'d, F> {
                 let Some(n) = self.nodes.remove(&k) else { break };
                 n.unnamed();
                 if matches!(n.kind, Kind::Dir) && self.dirs.remove(&n.ino).is_some() {
+                    DIR_MOVES.fetch_add(1, Relaxed);
                     left.push(n.ino);
                 }
             }
