@@ -18,7 +18,7 @@ command = ["/bin/bun", "/app/loop-hog.js"]
 profile = "bun"
 port = 3100
 code = ["/app/loop-hog.js"]
-outbound = ["10.0.2.15:3000", "127.0.0.1:5300", "127.0.0.1:3306", "[::1]:3306", "127.0.0.1:8443"]
+outbound = ["10.0.2.15:3000", "127.0.0.1:5300", "127.0.0.1:3306", "[::1]:3306", "127.0.0.1:8443", "10.0.2.15:8443"]
 
 [program.calm]
 command = ["/bin/bun", "/app/loop-calm.js"]

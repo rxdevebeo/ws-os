@@ -117,17 +117,20 @@ sleep 25
 open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
 ((open >= 20)) || fail "hog удержал только $open соединений"
 unharmed "держал $open молчащих соединений" "$before"
-before=$(base_line)
-# Без ускорения процессора hog отвечает здесь 11–15 с.
-held=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" --max-time 60 "$hog/hold?n=200&port=8443" 2>&1) &&
-    [[ $held == 200 ]] || fail "/hold front: $held"
-for i in 1 2 3 4 5; do
-    sleep 3
-    outside "держит молчащие соединения"
+# И по внешнему адресу машины: терминатор слушает на всех.
+for host in 127.0.0.1 10.0.2.15; do
+    before=$(base_line)
+    # Без ускорения процессора hog отвечает здесь 11–15 с.
+    held=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" --max-time 60 "$hog/hold?n=200&port=8443&host=$host" 2>&1) &&
+        [[ $held == 200 ]] || fail "/hold front $host: $held"
+    for i in 1 2 3 4 5; do
+        sleep 3
+        outside "держит молчащие соединения с $host"
+    done
+    open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
+    ((open >= 4 && open < 100)) || fail "hog удержал с front $host $open соединений"
+    unharmed "держал $open молчащих соединений с front $host (клиент снаружи: 5 обменов)" "$before"
 done
-open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
-((open >= 4 && open < 100)) || fail "hog удержал с front $open соединений"
-unharmed "держал $open молчащих соединений с front (клиент снаружи: 5 обменов)" "$before"
 before=$(base_line)
 opened=$(curl --silent --fail --max-time 60 "$hog/churn?s=20") || fail "/churn"
 sleep 5

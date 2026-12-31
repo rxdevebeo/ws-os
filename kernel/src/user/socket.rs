@@ -1084,9 +1084,10 @@ impl Socket {
         socket.set_keep_alive(keep);
         socket.set_timeout(timeout);
         let peer = IpEndpoint::new(dest.into(), to.1);
-        // На свой адрес порт входной точки слушает она, а не программа.
+        // На своём адресе порт входной точки слушает она, а не программа;
+        // порт TLS — терминатор, и его места считаются с любого адреса.
         if !remote
-            && (dest.is_loopback() || !crate::apps::is_front_port(to.1))
+            && (dest.is_loopback() || !crate::apps::is_gateway_port(to.1))
             && !net.sit(&mut conn, to.1, port)
         {
             return -EADDRNOTAVAIL;
