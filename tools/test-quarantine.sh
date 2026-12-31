@@ -8,7 +8,9 @@
 #     файлы в /data целы;
 #   - на том же выпуске lift — отказ без --same-release;
 #   - выпуск на ходу с карантином проходит, app в нём не запущена; после lift
-#     app работает новой версией со своими файлами; после перезагрузки тоже.
+#     app работает новой версией со своими файлами; после перезагрузки тоже;
+#   - карантин и его снятие, пока неудачное задание `before` ждёт повтора, не
+#     запускают задание второй раз рядом с первым.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -49,6 +51,8 @@ Bun.serve({
     const path = new URL(req.url).pathname;
     if (path === "/ws" && server.upgrade(req)) return;
     if (path === "/cached") return new Response(VERSION, { headers: { "Cache-Control": "public, s-maxage=600" } });
+    if (path === "/arm") return new Response((fs.writeFileSync("/data/plan", ""), "armed"));
+    if (path === "/plan") return new Response(fs.readFileSync("/data/plan", "utf8"));
     if (path === "/first") return new Response(fs.readFileSync("/data/first", "utf8"));
     return new Response(VERSION);
   },
@@ -60,6 +64,16 @@ EOF
 Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response("near $1") });
 EOF
     echo 'console.log("tick ran");' >"$d/tick.js"
+    # По просьбе (/arm): первый запуск — отказ, второй идёт 15 с.
+    cat >"$d/prep.js" <<'EOF'
+import fs from "fs";
+if (fs.existsSync("/data/plan")) {
+  fs.appendFileSync("/data/plan", "x");
+  const runs = fs.readFileSync("/data/plan", "utf8").length;
+  if (runs === 1) process.exit(1);
+  if (runs === 2) await Bun.sleep(15000);
+}
+EOF
     echo "$d"
 }
 cat >"$work/m.toml" <<EOF
@@ -79,6 +93,11 @@ command = ["/bin/bun", "/app/near.js"]
 profile = "bun"
 port = 3010
 after = ["app"]
+
+[job.prep]
+command = ["/bin/bun", "/app/prep.js"]
+profile = "bun"
+before = "app"
 
 [job.tick]
 command = ["/bin/bun", "/app/tick.js"]
@@ -212,6 +231,18 @@ wait_get "$app_url/" v2
 out=$(console quarantine app) || fail "quarantine: $out"
 out=$(console quarantine lift app --same-release) || fail "lift --same-release: $out"
 wait_get "$app_url/" v2
+[[ $(get "$app_url/arm") == armed ]] || fail "/arm"
+again() {
+    out=$(console quarantine app) || fail "quarantine: $out"
+    out=$(console quarantine lift app --same-release) || fail "lift --same-release: $out"
+}
+again
+for ((i = 0; i < 60; i++)); do log_has "job prep failed with code 1: not started, retry" && break; sleep 0.5; done
+log_has "job prep failed with code 1: not started, retry" || fail "задание before не отказало"
+again
+wait_get "$app_url/" v2
+[[ $(get "$app_url/plan") == xx ]] || fail "задание before запущено не дважды: «$(get "$app_url/plan")»"
+echo "ok   карантин, пока задание before ждёт повтора: второй раз рядом оно не запускается"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 no_panic "$log" "$log.boot1" || fail "ошибка в логе ядра"
 echo "ok   снятие переживает перезагрузку; lift --same-release"

@@ -1778,6 +1778,12 @@ pub fn blocked() -> Vec<String> {
     out
 }
 
+/// Карантин снят, программа запускается сначала: прежний отказ её задания
+/// `before` больше не в счёт.
+pub fn unblock(name: &str) {
+    BLOCKED.lock().retain(|n| n != name);
+}
+
 /// Программа `i` манифеста в поколении выпуска `generation`: задания
 /// `before` (если `jobs`), затем экземпляры под надзором. При загрузке
 /// поколение 0; при подмене на ходу (`swap.rs`) — новое, и неудачное
@@ -1788,22 +1794,24 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
     let Some(watch) = crate::quarantine::Watch::new(&p.process.name) else {
         return;
     };
+    // Карантин, наложенный и снятый во время ожидания, запустил для программы
+    // другую такую задачу: эта после каждого ожидания уступает ей.
     if !wait_after(m, &p.process, generation).await
         || !wait_secrets(&p.process, generation).await
+        || watch.over()
     {
         return;
     }
     let mut migrated = false;
     for job in m.jobs.iter().filter(|j| jobs && j.when == When::Before(i)) {
         migrated = true;
-        if !wait_secrets(&job.process, generation).await {
+        if !wait_secrets(&job.process, generation).await || watch.over() {
             return;
         }
         let mut delay = JOB_RETRY_MIN_MS;
         loop {
-            let code = run_job(job, generation).await;
+            let code = do_job(job, generation, Some(watch)).await;
             if watch.over() {
-                BLOCKED.lock().retain(|n| *n != p.process.name);
                 return;
             }
             // Задание оборвала остановка: это не отказ, повторит его загрузка.
@@ -1850,8 +1858,11 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
             // Пока задание ждёт повтора, выпуск могли заменить: прежняя
             // миграция поверх нового выпуска испортила бы его данные.
             let until = crate::time::uptime_us() + delay * 1000;
-            while crate::time::uptime_us() < until && !retired(generation) {
+            while crate::time::uptime_us() < until && !retired(generation) && !watch.over() {
                 crate::timer::sleep_ms(500).await;
+            }
+            if watch.over() {
+                return;
             }
             if retired(generation) {
                 BLOCKED.lock().retain(|n| *n != p.process.name);
@@ -2179,7 +2190,7 @@ async fn jobs_over(generation: Option<u32>) -> Result<(), String> {
 /// сеанс консоли не снимает с него ни срока, ни права на имя.
 pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     if matches!(job.when, When::Before(_)) {
-        return do_job(job, generation).await;
+        return do_job(job, generation, None).await;
     }
     let Some(active) = Active::take(&job.process.name, generation) else {
         return JOB_BUSY;
@@ -2187,7 +2198,7 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     let result = Arc::new(IrqMutex::new("job result", None));
     let reply = result.clone();
     crate::executor::spawn(async move {
-        let code = do_job(job, generation).await;
+        let code = do_job(job, generation, None).await;
         drop(active);
         *reply.lock() = Some(code);
     });
@@ -2202,7 +2213,13 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
 /// Как часто [`run_job`] смотрит, окончено ли задание, мс.
 const JOB_POLL_MS: u64 = 20;
 
-async fn do_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
+/// `watch` — надзор за программой, которую готовит задание `before`: закончился,
+/// пока оно ждало, — задание не начинается.
+async fn do_job(
+    job: &'static wsos_manifest::Job,
+    generation: u32,
+    watch: Option<crate::quarantine::Watch>,
+) -> i32 {
     use embassy_futures::select::{Either, select};
     let Some(m) = of(generation) else { return -1 };
     if held(m, &job.process) {
@@ -2210,6 +2227,9 @@ async fn do_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     }
     if !wait_after(m, &job.process, generation).await {
         return -1;
+    }
+    if watch.is_some_and(|w| w.over()) {
+        return JOB_QUARANTINED;
     }
     if !matches!(job.when, When::Before(_)) && user::find_process(&job.process.name).is_some() {
         return JOB_BUSY;

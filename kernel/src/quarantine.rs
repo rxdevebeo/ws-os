@@ -324,6 +324,7 @@ or quarantine lift NAME --same-release if the release is not to blame and /data 
             }
             // В режиме восстановления программы ждут `boot clear`.
             if !crate::boot::recovery() {
+                crate::apps::unblock(name);
                 crate::executor::spawn(crate::apps::program(m, i, crate::apps::live(), true));
             }
         }
