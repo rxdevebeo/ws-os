@@ -666,10 +666,13 @@ out=$(console release confirm </dev/null) || fail "v15, release confirm: $out"
 console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
 kill -9 $qemu
 wait $qemu 2>/dev/null || true
-python3 -I - "$work/releases.img" <<'EOF'
+# Чистые диски ядро раздаёт само: рядом с /db выпуски лягут не в releases.img.
+python3 -I - "$work"/*.img <<'EOF' || fail "слот выпуска не испорчен"
 import os, sys
-with open(sys.argv[1], "r+b") as disk:
+path = next(p for p in sys.argv[1:] if open(p, "rb").read(8) == b"WSOSREL1")
+with open(path, "r+b") as disk:
     active = disk.read(17)[16]
+    assert active in (0, 1), active
     blocks = os.fstat(disk.fileno()).st_size // 4096
     disk.seek((1 + active * ((blocks - 1) // 2)) * 4096)
     disk.write(b"\xff" * 4096)
