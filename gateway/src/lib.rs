@@ -2364,6 +2364,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
         cache = None;
     }
     // Начало страницы ждём до заголовка клиенту: исходник вместо неё — 500.
+    if flow.long.is_none() && source::named(&response, &ubuf[..end]) {
+        env.count(Metric::SourceWithheld);
+        return Err(Stop::Error(500, "Internal Server Error", None));
+    }
     if flow.long.is_none() && source::suspect(&response, &ubuf[..end]) {
         let limit = deadline(env, site.timeout_ms);
         let shown = loop {

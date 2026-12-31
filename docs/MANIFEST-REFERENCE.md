@@ -206,7 +206,7 @@ A site: domain names and what answers them, as in nginx.
 | `auth_headers` | advanced | — | list: 1..8 header names (not Cookie, Host and other names of the gateway) | Headers with the name of the visitor: the gateway takes them from the answer to auth_request and drops them from the visitor. Example: `auth_headers = ["Remote-User"]` |
 | `error_page` | advanced | — | list: 1..8 "CODES /app/FILE.html", codes: 429, 502, 503, 504, quarantine, each once | Page of the release that a browser gets instead of a short answer of the gateway. Errors that the program answers itself stay. Example: `error_page = ["502 503 504 quarantine /app/public/down.html"]` |
 | `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Headers with one value, such as Permissions-Policy or X-Frame-Options, replace the ones of the program. Example: `add_header = ["X-Frame-Options: DENY"]` |
-| `serve_files` | expert | — | list: endings from .php .phtml .phar .inc .py .rb .env .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
+| `serve_files` | expert | — | list: endings from .php .php5 .phtml .phar .inc .py .rb .env .ini .conf .toml .yml .yaml .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
 
 ## [location.NAME]
 
@@ -240,7 +240,7 @@ Rules for a part of a site, by path; what is not set here comes from the server 
 | `auth_headers` | advanced | — | list: 1..8 header names (not Cookie, Host and other names of the gateway) | Headers with the name of the visitor: the gateway takes them from the answer to auth_request and drops them from the visitor. Example: `auth_headers = ["Remote-User"]` |
 | `error_page` | advanced | — | list: 1..8 "CODES /app/FILE.html", codes: 429, 502, 503, 504, quarantine, each once | Page of the release that a browser gets instead of a short answer of the gateway. Errors that the program answers itself stay. Example: `error_page = ["502 503 504 quarantine /app/public/down.html"]` |
 | `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Headers with one value, such as Permissions-Policy or X-Frame-Options, replace the ones of the program. Example: `add_header = ["X-Frame-Options: DENY"]` |
-| `serve_files` | expert | — | list: endings from .php .phtml .phar .inc .py .rb .env .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
+| `serve_files` | expert | — | list: endings from .php .php5 .phtml .phar .inc .py .rb .env .ini .conf .toml .yml .yaml .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
 
 ## [network.NAME]
 

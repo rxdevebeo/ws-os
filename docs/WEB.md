@@ -467,8 +467,9 @@ port = 3000
   the browser asks every time. `expires = "max"` is for files with a hash in the
   name.
 - **Never sent:** files that begin with a dot, except `.well-known`, and files
-  with the endings of code, databases, keys and logs, such as `.php`, `.sql`,
-  `.pem`. `serve_files` allows an ending.
+  with the endings of code, settings, databases, keys and logs, such as `.php`,
+  `.yaml`, `.ini`, `.sql`, `.pem`. `serve_files` allows an ending: a site that publishes
+  its `openapi.yaml` needs `serve_files = [".yaml"]`.
 - One range per request is supported, which is enough for video.
 
 ### Files that users uploaded
@@ -613,7 +614,8 @@ network, must be generous: raise `gateway_rate_per_ip` if honest visitors get 42
 
 WebSocket and event streams work without settings. Event streams go over HTTP/2 too:
 many of them share one connection with the other requests of the page. WebSocket goes
-over HTTP/1.1, and browsers choose that by themselves. The limit of
+over HTTP/1.1, and browsers choose that by themselves. `limit_conn` counts requests, not
+open WebSockets: one address may hold an eighth of the places for them, but at least 4. The limit of
 30 s is for the beginning of the answer, not for its length. If the program thinks
 longer, raise `proxy_read_timeout` for that location.
 
