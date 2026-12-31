@@ -91,6 +91,11 @@
 #                      wsos-bench-gen0 — генератор). up и down его не трогают;
 #                      BENCH_SERVER — имя цели в Hetzner, для варианта linux
 #   NGINX_LOG=1        у варианта linux nginx ведёт журнал запросов
+#   BENCH_VOLUME=1     up подключает к серверу WS-OS пустой диск на 10 ГБ: без
+#                      него манифест с volume = true уходит в режим
+#                      восстановления и программ не запускает
+#   LINUX_CPUS=N       у варианта linux остаётся N ядер; у WS-OS то же —
+#                      WSOS_MAX_CPUS=N
 #   HETZNER_API_TOKEN  в окружении или в .env
 #   SSH_KEY            ключ, зарегистрированный в Hetzner (~/.ssh/hetzner);
 #                      он же — ключ консоли WS-OS (authorized_keys образа)
@@ -156,6 +161,23 @@ create() { # create ИМЯ ТИП [ЗАПАСНОЙ_ТИП...] — уже ест
     return 1
 }
 
+create_volume() {
+    local server out
+    [[ -z $(volume_ids) ]] || { echo "есть диск"; return 0; }
+    server=$(hapi GET "/servers?name=wsos-bench-wsos" | python3 -c "import json,sys; print(json.load(sys.stdin)['servers'][0]['id'])")
+    # Сервер ещё создаётся — к нему не подключить (locked).
+    for _ in $(seq 24); do
+        out=$(hapi POST /volumes "{\"name\":\"wsos-bench-$(date +%s)\",\"size\":10,\"server\":$server,\"automount\":false,\"labels\":{\"wsos\":\"bench\"}}" 2>&1) &&
+            { echo "создан диск 10 ГБ"; return 0; }
+        sleep 5
+    done
+    echo "диск не создан: $(sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' <<<"$out" | head -1)" >&2
+    return 1
+}
+volume_ids() {
+    hapi GET "/volumes?label_selector=wsos%3Dbench&per_page=50" | python3 -c "import json,sys; [print(v['id']) for v in json.load(sys.stdin)['volumes']]"
+}
+
 up() {
     [[ -z ${BENCH_HOSTS:-} ]] || { echo "BENCH_HOSTS: стенд уже есть" >&2; return 1; }
     # Стенды, забытые прежними прогонами: платные.
@@ -173,6 +195,7 @@ up() {
     for ((i = 1; i <= EXTRA_GENS; i++)); do
         create "wsos-bench-gen$i" cx23 cx33 cpx22 || { down; return 1; }
     done
+    if [[ ${BENCH_VOLUME:-0} == 1 ]]; then create_volume || { down; return 1; }; fi
     sleep 15
     while read -r _ ip; do
         wait_ssh "$ip"
@@ -218,6 +241,8 @@ setup_linux() { # setup_linux [ИМЯ_СЕРВЕРА]
     scp "${ssh_opts[@]}" -q tools/bench/nginx.conf "root@$ip:/etc/nginx/nginx.conf"
     scp "${ssh_opts[@]}" -q tools/bench/bench@.service "root@$ip:/etc/systemd/system/bench@.service"
     [[ ${NGINX_LOG:-0} != 1 ]] || on "$ip" "sed -i 's|access_log off;|access_log /var/log/nginx/access.log;|' /etc/nginx/nginx.conf"
+    # После установки: apt на одном ядре идёт вдвое дольше.
+    [[ -z ${LINUX_CPUS:-} ]] || on "$ip" "for ((c = $LINUX_CPUS; c < $(on "$ip" nproc); c++)); do echo 0 >/sys/devices/system/cpu/cpu\$c/online; done"
     on "$ip" bash -s <<'EOF'
 set -e
 chmod 755 /usr/local/bin/bun /opt/bench /opt/bench/run.sh && chmod 644 /opt/bench/*.js /opt/bench/asset.py
@@ -261,7 +286,11 @@ setup_wsos() {
         curl -sf --max-time 3 "http://$ip:3000/" >/dev/null && { ! grep -q '^port = 4000' "$manifest" || curl -sf --max-time 3 "http://$ip:4000/health" >/dev/null; } && break
         sleep 5
     done
-    curl -sf --max-time 5 "http://$ip:3000/asset/64" | wc -c
+    curl -sf --max-time 5 "http://$ip:3000/asset/64" | wc -c || {
+        forget_host "$ip"
+        echo "WS-OS на $ip не ответила за 5 минут; консоль: $(on "$ip" log </dev/null 2>&1 | grep -a WARNING | tail -3)" >&2
+        return 1
+    }
     # Ключ WS-OS известен: он из образа.
     forget_host "$ip"
     echo "$ip $(cut -d' ' -f1,2 "$WSOS_SSH_DIR/host_ed25519.pub")" >>"$known"
@@ -497,6 +526,17 @@ down() {
         hapi DELETE "/servers/$id" >/dev/null && echo "удалён сервер $id"
     done
     [[ -n $ids ]] || echo "серверов стенда нет"
+    # Диск отключается вместе с сервером, но не сразу.
+    local rc=0
+    for id in $(volume_ids); do
+        for _ in $(seq 24); do
+            hapi DELETE "/volumes/$id" >/dev/null 2>&1 && echo "удалён диск $id" && continue 2
+            sleep 5
+        done
+        echo "диск $id не удалён: он платный" >&2
+        rc=1
+    done
+    return $rc
 }
 
 case ${1:-} in
@@ -524,5 +564,5 @@ all)
     setup_wsos
     run
     ;;
-*) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
