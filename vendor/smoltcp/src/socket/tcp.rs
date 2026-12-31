@@ -269,6 +269,9 @@ const fn parse_ms(s: &str) -> u32 {
     v
 }
 
+/// WSOS: a repeated SYN is answered at most this often.
+const SYN_ACK_AGAIN: Duration = Duration::from_millis(500);
+
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
 const RTTE_MAX_RTO: u32 = 60_000;
@@ -363,6 +366,13 @@ impl RttEstimator {
             return None;
         }
         Some(Duration::from_millis(self.srtt.saturating_mul(2).max(PTO_MIN_MS) as _))
+    }
+
+    /// WSOS: no answer in so many ms, while there are answers to what was sent
+    /// later: it was lost. A round trip and a quarter (RFC 8985 section
+    /// 6.2), or more when the round trips differ.
+    fn late_after(&self) -> u32 {
+        self.srtt + RTTE_MIN_MARGIN.max(self.srtt / 4).max(self.rttvar * 2)
     }
 
     #[cfg(any(feature = "socket-tcp-cubic", feature = "segmentation-offload"))]
@@ -461,6 +471,16 @@ impl RttEstimator {
             self.rto_count = 0;
             self.have_measurement = false;
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
+        }
+    }
+
+    /// WSOS: the handshake is over. If its SYN went out more than once, there
+    /// is no sample, and the timeout stayed doubled: a peer that lost one
+    /// SYN|ACK waited 2, 4 and 8 s for the first data to be sent again.
+    fn on_handshake(&mut self) {
+        if !self.have_measurement {
+            self.rto = RTTE_INITIAL_RTO;
+            self.rto_count = 0;
         }
     }
 
@@ -1915,6 +1935,15 @@ impl<'a> Socket<'a> {
         self.set_state(State::Closed);
     }
 
+    /// WSOS: drops a handshake the peer did not finish, without a reset: a peer
+    /// on a lossy path repeats its SYN and gets a new handshake, while a reset
+    /// would end its attempt. The socket is `CLOSED` and has no peer.
+    pub fn forget_handshake(&mut self) {
+        if self.state == State::SynReceived {
+            self.reset();
+        }
+    }
+
     /// WSOS: aborts a connection whose peer keeps silent: the reset may get
     /// lost like everything before it, so the peer is remembered for
     /// [`knock`](Self::knock).
@@ -2791,6 +2820,12 @@ impl<'a> Socket<'a> {
         self.remote_last_ts.map_or(0, |t| t.total_micros())
     }
 
+    /// WSOS: the peer closed its window: it does not read. With the window open
+    /// what is not acknowledged was lost on the way.
+    pub fn peer_window_shut(&self) -> bool {
+        self.remote_win_len == 0
+    }
+
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no
@@ -2834,7 +2869,7 @@ impl<'a> Socket<'a> {
             // proportion to what arrives, not to silence.
             Some(r) if in_network > window => r.budget,
             // With nothing in the network no ACK will raise the budget.
-            Some(_) if in_network == 0 => room.min(self.remote_mss),
+            Some(r) if in_network == 0 => room.min(r.budget.max(self.remote_mss)),
             Some(r) => room.min(r.budget),
             None => room,
         }
@@ -2957,9 +2992,12 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_retransmit(now, rto);
             }
         }
+        let acked = ack - self.local_seq_no;
+        let arrived = (acked + self.sack.received()).saturating_sub(before);
+        if arrived > 0 && self.rtte.have_measurement {
+            self.sack.arrived(now.total_millis() as u32, self.rtte.late_after());
+        }
         if let Some(mut r) = self.reduction {
-            let acked = ack - self.local_seq_no;
-            let arrived = (acked + self.sack.received()).saturating_sub(before);
             let in_network = if self.remote_last_seq >= ack {
                 self.sack.in_network(ack, self.remote_last_seq, self.remote_mss)
             } else {
@@ -3416,8 +3454,17 @@ impl<'a> Socket<'a> {
             // (4.2): a challenge ACK, which the peer answers with a RST, and its
             // next SYN opens a new connection. Without an answer it would repeat
             // the SYN for as long as our side of the old connection lives.
-            (State::SynReceived, _, None) => {
-                net_debug!("expecting an ACK");
+            //
+            // The same SYN again before the handshake is over: the peer waits for
+            // our SYN|ACK, so the last one is lost. It goes out now, not when our
+            // own timer expires: by then the peer has waited twice.
+            (State::SynReceived, TcpControl::Syn, None) if repr.seq_number + 1 == self.remote_seq_no => {
+                if self.remote_last_seq != self.local_seq_no && cx.now() >= self.challenge_ack_timer {
+                    net_debug!("the SYN again: SYN|ACK again");
+                    self.challenge_ack_timer = cx.now() + SYN_ACK_AGAIN;
+                    self.remote_last_seq = self.local_seq_no;
+                    self.rtte.on_retransmit();
+                }
                 return None;
             }
             (_, TcpControl::Syn, None) => {
@@ -3735,6 +3782,7 @@ impl<'a> Socket<'a> {
 
             // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
+                self.rtte.on_handshake();
                 self.set_state(State::Established);
             }
 
@@ -3777,6 +3825,7 @@ impl<'a> Socket<'a> {
                 }
 
                 if repr.ack_number.is_some() {
+                    self.rtte.on_handshake();
                     self.set_state(State::Established);
                 } else {
                     self.set_state(State::SynReceived);
@@ -4540,9 +4589,15 @@ impl<'a> Socket<'a> {
                     *delay = (*delay * 2).min(SYN_RETRY_MAX);
                     self.resend_lost();
                 } else {
-                    self.congestion_controller
-                        .inner_mut()
-                        .on_rto(cx.now(), in_flight);
+                    // WSOS: one lost SYN or SYN|ACK keeps the initial window
+                    // (RFC 6928 section 2). With one segment in flight nothing
+                    // tells of its loss but the timer.
+                    let handshake = matches!(self.state, State::SynSent | State::SynReceived);
+                    if !handshake || self.rtte.rto_count > 0 {
+                        self.congestion_controller
+                            .inner_mut()
+                            .on_rto(cx.now(), in_flight);
+                    }
 
                     self.resend_lost();
 
@@ -4569,7 +4624,14 @@ impl<'a> Socket<'a> {
                 self.recover = Some(self.remote_last_seq);
                 self.sack.start(self.local_seq_no);
                 if self.remote_has_sack {
-                    self.reduction = Some(sack::Reduction::new(in_flight, 0));
+                    // What arrived above the loss has left the network: as
+                    // much goes out at once, if the smaller window has room.
+                    // One segment alone started the window anew, a round
+                    // trip for each doubling.
+                    let target = self.congestion_controller.inner().window();
+                    let room = target.saturating_sub(self.in_network());
+                    let budget = room.min(self.sack.received());
+                    self.reduction = Some(sack::Reduction::new(in_flight, budget));
                 }
                 // WSOS: only the FIN is left, and the fast retransmit sends
                 // data. The timer is idle below: the FIN goes out again now,
@@ -4961,7 +5023,8 @@ impl<'a> Socket<'a> {
                 self.rtte.on_retransmit();
             }
             self.pending_fast_retransmit = false;
-            self.sack.resent(repr.seq_number + repr.payload.len());
+            let end = repr.seq_number + repr.payload.len();
+            self.sack.resent(repr.seq_number, end, cx.now().total_millis() as u32);
             // WSOS: bytes of the full-sized probe went out again in an
             // ordinary segment: their ACK no longer says that it passed.
             let end = repr.seq_number + repr.segment_len();
@@ -5050,7 +5113,9 @@ impl<'a> Socket<'a> {
                 .post_transmit(cx.now(), repr.segment_len());
         }
 
-        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
+        // WSOS: the first hole goes out again: the timer waits for it anew, as in Linux.
+        let first_hole = resends_lost && repr.seq_number == self.local_seq_no;
+        if repr.segment_len() > 0 && (first_hole || !self.timer.is_retransmit()) {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
@@ -6245,6 +6310,88 @@ mod test {
                 ..SEND_TEMPL
             }
         );
+        assert_eq!(s.state, State::Established);
+    }
+
+    #[test]
+    fn test_syn_received_the_same_syn_again() {
+        let mut s = socket_syn_received();
+        let syn = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: None,
+            ..SEND_TEMPL
+        };
+        let syn_ack = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            max_seg_size: Some(BASE_MSS),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, Ok(syn_ack));
+        recv_nothing!(s, time 300);
+        // Our timer would send it at 1000.
+        send!(s, time 400, syn);
+        recv!(s, time 400, Ok(syn_ack));
+        // Not at every SYN: somebody else may send them.
+        send!(s, time 500, syn);
+        recv_nothing!(s, time 500);
+        send!(
+            s,
+            time 600,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+    }
+
+    #[test]
+    fn test_syn_received_another_syn_from_the_same_port() {
+        let mut s = socket_syn_received();
+        s.listen_endpoint = LISTEN_END;
+        s.remote_last_seq = LOCAL_SEQ + 1;
+        send!(
+            s,
+            time 0,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ + 5000,
+                ack_number: None,
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            })
+        );
+        // The peer answers that ACK with a reset and repeats its SYN.
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Listen);
+    }
+
+    #[test]
+    fn test_a_forgotten_handshake_sends_nothing() {
+        let mut s = socket_syn_received();
+        s.forget_handshake();
+        assert_eq!(s.state, State::Closed);
+        assert_eq!(s.remote_endpoint(), None);
+        recv_nothing!(s);
+        let mut s = socket_established();
+        s.forget_handshake();
         assert_eq!(s.state, State::Established);
     }
 
@@ -10394,6 +10541,47 @@ mod test {
         )
     }
 
+    /// One SYN|ACK got lost: the first data starts with a fresh timer and the
+    /// whole initial window.
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_a_lost_syn_ack_does_not_slow_the_data() {
+        let mut s = socket_syn_received_with_buffer_sizes(16384, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.congestion_controller.inner_mut().set_mss(1000);
+        let window = s.congestion_controller.inner_mut().window();
+        let syn_ack = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            max_seg_size: Some(BASE_MSS),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 0, Ok(syn_ack));
+        recv!(s, time 1000, Ok(syn_ack));
+        send!(
+            s,
+            time 1020,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.congestion_controller.inner_mut().window(), window);
+        s.send_slice(b"abcdef").unwrap();
+        let data = TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        };
+        recv!(s, time 1100, Ok(data));
+        recv_nothing!(s, time 2099);
+        recv!(s, time 2100, Ok(data));
+    }
+
     #[test]
     fn test_established_retransmit_for_dup_ack() {
         let mut s = socket_established();
@@ -10760,6 +10948,29 @@ mod test {
         assert_eq!(s.recover, None);
         assert!(s.sack.is_clear());
         recv_nothing!(s, time 1073);
+    }
+
+    /// WSOS: the first three segments are lost. They go out at once: five
+    /// have left the network. One of them is lost again, and the arrival of
+    /// another tells of it before the timer does.
+    #[test]
+    fn test_sack_resends_as_much_as_arrived() {
+        let mut s = sack_socket();
+        s.rtte.sample(20);
+        send!(s, time 1060, sack_ack(0, &[(9, 24)]));
+        recv!(s, time 1061, Ok(sack_data(0, b"aaa")));
+        recv!(s, time 1061, Ok(sack_data(3, b"bbb")));
+        recv!(s, time 1061, Ok(sack_data(6, b"ccc")));
+        recv_nothing!(s, time 1062);
+        let late = 1061 + s.rtte.late_after() as i64;
+        send!(s, time late - 1, sack_ack(0, &[(6, 24)]));
+        recv_nothing!(s, time late - 1);
+        send!(s, time late, sack_ack(0, &[(3, 24)]));
+        recv!(s, time late, Ok(sack_data(0, b"aaa")));
+        recv_nothing!(s, time late + 1);
+        send!(s, time late + 20, sack_ack(24, &[]));
+        assert_eq!(s.recover, None);
+        assert!(s.sack.is_clear());
     }
 
     /// WSOS: a block half the number space wide compares both ways (audit of

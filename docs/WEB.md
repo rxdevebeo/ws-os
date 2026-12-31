@@ -566,8 +566,9 @@ The cache is in memory: it is empty after a reboot and each machine has its own.
 | Connections from one address | 48 to 512, by memory | `limit_conn`, `gateway_conns_per_ip` |
 | Request headers | 16 KiB, 100 fields, then 431 | fixed |
 | Time to receive the headers | 5 s, 1 s when connections run short; then the connection is closed without an answer | fixed |
+| Wait for the first request on a new connection | 15 s, 1 s when connections run short | fixed |
 | Idle connection of a client | 75 s | `gateway_keepalive_s` |
-| Client that does not read the answer | 10 s; 30 s if its network is lost and there is room for others | fixed |
+| Client that does not read the answer | 10 s; 30 s if its network is lost or drops packets and there is room for others | fixed |
 | Silent WebSocket | 5 minutes | fixed; send a ping |
 | Certificates and names | 64 names in a server | fixed |
 

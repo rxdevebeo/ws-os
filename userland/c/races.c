@@ -595,9 +595,11 @@ static void unmap_read(void) {
     crew(unmap_side);
     if (!all(arena, PAGE, 'g') || !all(arena + (SPAN + 1) * PAGE, PAGE, 'g'))
         FAIL("a neighbour page changed");
-    for (int i = 1; i <= SPAN; i++)
-        if (!all(arena + i * PAGE, PAGE, 0) && !all(arena + i * PAGE, PAGE, 's'))
-            FAIL("page %d holds something else", i);
+    /* Страницу могли сменить посреди копии: начало ушло в прежнюю, и в новой
+     * нули стоят рядом с прочитанным. Других байтов быть не может. */
+    for (int i = PAGE; i < (SPAN + 1) * PAGE; i++)
+        if (arena[i] != 0 && arena[i] != 's')
+            FAIL("page %d holds something else: %#x", i / PAGE, (unsigned char)arena[i]);
     munmap(arena, (SPAN + 2) * PAGE);
     close(source);
     unlink("/tmp/races-source");

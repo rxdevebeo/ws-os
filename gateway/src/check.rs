@@ -1957,6 +1957,7 @@ fn world(data: &[u8]) -> World {
     let deadline_default = inp.below(2) == 1;
     let cfg = Config {
         deadline_grace_ms: 500,
+        first_byte_ms: 15_000,
         header_timeout_ms: 5_000,
         header_pressure_ms: 1_000,
         keepalive_idle_ms: 20_000,
@@ -3828,6 +3829,18 @@ fn header_timeouts_pressure_and_keepalive_idle() {
     assert_eq!(status, None);
     assert!(client_bytes(&model).is_empty());
     assert_eq!(model.now.get(), 5_000_000);
+
+    // Не пришло ни байта: запрос мог потеряться в сети. Под давлением — нет.
+    for (pressure, waited) in [(false, 15_000_000), (true, 1_000_000)] {
+        let (model, status) = driven(b"", peer_conn(false), |m| {
+            m.chunks.borrow_mut().clear();
+            m.end = ClientEnd::Hang;
+            m.pressure = pressure;
+        });
+        assert_eq!(status, None);
+        assert!(client_bytes(&model).is_empty());
+        assert_eq!(model.now.get(), waited);
+    }
 
     // Под давлением срок заголовка короче.
     let (model, status) = driven(b"GET / HT", peer_conn(false), |m| {
