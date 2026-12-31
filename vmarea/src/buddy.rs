@@ -65,6 +65,19 @@ pub trait Frames {
     fn known(&self) -> u64;
 }
 
+/// Ответ [`Buddy::take_run_from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    /// Начало куска.
+    Taken(u64),
+    /// Здесь нет, искать дальше с этого кадра.
+    More(u64),
+    None,
+}
+
+/// Кадров за одну часть поиска: десятки микросекунд.
+const SCAN: u64 = 1 << 15;
+
 /// Списки свободных блоков.
 pub struct Buddy {
     heads: [u64; ORDERS],
@@ -178,8 +191,22 @@ impl Buddy {
     /// `count` кадров подряд откуда угодно: блоком, а не нашлось — из
     /// соседних блоков (проход по байтам всех кадров).
     pub fn take_run(&mut self, m: &mut impl Frames, count: u64) -> Option<u64> {
+        let mut from = 0;
+        loop {
+            match self.take_run_from(m, count, from) {
+                Run::Taken(start) => return Some(start),
+                Run::More(next) => from = next,
+                Run::None => return None,
+            }
+        }
+    }
+
+    /// [`Self::take_run`] частями: проход с кадра `from` (сначала 0) не дольше
+    /// [`SCAN`] кадров сверх `count`. Между частями память могут занимать и
+    /// отдавать.
+    pub fn take_run_from(&mut self, m: &mut impl Frames, count: u64, from: u64) -> Run {
         if count == 0 || count > self.free {
-            return None;
+            return Run::None;
         }
         let order = count.next_power_of_two().trailing_zeros();
         if order <= MAX_ORDER
@@ -187,9 +214,12 @@ impl Buddy {
         {
             let rest = self.free_range(m, start + count, start + (1 << order));
             debug_assert!(rest == start + (1 << order));
-            return Some(start);
+            return Run::Taken(start);
         }
-        let (start, end) = self.find_run(m, count)?;
+        let (start, end) = match self.find_run(m, count, from) {
+            Ok(run) => run,
+            Err(stop) => return stop,
+        };
         let mut at = start;
         while at < end {
             // `find_run` прошёл по этим же блокам.
@@ -201,14 +231,23 @@ impl Buddy {
         let rest = self.insert_range(m, start + count, end);
         debug_assert!(rest == end);
         claim(m, start, count);
-        Some(start)
+        Run::Taken(start)
     }
 
     /// Свободные блоки подряд хотя бы на `count` кадров: начало и конец.
-    fn find_run(&self, m: &impl Frames, count: u64) -> Option<(u64, u64)> {
-        let mut start = 0;
-        let mut at = 0;
+    fn find_run(&self, m: &impl Frames, count: u64, from: u64) -> Result<(u64, u64), Run> {
+        // Граница наибольшего блока: внутри чужого блока проход не начнётся,
+        // как бы память ни сливалась между частями.
+        const EDGE: u64 = (1 << MAX_ORDER) - 1;
+        let mut start = from & !EDGE;
+        let mut at = start;
+        let stop = start.saturating_add(SCAN).saturating_add(count);
         while at < m.known() {
+            if at >= stop {
+                // Недобранный кусок короче `count`: следующая часть всё равно
+                // начнётся дальше этой.
+                return Err(Run::More(start));
+            }
             match order_at(m, at) {
                 None => {
                     at += 1;
@@ -217,12 +256,12 @@ impl Buddy {
                 Some(order) => {
                     at += 1 << order;
                     if at - start >= count {
-                        return Some((start, at));
+                        return Ok((start, at));
                     }
                 }
             }
         }
-        None
+        Err(Run::None)
     }
 
     fn link(&mut self, m: &mut impl Frames, frame: u64, order: u32) {

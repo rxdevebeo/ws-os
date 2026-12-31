@@ -273,7 +273,7 @@ fn queue_prefers_less_loaded_address_and_expires() {
 #[test]
 fn breaker_opens_and_probes() {
     let mut c: Controller<u8> = Controller::new(cfg(4));
-    for who in [1, 2, 1] {
+    for who in [1, 2, 3] {
         let Admit::Go(t) = c.admit(who, 0) else {
             panic!()
         };
@@ -312,7 +312,7 @@ fn the_probe_goes_first_to_an_address_that_was_answered() {
     };
     let t = go(c.admit(3, 0));
     c.finish(t, 0, Outcome::Ok { rtt_us: 100 });
-    for who in [1, 2, 1] {
+    for who in [1, 2, 4] {
         let t = go(c.admit(who, 0));
         c.finish(t, 0, Outcome::Failed);
     }
@@ -322,7 +322,7 @@ fn the_probe_goes_first_to_an_address_that_was_answered() {
     c.finish(t, 800, Outcome::Ok { rtt_us: 100 });
     assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
     // Знакомый не пришёл — проба любому, ждать без конца нельзя.
-    for who in [1, 2, 1] {
+    for who in [1, 2, 4] {
         let t = go(c.admit(who, 1000));
         c.finish(t, 1000, Outcome::Failed);
     }
@@ -363,11 +363,14 @@ fn breaker_ignores_errors_from_one_address() {
         "{:?}",
         c.breaker()
     );
-    // Первая же ошибка другого адреса подтверждает серию.
-    let Admit::Go(t) = c.admit(2, 0) else {
-        panic!()
-    };
-    c.finish(t, 0, Outcome::Failed);
+    // Второго мало, ошибка третьего подтверждает серию.
+    for who in [2, 3] {
+        assert!(matches!(c.breaker(), BreakerState::Closed { .. }), "{who}");
+        let Admit::Go(t) = c.admit(who, 0) else {
+            panic!()
+        };
+        c.finish(t, 0, Outcome::Failed);
+    }
     assert!(
         matches!(c.breaker(), BreakerState::Open { .. }),
         "{:?}",
@@ -382,7 +385,7 @@ fn opened_with_old_request() -> (Controller<u8>, wsos_control::Ticket) {
     let Admit::Go(old) = c.admit(9, 0) else {
         panic!()
     };
-    for who in [1, 2, 1] {
+    for who in [1, 2, 3] {
         let Admit::Go(t) = c.admit(who, 0) else {
             panic!()
         };

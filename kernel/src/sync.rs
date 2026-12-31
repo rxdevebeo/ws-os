@@ -306,6 +306,24 @@ fn push_held(held: &[AtomicU16; MAX_HELD], depth: &AtomicUsize, c: usize) {
     depth.store(d + 1, Ordering::Relaxed);
 }
 
+/// Ядра, которым включить прерывания с последним замком: первый отпустили
+/// раньше взятых после него.
+static OWED: [AtomicBool; crate::smp::MAX_CPUS] = [const { AtomicBool::new(false) }; crate::smp::MAX_CPUS];
+
+/// Замок отпущен; `were` — были ли прерывания включены, когда его брали.
+/// Включаются они, только когда замков у этого ядра (`depth`) не осталось:
+/// обработчик, которому нужен ещё взятый, ждал бы сам себя.
+#[inline]
+fn give_interrupts(depth: &AtomicUsize, cpu: usize, were: bool) {
+    let last = depth.load(Ordering::Relaxed) == 0;
+    if were && !last {
+        OWED[cpu].store(true, Ordering::Relaxed);
+    } else if last && (were || OWED[cpu].load(Ordering::Relaxed)) {
+        OWED[cpu].store(false, Ordering::Relaxed);
+        interrupts::enable();
+    }
+}
+
 /// `c` — со стека удерживаемых (освобождать можно не по порядку).
 fn pop_held(held: &[AtomicU16; MAX_HELD], depth: &AtomicUsize, c: usize) {
     let d = depth.load(Ordering::Relaxed);
@@ -691,9 +709,10 @@ impl<T> DerefMut for IrqGuard<'_, T> {
 
 impl<T> Drop for IrqGuard<'_, T> {
     fn drop(&mut self) {
+        let mut cpu = 0;
         if self.class == NO_CLASS {
         } else if self.class & AP_FLAG != 0 {
-            let cpu = usize::from(crate::smp::cpu_now()).min(crate::smp::MAX_CPUS - 1);
+            cpu = usize::from(crate::smp::cpu_now()).min(crate::smp::MAX_CPUS - 1);
             pop_held(
                 &AP_HELD[cpu],
                 &AP_DEPTH[cpu],
@@ -704,8 +723,13 @@ impl<T> Drop for IrqGuard<'_, T> {
             note_release(usize::from(self.class), hold);
         }
         self.mutex.locked.store(false, Ordering::Release);
-        if self.interrupts_were_enabled {
-            interrupts::enable();
+        if self.class == NO_CLASS {
+            if self.interrupts_were_enabled {
+                interrupts::enable();
+            }
+        } else {
+            let depth = if self.class & AP_FLAG != 0 { &AP_DEPTH[cpu] } else { &DEPTH };
+            give_interrupts(depth, cpu, self.interrupts_were_enabled);
         }
     }
 }
@@ -827,7 +851,9 @@ impl<T> Drop for ReadGuard<'_, T> {
             pop_held(&AP_HELD[self.cpu], &AP_DEPTH[self.cpu], class);
         }
         self.lock.readers.fetch_sub(1, Ordering::Release);
-        if self.interrupts_were_enabled {
+        if self.class.is_some() {
+            give_interrupts(&AP_DEPTH[self.cpu], self.cpu, self.interrupts_were_enabled);
+        } else if self.interrupts_were_enabled {
             interrupts::enable();
         }
     }
