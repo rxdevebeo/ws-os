@@ -31,7 +31,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use task::Task;
 use wsos_manifest::json::Json;
 use wsos_manifest::{Manifest, needs, toml};
@@ -41,9 +41,14 @@ const MAX_CONNECTIONS: usize = 32;
 /// Машина на этом компьютере (`dev`, `dev test`) и сервер (`rights`, `deploy`).
 const SLOTS: usize = 2;
 
+/// Столько действует ссылка: она остаётся в окне терминала и его истории.
+const LINK_TTL: Duration = Duration::from_secs(600);
+
 struct State {
     /// Токен следующей ссылки.
     link: String,
+    /// Когда она напечатана ([`LINK_TTL`]).
+    printed: Instant,
     session: Option<String>,
     tasks: [Option<Task>; SLOTS],
 }
@@ -99,12 +104,12 @@ pub fn run(dir: &Path, port: Option<u16>) -> Result<(), String> {
         name,
         port,
         panel: panel::Panel::new(crate::console::config_file("wsos/servers")),
-        state: Mutex::new(State { link: word()?, session: None, tasks: [const { None }; SLOTS] }),
+        state: Mutex::new(State { link: word()?, printed: Instant::now(), session: None, tasks: [const { None }; SLOTS] }),
     });
     task::stop_with_me();
     say!("wsos ui: {}", ui.dir.display());
     say!("open {}", ui.link(&ui.state().link));
-    say!("The link works once. Ctrl+C stops the page and what it started.");
+    say!("The link works once, for 10 minutes. Ctrl+C stops the page and what it started.");
     let _ = std::io::stdout().flush();
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -452,9 +457,17 @@ impl Ui {
         if !same(&s.link, v.get("token").str().unwrap_or_default()) {
             return Err((401, "this link was used already: open the last link that wsos ui printed".into()));
         }
+        if s.printed.elapsed() >= LINK_TTL {
+            say!("wsos ui: the link expired. Open {}", self.link(&link));
+            let _ = std::io::stdout().flush();
+            s.link = link;
+            s.printed = Instant::now();
+            return Err((401, "this link expired: open the last link that wsos ui printed".into()));
+        }
         say!("wsos ui: opened. For another tab or browser (closes this one): {}", self.link(&link));
         let _ = std::io::stdout().flush();
         s.link = link;
+        s.printed = Instant::now();
         s.session = Some(session.clone());
         let mut j = Json::object();
         j.key("session").str(&session);

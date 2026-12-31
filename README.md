@@ -414,7 +414,7 @@ your computer:
 $WSOS/tools/wsos ui
 ```
 
-Open the link it prints; it works once. The page has the questions of
+Open the link it prints; it works once, for 10 minutes. The page has the questions of
 `wsos init`, a form for every key of `wsos.toml` with the file beside it, the
 rights of every program in plain words, and buttons for `wsos dev`, `wsos dev
 test` and `wsos deploy` with the equivalent command. `wsos.toml` stays the

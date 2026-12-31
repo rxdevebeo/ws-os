@@ -25,7 +25,7 @@ fn ui(name: &str) -> Ui {
     let dir = std::env::temp_dir().join(format!("wsos-ui-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let state = State { link: "first".into(), session: None, tasks: [const { None }; SLOTS] };
+    let state = State { link: "first".into(), printed: Instant::now(), session: None, tasks: [const { None }; SLOTS] };
     // Список серверов — свой, не настоящий.
     let panel = panel::Panel::new(Some(dir.join("config/servers")));
     let ui = Ui { dir, program: "wsos".into(), name: "wsos".into(), port: 1, panel, state: Mutex::new(state) };
@@ -37,6 +37,26 @@ fn quote(s: &str) -> String {
     let mut j = Json::default();
     j.str(s);
     j.end().trim_end().trim_end_matches('}').to_string()
+}
+
+#[test]
+fn an_old_link_opens_nothing_and_a_new_one_is_printed() {
+    let ui = ui("old-link");
+    let session = ui.state().session.clone();
+    let old = ui.state().link.clone();
+    let login = |token: &str| post(&ui, "/api/login", &format!("{{\"token\":\"{token}\"}}"));
+    let Some(before) = Instant::now().checked_sub(LINK_TTL) else { return };
+    ui.state().printed = before;
+    // Чужой токен ссылку не меняет.
+    assert_eq!(login("other").unwrap_err().0, 401);
+    assert_eq!(ui.state().link, old);
+    assert!(login(&old).unwrap_err().1.contains("expired"));
+    // Открытая страница работает дальше.
+    assert_eq!(ui.state().session, session);
+    let next = ui.state().link.clone();
+    assert_ne!(next, old);
+    login(&next).unwrap();
+    assert_ne!(ui.state().session, session);
 }
 
 #[test]

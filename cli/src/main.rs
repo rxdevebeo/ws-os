@@ -93,7 +93,8 @@ wsos — the WS-OS developer command
       the same steps in a browser on this computer, for the project in DIR
       (default .): the wizard of wsos init, a form for every key of wsos.toml
       with the file beside it, rights in plain words, wsos dev, dev test and
-      deploy. Prints a link that works once. Listens on 127.0.0.1 only;
+      deploy. Prints a link that works once, for 10 minutes. Listens
+      on 127.0.0.1 only;
       wsos.toml stays the source: comments and manual edits are kept.
       The Servers tab shows health, charts, programs, requests, logs, security,
       releases and /data of your servers over ssh and changes nothing there.

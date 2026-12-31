@@ -141,7 +141,7 @@ $WSOS/tools/wsos ui
 
 A page on your own computer with the questions of `init`, a form for every key
 of `wsos.toml`, the rights of each program in plain words, and buttons for `dev`,
-`dev test` and `deploy`. The printed link works once. `wsos.toml` stays the
+`dev test` and `deploy`. The printed link works once, for 10 minutes. `wsos.toml` stays the
 source: comments and manual edits are kept.
 
 The **Servers** tab shows [servers that already run](MONITORING.md#in-a-browser).
