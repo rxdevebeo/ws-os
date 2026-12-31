@@ -120,6 +120,12 @@ fn sources_are_not_sent() {
     let all = |_: &str| Entry::File;
     let secret = [
         "/index.php",
+        "/old.php5",
+        "/config.ini",
+        "/app.conf",
+        "/pyproject.toml",
+        "/compose.yml",
+        "/compose.yaml.bak",
         "/x/INDEX.PhP",
         "/db.php.bak",
         "/db.php~",

@@ -259,7 +259,7 @@ pub fn run(data: &[u8]) {
                     && !late
                     && outcome == Outcome::Failed
                     && consecutive_failures >= cfg.breaker.failures
-                    && fail_addrs.len() > 1
+                    && fail_addrs.len() >= crate::WITNESSES
                 {
                     assert!(
                         matches!(ctl.breaker(), BreakerState::Open { .. })

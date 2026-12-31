@@ -15,7 +15,7 @@ use bootloader_api::BootInfo;
 use bootloader_api::info::MemoryRegionKind;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use wsos_vmarea::buddy::{self, Buddy};
+use wsos_vmarea::buddy::{self, Buddy, Run};
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
@@ -1488,6 +1488,7 @@ pub fn init(boot_info: &'static BootInfo) {
 
     frames.index = 0;
     frames.next = frames.ranges[0].0;
+    frames.publish();
 }
 
 /// Сколько страниц ниже 1 МиБ отложено для старта ядер.
@@ -1638,11 +1639,19 @@ pub fn alloc_frames(count: u64) -> Option<u64> {
     if let Some(start) = advance(size, PAGE_SIZE) {
         return Some(start);
     }
-    let mut free = FREE.lock();
-    free.settle();
-    let start = free.buddy.take_run(&mut Physical, count);
-    free.publish();
-    start.map(|frame| frame * PAGE_SIZE)
+    // Поиск по всей памяти — частями: замок держит прерывания закрытыми.
+    let mut from = 0;
+    loop {
+        let mut free = FREE.lock();
+        free.settle();
+        let run = free.buddy.take_run_from(&mut Physical, count, from);
+        free.publish();
+        match run {
+            Run::Taken(frame) => return Some(frame * PAGE_SIZE),
+            Run::More(next) => from = next,
+            Run::None => return None,
+        }
+    }
 }
 
 /// `size` байт от курсора с адреса, кратного `align`.
@@ -1670,6 +1679,7 @@ fn advance(size: u64, align: u64) -> Option<u64> {
         }
         frames.index = i;
         frames.next = start + size;
+        frames.publish();
         start
     };
     for &(s, e) in &skipped[..nskip] {
@@ -1689,6 +1699,7 @@ pub fn free_frames(start: u64, count: u64) {
             && frames.ranges[frames.index].0 <= start
         {
             frames.next = start;
+            frames.publish();
             return;
         }
     }
@@ -1904,6 +1915,7 @@ impl FreeList {
     }
 
     fn publish(&self) {
+        BACK.store((self.len + self.buddy.len()) * PAGE_SIZE, Ordering::Relaxed);
         crate::metrics::FRAMES_FREE.set(self.len + self.buddy.len());
         crate::metrics::FRAMES_FREE_2M.set(self.buddy.blocks_of(HUGE_ORDER));
     }
@@ -2105,21 +2117,28 @@ impl Drop for FrameBatch {
 /// Память для программ, байт: (всего, свободно). «Всего» — вся доступная
 /// ядру память из карты загрузчика; «свободно» — ещё не выделенная курсором
 /// и освобождённые кадры (кучу ядра и кэш курсор уже выделил).
+///
+/// Без замков: спрашивают на каждую страницу программы и со всех ядер сразу.
 pub fn usage() -> (u64, u64) {
-    let frames = FRAMES.lock();
-    let total: u64 = frames.ranges[..frames.len].iter().map(|(s, e)| e - s).sum();
-    let mut free = 0;
-    if frames.index < frames.len {
-        free += frames.ranges[frames.index].1 - frames.next;
-        free += frames.ranges[frames.index + 1..frames.len]
-            .iter()
-            .map(|(s, e)| e - s)
-            .sum::<u64>();
+    let [total, ahead, back] = [&TOTAL, &AHEAD, &BACK].map(|n| n.load(Ordering::Relaxed));
+    (total, ahead + back)
+}
+
+/// Слагаемые [`usage`], байт: вся память, ещё не выделенная курсором
+/// ([`Frames::publish`]) и освобождённая ([`FreeList::publish`]).
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+static BACK: AtomicU64 = AtomicU64::new(0);
+
+impl Frames {
+    /// Диапазоны или курсор изменились.
+    fn publish(&self) {
+        let sum = |of: &[(u64, u64)]| of.iter().map(|(s, e)| e - s).sum::<u64>();
+        let ranges = &self.ranges[..self.len];
+        TOTAL.store(sum(ranges), Ordering::Relaxed);
+        let ahead = ranges.get(self.index).map_or(0, |r| r.1 - self.next + sum(&ranges[self.index + 1..]));
+        AHEAD.store(ahead, Ordering::Relaxed);
     }
-    drop(frames);
-    let list = FREE.lock();
-    free += (list.len + list.buddy.len()) * PAGE_SIZE;
-    (total, free)
 }
 
 /// Таблица страниц ядра, видимая через отображение физической памяти.

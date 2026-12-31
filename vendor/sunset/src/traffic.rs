@@ -105,8 +105,11 @@ enum RxState {
         dt: ChanData,
         /// read index of channel data. should transition to Idle once `idx==len`
         idx: usize,
-        /// length of channel data
+        /// WSOS: end index of channel data
         len: usize,
+        /// WSOS: length of the data: what the peer's window gets back. The
+        /// original gave back the end index, with the headers of the packet.
+        data: usize,
     },
 }
 
@@ -256,7 +259,7 @@ impl<'a> TrafIn<'a> {
     /// Returns `(channel, dt, length)`
     pub fn read_channel_ready(&self) -> Option<(ChanNum, ChanData, usize)> {
         match self.state {
-            RxState::InChannelData { chan, dt, idx, len } => {
+            RxState::InChannelData { chan, dt, idx, len, .. } => {
                 debug_assert!(len > idx);
                 let rem = len - idx;
                 Some((chan, dt, rem))
@@ -278,6 +281,7 @@ impl<'a> TrafIn<'a> {
                     dt: di.dt,
                     idx,
                     len: idx + di.len.get(),
+                    data: di.len.get(),
                 };
                 Ok((di.num, di.dt))
             }
@@ -294,7 +298,7 @@ impl<'a> TrafIn<'a> {
         buf: &mut [u8],
     ) -> (usize, Option<usize>) {
         match self.state {
-            RxState::InChannelData { chan: c, dt: e, ref mut idx, len }
+            RxState::InChannelData { chan: c, dt: e, ref mut idx, len, data }
                 if (c, e) == (chan, dt) =>
             {
                 debug_assert!(len > *idx);
@@ -305,7 +309,7 @@ impl<'a> TrafIn<'a> {
                 if *idx == len {
                     // all done.
                     self.state = RxState::Idle;
-                    (wlen, Some(len))
+                    (wlen, Some(data))
                 } else {
                     (wlen, None)
                 }
@@ -321,7 +325,7 @@ impl<'a> TrafIn<'a> {
         buf: &mut [u8],
     ) -> (usize, Option<usize>, ChanData) {
         match self.state {
-            RxState::InChannelData { chan: c, dt, ref mut idx, len }
+            RxState::InChannelData { chan: c, dt, ref mut idx, len, data }
                 if c == chan =>
             {
                 debug_assert!(len > *idx);
@@ -333,7 +337,7 @@ impl<'a> TrafIn<'a> {
                 if *idx == len {
                     // all done.
                     self.state = RxState::Idle;
-                    (wlen, Some(len), dt)
+                    (wlen, Some(data), dt)
                 } else {
                     (wlen, None, dt)
                 }
@@ -345,9 +349,9 @@ impl<'a> TrafIn<'a> {
     /// Returns the length of data discarded
     pub fn discard_read_channel(&mut self, chan: ChanNum) -> usize {
         match self.state {
-            RxState::InChannelData { chan: c, len, .. } if c == chan => {
+            RxState::InChannelData { chan: c, data, .. } if c == chan => {
                 self.state = RxState::Idle;
-                len
+                data
             }
             _ => 0,
         }

@@ -227,7 +227,11 @@ impl IntelNic {
         if bar == 0 {
             return Err("Intel NIC: BAR0 is not assigned");
         }
-        let mmio = memory::map_mmio(bar, size.max(0x20000));
+        // Регистры занимают 128 КиБ: дальше меньшего BAR — уже чужие.
+        if size < 0x20000 {
+            return Err("Intel NIC: BAR0 is too small");
+        }
+        let mmio = memory::map_mmio(bar, size);
         let rx_ring = memory::alloc_frames(RING_PAGES).ok_or("no DMA memory for the RX ring")?;
         let tx_ring = memory::alloc_frames(RING_PAGES).ok_or("no DMA memory for the TX ring")?;
         let (rx_regs, tx_regs) = if family == Family::Igb {

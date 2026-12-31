@@ -793,6 +793,7 @@ pub async fn copy(
             return Ok(0);
         }
         let n = append(out, out_off, &data[..n]).await? as u64;
+        source.audit_secret_read(&t.proc, n as usize);
         files::advance(t, &source, in_ptr, in_off, n)?;
         if let Some(o) = out_off {
             files::advance(t, out, out_ptr, Some(o), n)?;

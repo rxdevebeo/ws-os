@@ -49,6 +49,26 @@ mod blk {
         pub disk: Device,
     }
 
+    /// Как в ядре: остановка машины в срок ответа не входит.
+    #[derive(Default)]
+    pub struct Pauses {
+        seen: u64,
+        resumed: u64,
+    }
+
+    impl Pauses {
+        pub fn look(&mut self, now: u64) {
+            if now.saturating_sub(self.seen) > 5_000_000 {
+                self.resumed = now;
+            }
+            self.seen = now;
+        }
+
+        pub fn waited(&self, now: u64, since: u64) -> u64 {
+            now.saturating_sub(since.max(self.resumed))
+        }
+    }
+
     fn busy_pause(_: u32) -> u64 {
         1000
     }

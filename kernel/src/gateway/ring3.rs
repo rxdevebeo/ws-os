@@ -1857,10 +1857,6 @@ fn tunnel(proc: &Process, client: &Arc<Client>, socket: &Socket, up: u64) -> i64
     let Some((lease, from, early)) = socket.take_client() else {
         return -EBADF;
     };
-    // Клиент уже прислал начало туннеля, а процесс его не прочитал.
-    if !early.is_empty() && end.write(&early) != Ok(early.len()) {
-        return -EIO;
-    }
     end.settle();
     // Молчание туннеля считает он сам: `finish` перед ним отметил соединение
     // простаивающим, и `watch` вытеснил бы живой WebSocket.
@@ -1875,10 +1871,12 @@ fn tunnel(proc: &Process, client: &Arc<Client>, socket: &Socket, up: u64) -> i64
                 s.touch()
             }
         };
+        // `early` — начало туннеля, которое клиент уже прислал, а процесс не
+        // прочитал.
         if let Some(handle) = tcp {
-            pipe::tunnel(handle, &end, idle_us, evicted, touch).await;
+            pipe::tunnel(handle, &end, &early, idle_us, evicted, touch).await;
         } else if let Some(from) = &from {
-            pipe::tunnel_pipes(from, &end, idle_us, evicted, touch).await;
+            pipe::tunnel_pipes(from, &end, &early, idle_us, evicted, touch).await;
             from.shutdown_write();
         }
         drop((end, from));

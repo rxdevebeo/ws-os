@@ -149,6 +149,9 @@ pub struct Header {
     pub revoked: [Option<[u8; 32]>; REVOKED_MAX],
 }
 
+/// Наибольший номер записи заголовка, которому верят ([`Header::decode`]).
+pub const SEQ_MAX: u32 = u32::MAX / 2;
+
 /// Сколько отозванных ключей помнит заголовок. Больше — значит, пора
 /// переустановить образ с новыми ключами.
 pub const REVOKED_MAX: usize = 4;
@@ -260,6 +263,13 @@ impl Header {
                 });
             }
         }
+        // Номер растёт на единицу за запись. Такого большого у настоящего
+        // заголовка не бывает, а следующая запись обнулила бы его, и новее
+        // стала бы прежняя копия.
+        let seq = u32::from_le_bytes(b[12..16].try_into().ok()?);
+        if seq > SEQ_MAX {
+            return None;
+        }
         let mut revoked = [None; REVOKED_MAX];
         for (i, r) in revoked.iter_mut().enumerate() {
             let k: [u8; 32] = b[REVOKED_AT + i * 32..REVOKED_AT + (i + 1) * 32]
@@ -270,7 +280,7 @@ impl Header {
         Some(Header {
             revoked,
             bases,
-            seq: u32::from_le_bytes(b[12..16].try_into().ok()?),
+            seq,
             active: slot_of(b[16]),
             trial: slot_of(b[17]),
             trial_boots: b[18],

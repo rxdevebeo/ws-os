@@ -266,14 +266,17 @@ pub fn key(
     stale_on_error: u32,
 ) -> Option<Ask> {
     let seed = CACHE.get().as_ref()?.seed;
-    // `Range` — мимо кэша: ответ 206 хранить нельзя, а пометка «мимо
-    // кэша» по его итогу задела бы обычные запросы к тому же адресу.
+    // `Range`, `If-Match` и `If-Unmodified-Since` — мимо кэша: ответы 206 и 412
+    // хранить нельзя, а пометка «мимо кэша» по их итогу задела бы обычные
+    // запросы к тому же адресу.
     let accepted = accepted(request.fields(head));
     if !matches!(request.method, Method::Get | Method::Head)
         || accepted.is_none()
         || request.body != Body::None
         || request.header(head, b"authorization").is_some()
-        || request.header(head, b"range").is_some()
+        || [&b"range"[..], b"if-match", b"if-unmodified-since"]
+            .iter()
+            .any(|name| request.header(head, name).is_some())
     {
         count(Metric::CacheBypass);
         return None;
@@ -402,6 +405,12 @@ impl wsos_gateway::Fill for FillGuard {
         // 304 — ответ на условный запрос клиента (If-None-Match): адрес сам
         // по себе может быть кэшируемым, просто этот ответ не хранится.
         if response.status == 304 {
+            return None;
+        }
+        // 406 — ответ на `Accept*` этого клиента: другому тот же адрес отдаст
+        // страницу. Ждущие отпускаются сразу, без пометки.
+        if response.status == 406 {
+            self.leave(false);
             return None;
         }
         // Вместо тела — путь к файлу, и права клиента проверила программа:

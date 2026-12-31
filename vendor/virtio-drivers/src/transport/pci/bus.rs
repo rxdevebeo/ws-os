@@ -225,6 +225,14 @@ impl<C: ConfigurationAccess> PciRoot<C> {
         if bar_index >= 6 {
             return Err(PciError::InvalidBarType);
         }
+        let bar_orig = self
+            .configuration_access
+            .read_word(device_function, BAR0_OFFSET + 4 * bar_index);
+        // WSOS: checked before anything is written: the original refused the last BAR as 64-bit
+        // after it had switched the decoding off and overwritten the address.
+        if bar_orig & 0b111 == 0b100 && bar_index >= 5 {
+            return Err(PciError::InvalidBarType);
+        }
         // Disable address decoding while sizing the BAR.
         let (_status, command_orig) = self.get_status_command(device_function);
         let command_disable_decode = command_orig & !(Command::IO_SPACE | Command::MEMORY_SPACE);
@@ -232,9 +240,6 @@ impl<C: ConfigurationAccess> PciRoot<C> {
             self.set_command(device_function, command_disable_decode);
         }
 
-        let bar_orig = self
-            .configuration_access
-            .read_word(device_function, BAR0_OFFSET + 4 * bar_index);
         let io_space = bar_orig & 0x00000001 == 0x00000001;
 
         // Get the size of the BAR.
@@ -250,9 +255,6 @@ impl<C: ConfigurationAccess> PciRoot<C> {
 
         // Read the upper 32 bits of 64-bit memory BARs.
         let (address_top, size_top) = if bar_orig & 0b111 == 0b100 {
-            if bar_index >= 5 {
-                return Err(PciError::InvalidBarType);
-            }
             let bar_top_orig = self
                 .configuration_access
                 .read_word(device_function, BAR0_OFFSET + 4 * (bar_index + 1));

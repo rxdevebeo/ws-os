@@ -423,7 +423,7 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
         image::section(file, image::CHAIN_SECTION).ok_or("the kernel of the release cannot be started by this one")?;
     let marker = usize::try_from(marker_at)
         .ok()
-        .filter(|m| marker_len as usize >= size_of::<Marker>() && m + size_of::<Marker>() <= plan.pages.len() * PAGE_SIZE as usize)
+        .filter(|m| marker_len as usize >= size_of::<Marker>() && m.checked_add(size_of::<Marker>()).is_some_and(|end| end <= plan.pages.len() * PAGE_SIZE as usize))
         .ok_or("bad .wsos-chain section")?;
 
     // Ключи, вшитые в ядро образа: консоль должна остаться прежней. Заданные

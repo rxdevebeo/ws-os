@@ -428,7 +428,7 @@ impl OpenFile {
         }
     }
 
-    fn audit_secret_read(&self, proc: &super::Process, bytes: usize) {
+    pub fn audit_secret_read(&self, proc: &super::Process, bytes: usize) {
         if bytes != 0
             && let FileKind::Data(Data::Secret(s)) = &self.kind
             && !s.read_reported.swap(true, Ordering::Relaxed)
