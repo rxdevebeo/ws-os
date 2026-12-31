@@ -8,6 +8,8 @@
 //!   завершающая `\n` отбрасывается), `secret del`; хранятся в служебном
 //!   файле тома `.wsos/vault` под ChaCha20-Poly1305, ключ — от секрета
 //!   развёртывания `vault/key`. Без тома — до перезагрузки.
+//! - Имя, которое объявил только записанный выпуск, `secret set` тоже берёт:
+//!   `release live` ждёт значений и без них отказывает.
 //! - Новый образ, поменявший значение сам, побеждает значение с консоли;
 //!   новая метка `rules_reset` отбрасывает все значения с консоли.
 //! - Файл `/run/secrets/ИМЯ` читается заново при каждом открытии: новое
@@ -21,6 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use wsos_manifest::commands::Code;
 use wsos_vault::{Entry, MAX_ENTRIES, MAX_VALUE};
 
 pub const FILE: &str = "vault";
@@ -432,12 +435,24 @@ pub async fn save() -> &'static str {
 
 /// `secret set ПРОГРАММА ИМЯ` со значением из stdin.
 pub async fn set(program: &str, name: &str, mut value: Vec<u8>) -> Result<String, String> {
-    if !declared(program, name) {
-        // Отказ — тоже значение секрета в куче (проход 3, L2).
-        wsos_vault::Zeroize::zeroize(&mut value);
-        return Err(alloc::format!(
-            "{program} does not declare secret {name} in the manifest (secrets = [...])"
-        ));
+    let now_declared = declared(program, name);
+    if !now_declared {
+        let (p, n) = (String::from(program), String::from(name));
+        // Чтение выпуска доходит до конца и без сеанса: память за ним вернёт оно.
+        let next = crate::executor::detached(async move { crate::release::awaits_secret(&p, &n).await }).await;
+        if !matches!(next, Ok(true)) {
+            // Отказ — тоже значение секрета в куче (проход 3, L2).
+            wsos_vault::Zeroize::zeroize(&mut value);
+            let stored = match next {
+                Err(e) if e.code != Code::NoTrial && e.code != Code::NoRelease => {
+                    alloc::format!("; the stored release was not looked at: {e}")
+                }
+                _ => String::new(),
+            };
+            return Err(alloc::format!(
+                "{program} does not declare secret {name} in the manifest (secrets = [...]){stored}"
+            ));
+        }
     }
     // Одна завершающая строка от echo или редактора.
     if value.ends_with(b"\r\n") {
@@ -467,7 +482,14 @@ pub async fn set(program: &str, name: &str, mut value: Vec<u8>) -> Result<String
         if others >= MAX_ENTRIES {
             return Err(String::from("too many console values (64)"));
         }
-        remember(&st.entries, program);
+        if now_declared {
+            remember(&st.entries, program);
+        } else if let Some((_, before)) = BEFORE.lock().iter_mut().find(|(p, _)| p == program) {
+            // Перезапуск нынешнего выпуска этого значения не проверяет и не
+            // отменяет.
+            before.retain(|e| e.name != name);
+            before.push(entry.clone());
+        }
         st.entries
             .retain(|e| !(e.program == program && e.name == name));
         st.entries.push(entry);
@@ -481,6 +503,11 @@ pub async fn set(program: &str, name: &str, mut value: Vec<u8>) -> Result<String
         "{program}/{name}: set from the console ({len} bytes)"
     );
     let saved = save().await;
+    if !now_declared {
+        return Ok(alloc::format!(
+            "{program}/{name}: {len} bytes\n{saved}\nfor the stored release: ssh HOST release live\n"
+        ));
+    }
     Ok(alloc::format!(
         "{program}/{name}: {len} bytes\n{saved}\n/run/secrets/{name} has it now; variables: after restart {program}\n(if its first restarted instance does not get ready, the console values of {program} go back to those before)\n"
     ))

@@ -238,6 +238,20 @@ if part first; then
     [[ $(drivers) == "$clean" ]] || fail "PCR 2 без драйвера: $(drivers), а был $clean"
     [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
     echo "ok   чужой драйвер UEFI: машина заперта; без него ключ открылся сам"
+    # Секрет, который объявил только новый выпуск: без значения подмены нет.
+    sed 's/^secrets = \["token"\]/secrets = ["token", "late"]/; s/TOKEN=token/TOKEN=late/' "$MANIFEST" >"$work/late.toml"
+    wsos_bundle "$work/late.img" --rootfs "$ROOTFS" --manifest "$work/late.toml" >/dev/null
+    ssh-keygen -q -Y sign -f "$keys/release" -n wsos-release "$work/late.img" </dev/null
+    out=$(send_release late) || fail "release set late: $out"
+    out=$(console release live) && fail "выпуск включён без нового секрета: $out"
+    grep -q "secrets without a value (app: late)" <<<"$out" || fail "release live: $out"
+    out=$(run_ssh secret set app late <<<"four") || fail "secret set для записанного выпуска: $out"
+    grep -q "for the stored release" <<<"$out" || fail "secret set для записанного выпуска: $out"
+    out=$(console release live) || fail "release live: $out"
+    wait_log "token: 4 bytes" 30 || fail "программа без нового секрета: $(shown)"
+    out=$(console release rollback) || fail "release rollback: $out"
+    out=$(console secret del app late) || fail "secret del: $out"
+    echo "ok   новый секрет передан до release live: перезагрузка не нужна"
 fi
 
 if part release; then

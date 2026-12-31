@@ -410,8 +410,9 @@ pub async fn apply_held(
     }
     let staged = crate::release::stage().await?;
     let next = staged.manifest;
-    // Секретов, появившихся в новом манифесте, `secret set` ещё не примет.
-    // Проверка — до файлов поколения: отказ не оставляет их в дереве.
+    // Секреты, появившиеся в новом манифесте, `secret set` уже принимает:
+    // программы без них ждали бы, а запросы — их. Проверка — до файлов
+    // поколения: отказ не оставляет их в дереве.
     if let Some(next) = &next {
         crate::vault::prepare(next.manifest);
         let awaited = next.manifest.processes().find_map(|p| {
@@ -421,7 +422,7 @@ pub async fn apply_held(
         if let Some(what) = awaited {
             staged.free();
             return Err(Code::NeedsReboot.with(alloc::format!(
-                "secrets without a value ({what}): apply with a reboot, the programs wait for secret set"
+                "secrets without a value ({what}): ssh HOST secret set PROGRAM NAME < FILE, then ssh HOST release live; or apply with a reboot, the programs wait for secret set"
             )));
         }
     }

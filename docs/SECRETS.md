@@ -55,7 +55,8 @@ ssh HOST secret set app db_password < password.txt
   variable from `secret_env` changes after `ssh HOST restart app`.
 - Other programs get "no such file" and the attempt is recorded.
 - A program with `secret_env` waits until the values are there, so send them right
-  after the first deployment.
+  after the first deployment. Later a new secret can be sent
+  [before its release starts](DEPLOY.md#a-new-secret).
 - One line break at the end is cut off.
 - A secret of several programs is set for each of them.
 - `ssh HOST secrets` shows names, sources and lengths, never values. Nothing in

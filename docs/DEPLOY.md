@@ -40,7 +40,7 @@ fails, the previous version stays.
 | Live | Only through a reboot |
 | --- | --- |
 | Code, commands, profiles, `env`, `outbound`, budgets, `instances`, jobs | The base: another version of the runtime or its libraries |
-| Secrets that already have a value | A new secret in the manifest that has no value yet: reboot, then `secret set` |
+| Secrets; for a new one [send the value first](#a-new-secret) | A release that itself needs a reboot: `secret set` for a new secret comes after it |
 | New and removed programs, a new public port | The TLS terminator and `tls_port`; a removed public port |
 | Sites, locations, certificates of new sites | The first site appears or the last one disappears |
 | Limits of the gateway, `ssh_allow`, `trusted_proxies`, signals | `volume`, network, `ntp`, `log_mib`, `access_log_mib`, `cache_mib`, `audit`, `rules_reset`, the first `files` or `db` |
@@ -62,6 +62,21 @@ way back is instant. So:
   changed `before` job, one with files from `/app`, or another `data_format`;
 - such a program starts only after the old one has ended. If the old one does not end
   within 10 seconds after `SIGKILL`, the release is cancelled.
+
+### A new secret
+
+A name that only the new manifest has gets its value while the release is stored and
+not yet running:
+
+```bash
+wsos deploy HOST --no-reboot
+ssh HOST secret set app stripe_key < key.txt
+ssh HOST release live
+```
+
+On a machine with a TPM `--live` without the value is refused and names the missing
+secret. The release stays stored: send the value, then `ssh HOST release live`. On
+other machines the program starts without it.
 
 ## Trial, confirmation, rollback
 

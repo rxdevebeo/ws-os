@@ -16,6 +16,8 @@
 #     трогает; изменилась — прежняя останавливается до новой, запросы ждут;
 #     терминатор TLS из прежнего выпуска остаётся, и его конца не ждут;
 #   - то, что читается только при загрузке, — отказ с причинами;
+#   - секрет, которого в работающем манифесте нет: значение принимается, пока
+#     выпуск записан и не включён, и программа стартует уже с ним;
 #   - после подтверждения и перезагрузки — тот же новый манифест.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -80,6 +82,7 @@ Bun.serve({
       return Response.json({
         app: process.env.APP, greeting: process.env.GREETING,
         token: token ? createHash("sha256").update(token).digest("hex").slice(0, 8) : null,
+        late: process.env.LATE?.length ?? 0,
         ticks: existsSync("/data/ticks") ? readFileSync("/data/ticks", "utf8").length : 0,
       });
     }
@@ -176,6 +179,7 @@ EOF
 sed 's/GREETING=two"/GREETING=three", "BROKEN=1"/' "$work/b.toml" >"$work/broken.toml"
 python3 -c 'import re,sys; print(re.sub(r"(command = \[\")/bin/bun", r"\1/bin/no-such-program", sys.stdin.read(), count=1))' <"$work/b.toml" >"$work/absent.toml"
 sed 's/^listen = \["7000"\]/&\nenv = ["KV=2"]/' "$work/b.toml" >"$work/kv.toml"
+sed 's/^secrets = \["token"\]/secrets = ["token", "late"]/; s/^secret_env = \["TOKEN=token"\]/secret_env = ["TOKEN=token", "LATE=late"]/' "$work/b.toml" >"$work/late.toml"
 sed 's/^volume = true$/volume = true\ncache_mib = 3\nlog_mib = 5/' "$work/b.toml" >"$work/boot.toml"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
 
@@ -348,6 +352,20 @@ grep -q "applies only with a reboot.*cache_mib changed; log_mib changed" <<<"$ou
 console release cancel </dev/null >/dev/null || true
 old_manifest "после отказа"
 echo "ok   настройки загрузки: отказ с причинами"
+
+out=$(console secret set web late <<<"late-value") && fail "секрет без объявления принят: $out"
+grep -q "web does not declare secret late in the manifest" <<<"$out" && ! grep -q "stored release" <<<"$out" || fail "секрет без объявления: $out"
+out=$(deploy late --no-reboot) || fail "deploy late --no-reboot: $out"
+out=$(console secret set web other <<<"x") && fail "секрет, которого нет и в записанном выпуске, принят: $out"
+out=$(console secret set web late <<<"late-value") || fail "секрет записанного выпуска: $out"
+grep -q "for the stored release: ssh HOST release live" <<<"$out" || fail "секрет записанного выпуска: $out"
+old_manifest "пока новый секрет ждёт выпуска"
+out=$(console release live </dev/null) || fail "release live: $out"
+new_manifest "после выпуска с новым секретом"
+[[ $(info late) == 10 ]] || fail "программа запущена без нового секрета: $(get /info)"
+out=$(console release rollback </dev/null) || fail "rollback late: $out"
+old_manifest "после отката выпуска с новым секретом"
+echo "ok   новый секрет передан до release live, перезагрузка не нужна"
 
 out=$(deploy b --live) || fail "второй раз b: $out"
 console release confirm </dev/null >/dev/null || fail "release confirm"

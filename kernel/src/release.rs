@@ -1531,6 +1531,24 @@ pub async fn stage() -> Result<Staged, Refusal> {
     }
 }
 
+/// Объявляет ли секрет `name` программы `program` записанный выпуск, который
+/// ещё не работает: значение передают до `release live`. Его манифест готов
+/// стать следующим — с ним открыто и хранилище секретов.
+pub async fn awaits_secret(program: &str, name: &str) -> Result<bool, Refusal> {
+    let _turn = begin()?;
+    let staged = stage().await?;
+    let next = staged.manifest.map(|p| p.manifest);
+    staged.free();
+    let found = next.filter(|m| {
+        let mut processes = m.processes();
+        processes.any(|p| p.name == program && p.secrets.iter().any(|s| s == name))
+    });
+    if let Some(m) = found {
+        crate::vault::prepare(m);
+    }
+    Ok(found.is_some())
+}
+
 /// Манифест записанного выпуска, если он не тот, что в работе: разобран и
 /// применим на ходу. Иначе — отказ с причинами.
 fn next_manifest(text: Option<&[u8]>) -> Result<Option<crate::apps::Parsed>, Refusal> {
