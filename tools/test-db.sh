@@ -320,6 +320,15 @@ part_cache() {
     echo "ok   кэш в свободной памяти: $((held >> 20)) МиБ, второе чтение — $again страниц с диска; программе отдано $(((held - kept) >> 20)) МиБ"
 }
 
+disk_ready() { # disk_ready ЛОГ — диск nbd-power отвечает
+    local i
+    for ((i = 0; i < 300; i++)); do
+        tools/nbd-power.py ctl $((nbd + 1)) stats >/dev/null 2>&1 && return
+        sleep .1
+    done
+    fail "nbd-power: $(tail -n1 "$1")"
+}
+
 # Места на диске меньше, чем снимку выгрузки и новому файлу вместе.
 part_cut() {
     local big=$cut_file more=$((cut_disk - cut_file + 120))
@@ -496,7 +505,7 @@ part_power() {
         stop
         tools/nbd-power.py "$disk" "$nbd" $((nbd + 1)) >"$work/power.log" 2>&1 &
         power=$!
-        sleep 1
+        disk_ready "$work/power.log"
         FILES_DISK=nbd:127.0.0.1:$nbd boot
         acked=$(tail -1 "$work/acked")
         moves &
@@ -543,7 +552,7 @@ part_lose() {
     stop
     tools/nbd-power.py "$disk" "$nbd" $((nbd + 1)) >"$work/lose.log" 2>&1 &
     power=$!
-    sleep 1
+    disk_ready "$work/lose.log"
     FILES_DISK=nbd:127.0.0.1:$nbd boot
     out=$(get "/lost?op=init") || fail "/lost: $out"
     tools/nbd-power.py ctl $((nbd + 1)) lose 4096 2048 >/dev/null

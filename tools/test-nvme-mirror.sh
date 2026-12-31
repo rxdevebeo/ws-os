@@ -236,7 +236,8 @@ stop
 # Решение владельца не записалось: записи по-прежнему ждут его, повтор удаётся.
 python3 -I tools/nbd-faults.py $((host_port + 30)) "$work/a-stale.img" "$work/a-stale.faults" >"$work/nbd.log" 2>&1 &
 nbd=$!
-sleep 1
+for _ in {1..300}; do grep -q "nbd-faults: ready" "$work/nbd.log" && break; sleep .1; done
+grep -q "nbd-faults: ready" "$work/nbd.log" || { echo "FAIL nvme-mirror: nbd-faults: $(tail -n1 "$work/nbd.log")" >&2; exit 1; }
 boot fork WSOS-A=nbd://127.0.0.1:$((host_port + 30))
 marker 'mirror check: refused 5'
 echo write >"$work/a-stale.faults"

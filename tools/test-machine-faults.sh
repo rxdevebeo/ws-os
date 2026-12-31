@@ -149,8 +149,14 @@ incoming=$((port + 50))
 new_log=out/test-machine-faults.moved.log
 HOST_PORT=$to_port QMP_PORT=$((to_port + 4)) IMG=$img tools/qemu.sh -incoming "tcp:127.0.0.1:$incoming" </dev/null >"$new_log" 2>&1 &
 moved=$!
-sleep 2
-kill -0 $moved 2>/dev/null || fail "вторая машина не запустилась: $(tail -3 "$new_log")"
+# Порт — по списку слушающих: пробное соединение QEMU принял бы за миграцию.
+listening=$(printf ':%04X 00000000:0000 0A' "$incoming")
+for ((i = 0; i < 300; i++)); do
+    grep -q "$listening" /proc/net/tcp && break
+    kill -0 $moved 2>/dev/null || fail "вторая машина не запустилась: $(tail -3 "$new_log")"
+    sleep 0.1
+done
+((i < 300)) || fail "вторая машина не ждёт миграции: $(tail -3 "$new_log")"
 qmp migrate-set-parameters '{"max-bandwidth": 2000000000, "downtime-limit": 500}' >/dev/null || fail "параметры миграции"
 qmp migrate "{\"uri\": \"tcp:127.0.0.1:$incoming\"}" >/dev/null || fail "миграция не началась"
 for ((i = 0; i < 180; i++)); do

@@ -65,6 +65,8 @@ for d in data db rel; do
     disks+=($!)
     declare "$d"=nbd://127.0.0.1:$port
     port=$((port + 1))
+    for _ in {1..300}; do grep -q "nbd-faults: ready" "$work/nbd-$d.log" && break; sleep .1; done
+    grep -q "nbd-faults: ready" "$work/nbd-$d.log" || { echo "FAIL save-faults: nbd-faults: $(tail -n1 "$work/nbd-$d.log")" >&2; exit 1; }
 done
 break_disk() { echo write >"$work/$1.faults"; }
 fix_disk() { rm -f "$work/$1.faults"; }

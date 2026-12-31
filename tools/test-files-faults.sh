@@ -65,7 +65,8 @@ import() { # import АРХИВ — files import
 boot() {
     python3 -I tools/nbd-power.py "$work/files.img" "$nbd_port" $((nbd_port + 1)) >"$work/nbd.log" 2>&1 &
     nbd=$!
-    sleep 1
+    for ((i = 0; i < 300; i++)); do ctl stats >/dev/null 2>&1 && break; sleep .1; done
+    ((i < 300)) || fail "nbd-power: $(tail -n1 "$work/nbd.log")"
     start_server files-faults "$img"
     trap cleanup EXIT
     for ((i = 0; i < 180; i++)); do
