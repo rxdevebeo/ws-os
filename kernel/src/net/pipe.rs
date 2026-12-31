@@ -1199,6 +1199,26 @@ pub fn register_acceptor(port: u16, generation: u32, waker: &Waker) {
     }
 }
 
+/// Дописывает программе `early` — байты клиента, прочитанные до туннеля, — с
+/// места `told`, сколько войдёт: их бывает больше, чем свободно в канале.
+/// `Err` — программа ушла.
+fn push_early(up: &End, early: &[u8], told: &mut usize) -> Result<usize, ()> {
+    let from = *told;
+    while *told < early.len() {
+        let rest = &early[*told..];
+        let room = up.room_for(rest.len()).min(rest.len());
+        if room == 0 {
+            return if up.state().hangup { Err(()) } else { Ok(*told - from) };
+        }
+        if !matches!(up.write(&rest[..room]), Ok(n) if n == room) {
+            up.reset();
+            return Err(());
+        }
+        *told += room;
+    }
+    Ok(*told - from)
+}
+
 /// Туннель байтов между клиентом (TCP) и программой (WebSocket после `101`):
 /// до закрытия одной из сторон, `idle_us` без единого байта или вытеснения.
 /// `evicted(waker)` — туннель вытеснен (тогда — конец), иначе запомнить
@@ -1206,11 +1226,13 @@ pub fn register_acceptor(port: u16, generation: u32, waker: &Waker) {
 pub async fn tunnel(
     client: smoltcp::iface::SocketHandle,
     up: &End,
+    early: &[u8],
     idle_us: u64,
     evicted: impl Fn(&Waker) -> bool,
     moved_now: impl Fn(),
 ) -> u64 {
     use smoltcp::socket::tcp;
+    let mut told = 0;
     let mut moved = 0u64;
     let mut last = crate::time::uptime_us();
     loop {
@@ -1262,7 +1284,14 @@ pub async fn tunnel(
                     }
                 }
                 // Клиент → программа.
+                match push_early(up, early, &mut told) {
+                    Ok(n) => progress += n,
+                    Err(()) => done = true,
+                }
                 loop {
+                    if told < early.len() {
+                        break;
+                    }
                     let (avail, open) =
                         super::tcp::with_socket(client, |c| (c.recv_queue(), c.may_recv()));
                     let room = up.room_for(avail);
@@ -1451,10 +1480,12 @@ pub fn peer_gone_now(end: &End) -> bool {
 pub async fn tunnel_pipes(
     client: &End,
     up: &End,
+    early: &[u8],
     idle_us: u64,
     evicted: impl Fn(&Waker) -> bool,
     moved_now: impl Fn(),
 ) -> u64 {
+    let mut told = 0;
     let mut moved = 0u64;
     let mut last = crate::time::uptime_us();
     loop {
@@ -1470,8 +1501,15 @@ pub async fn tunnel_pipes(
             loop {
                 let mut progress = 0usize;
                 let mut done = false;
-                for (from, to) in [(up, client), (client, up)] {
+                match push_early(up, early, &mut told) {
+                    Ok(n) => progress += n,
+                    Err(()) => done = true,
+                }
+                for (from, to, ready) in [(up, client, true), (client, up, told == early.len())] {
                     loop {
+                        if !ready {
+                            break;
+                        }
                         let room = to.room_for(from.queued());
                         if room == 0 {
                             if to.state().hangup {
