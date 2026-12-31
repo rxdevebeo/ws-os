@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -97,6 +98,19 @@ static void race(int fd, int seconds) {
     CHECK(!pthread_join(one, 0) && !pthread_join(two, 0));
     CHECK(!fsync(fd));
     printf("race: %ld truncations\n", n);
+}
+
+/* Начало файла from — в to через канал. */
+static void piped(int from, int to, long size) {
+    int ends[2];
+    CHECK(!pipe(ends));
+    for (long at = 0; at < size;) {
+        ssize_t n = pread(from, buf, 65536, at);
+        CHECK(n > 0 && write(ends[1], buf, n) == n);
+        at += n;
+        for (ssize_t m; n > 0; n -= m) CHECK((m = splice(ends[0], 0, to, 0, n, 0)) > 0);
+    }
+    CHECK(!close(ends[0]) && !close(ends[1]));
 }
 
 static void timed(const char *what, int r, long t) {
@@ -187,6 +201,17 @@ int main(int argc, char **argv) {
         long from = 0;
         while (from < part) CHECK(copy_file_range(small, &from, fd, 0, part - from, 0) > 0);
         same(fd, 0, part, r + 9);
+        /* И sendfile, и splice из канала: рядом с целым файлом part не помещается. */
+        for (int pipes = 0; pipes < 2; pipes++) {
+            CHECK(!ftruncate(fd, 0));
+            fill(fd, size, r + 10);
+            CHECK(!fsync(fd) && !close(fd) && !unlink(a));
+            fd = open(a, O_RDWR | O_CREAT | O_EXCL, 0600);
+            CHECK(fd >= 0);
+            if (pipes) piped(small, fd, part);
+            else for (off_t at = 0; at < part;) CHECK(sendfile(fd, small, &at, part - at) > 0);
+            same(fd, 0, part, r + 9);
+        }
         CHECK(!close(small) && !unlink(b) && !ftruncate(fd, 0));
     }
     stop = 1;
