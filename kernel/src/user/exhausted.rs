@@ -88,6 +88,13 @@ pub fn memory(p: &Process, used: u64, limit: u64, len: u64) {
     used_up(p, "memory_mib", &asked, "ENOMEM");
 }
 
+/// Память кончилась при обращении к ней: отказать нечему, процесс убит.
+pub fn killed(p: &Process, used: u64, limit: u64) {
+    if p.policy.data.is_some() {
+        used_up(p, "memory_mib", &format!("{} of {} MiB", used / 256, limit / 256), "SIGKILL");
+    }
+}
+
 /// Куча ядра: последняя запись на процесс, которая не поместилась.
 fn heap(p: &Process, code: &str) {
     let Some(why) = p.heap.take_refused() else {

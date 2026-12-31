@@ -1640,6 +1640,8 @@ fn out_of_memory(t: &Thread, error: u64, cr2: u64) {
     // память: назвать его, как при отказе записи.
     if limit == 0 || used < limit {
         exhausted::explain(proc, 0, exhausted::ENOSPC);
+    } else {
+        exhausted::killed(proc, used, limit);
     }
     metrics::USER_OOM_KILLS.inc();
     proc.kill();

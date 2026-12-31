@@ -143,11 +143,20 @@ impl HeapBudget {
     /// Записывает `bytes` на процесс, если не превышен ни его предел, ни
     /// запас кучи ядра. `None` — отказ (вызов отвечает ENOBUFS/ENOMEM/EAGAIN).
     pub fn charge(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
-        let charge = self.charge_within(bytes, |limit| limit);
+        self.told(bytes, self.charge_within(bytes, |limit| limit))
+    }
+
+    /// Отказ, который увидит программа: причину назовёт [`Self::take_refused`].
+    fn told(&self, bytes: u64, charge: Option<Charge>) -> Option<Charge> {
         if charge.is_none() {
             self.lacked.store(bytes, Ordering::Relaxed);
         }
         charge
+    }
+
+    /// Канал внутри программы (`pipe`, `socketpair`): место — как у соединения.
+    pub fn charge_pair(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        self.told(bytes, self.charge_conn(bytes))
     }
 
     /// Буфер для записи на диск, до `len` байт. Его держат, пока ждут очереди
@@ -646,6 +655,11 @@ mod tests {
         assert!(b.charge(200).is_none());
         assert_eq!(b.take_refused(), Some("kernel_heap_kib"));
         assert_eq!(b.take_refused(), None);
+        // Место есть, но оно — потокам: программе отказали тоже.
+        assert!(b.charge_conn(50).is_none());
+        assert_eq!(b.take_refused(), None);
+        assert!(b.charge_pair(50).is_none());
+        assert_eq!(b.take_refused(), Some("kernel_heap_kib"));
         drop(held);
     }
 

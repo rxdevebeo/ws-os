@@ -2679,7 +2679,7 @@ fn put_pair(t: &mut Thread, sv: u64, a: i64, b: i64) -> i64 {
 /// Каналов, которыми потоки будят друг друга, у среды бывает десяток.
 fn pair_sockets(t: &Thread, ways: u64) -> Result<(Socket, Socket), i64> {
     let bytes = ways * PAIR_CAP as u64 + PAIR_HEAP;
-    let heap = t.proc.heap.charge_conn(bytes).ok_or(-ENOBUFS)?;
+    let heap = t.proc.heap.charge_pair(bytes).ok_or(-ENOBUFS)?;
     let (a, b) = pipe::pair(PAIR_CAP, Some(heap));
     Ok((
         Socket::with_state(AF_UNIX, State::Pipe { end: a }, None),
