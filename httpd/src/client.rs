@@ -86,6 +86,7 @@ pub fn load_settings() {
     };
     clock::set(s.tsc_base, s.us_per_tick, s.unix_ms);
     let config = Config {
+        first_byte_ms: s.first_byte_ms,
         header_timeout_ms: s.header_timeout_ms,
         header_pressure_ms: s.header_pressure_ms,
         keepalive_idle_ms: s.keepalive_ms,

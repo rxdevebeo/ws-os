@@ -57,6 +57,11 @@ pub fn heap_share_allows(out: usize, len: usize, share: u64) -> bool {
         || want <= heap_limit() / share && heap_allows(len as u64 + heap_base() / 2)
 }
 
+/// В ядре ответу доступен и запас; здесь — только отказ в памяти.
+pub fn zeroed_answer(len: usize) -> Option<Vec<u8>> {
+    try_zeroed(len)
+}
+
 pub fn try_zeroed(len: usize) -> Option<Vec<u8>> {
     ALLOWS.load(Ordering::Relaxed).then(|| alloc::vec![0; len])
 }

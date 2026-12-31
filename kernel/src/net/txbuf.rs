@@ -29,7 +29,11 @@ fn spare_limit() -> usize {
     (crate::memory::heap_size() / 32) as usize
 }
 
-fn alloc(len: usize) -> Option<Vec<u8>> {
+/// `usual` — сразу обычный буфер: сокет ядра или входной точки, а не
+/// программы. Ему — и запас ядра: он под эти буферы и отложен
+/// (`memory::service_tx_reserve`), а без буфера соединение молчало бы, пока
+/// программы держат кучу.
+fn alloc(len: usize, usual: bool) -> Option<Vec<u8>> {
     let reused = SPARE.with(|s| {
         let i = s.buffers.iter().rposition(|b| b.len() == len)?;
         let b = s.buffers.swap_remove(i);
@@ -40,7 +44,11 @@ fn alloc(len: usize) -> Option<Vec<u8>> {
     let buf = match reused {
         Some(b) => b,
         None => {
-            let b = crate::memory::try_zeroed(len)?;
+            let b = if usual {
+                crate::memory::zeroed_answer(len)?
+            } else {
+                crate::memory::try_zeroed(len)?
+            };
             metrics::TX_BUFFERS_ALLOCATED.inc();
             b
         }
@@ -236,7 +244,7 @@ fn alloc_full(len: usize) -> Option<Vec<u8>> {
     let buf = (crate::config::TX_FULL
         && crate::memory::heap_share_allows(out, len, 8)
         && crate::memory::heap_allows(spare))
-        .then(|| alloc(len))
+        .then(|| alloc(len, false))
         .flatten();
     if buf.is_none() {
         FULL.fetch_sub(len, Ordering::Relaxed);

@@ -65,11 +65,20 @@ fn wsos_env_owned(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Outpu
     wsos_env(dir, args, &refs)
 }
 
+/// The file is written by another process: a test that forks at that moment
+/// would inherit a descriptor open for writing, and starting the file would
+/// fail with "Text file busy".
 #[cfg(unix)]
 fn write_exec(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    use std::io::Write;
+    let mut shell = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(shell.wait().unwrap().success());
 }
 
 #[cfg(unix)]
@@ -882,12 +891,10 @@ fn check_bundle_sign_and_verify_release_files() {
 #[cfg(unix)]
 #[test]
 fn console_operations_with_local_ssh_fixture() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scratch = Scratch::new();
     let dir = &scratch.0;
     let ssh = dir.join("ssh");
-    fs::write(
+    write_exec(
         &ssh,
         r#"#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -920,16 +927,12 @@ case "$*" in
   *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let curl = dir.join("curl");
-    fs::write(
+    write_exec(
         &curl,
         "#!/bin/sh\n[ \"$*\" = '-sfL --max-redirs 5 --max-time 5 -o /dev/null -- http://fixture.invalid/ready' ]\n",
-    )
-    .unwrap();
-    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let invoke = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_wsos"))
             .current_dir(dir)
@@ -1114,12 +1117,10 @@ esac
 #[cfg(unix)]
 #[test]
 fn insecure_console_uses_a_null_known_hosts_file() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("wsos-insecure-ssh-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let ssh = dir.join("ssh");
-    fs::write(&ssh, "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.args\"\n").unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&ssh, "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.args\"\n");
     let out = Command::new(env!("CARGO_BIN_EXE_wsos"))
         .current_dir(&dir)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
@@ -2462,10 +2463,20 @@ esac
         "{stderr}"
     );
     assert!(!upload.exists());
+    // И с ключом, которого этот wsos не знает: права не сравнить, настройки — да.
+    fs::write(&running, "future_key = 1\nssh_port = 2222\n").unwrap();
+    let out = wsos_env(dir, &deploy_args, &envs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && stderr.contains("\nssh_port = 2222\n"), "{stderr}");
+    assert!(!upload.exists());
     let agreed = [deploy_args.as_slice(), &["--drop-settings"]].concat();
     let out = wsos_env(dir, &agreed, &envs);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     fs::remove_file(&running).unwrap();
+    // Сервер манифеста не показал: сравнить не с чем, и об этом сказано.
+    let out = wsos_env(dir, &deploy_args, &envs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("loses settings of the machine"), "{stderr}");
 
     fs::write(
         dir.join("bad.toml"),

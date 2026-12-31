@@ -686,12 +686,10 @@ async fn watch(client: &Client, handle: SocketHandle) {
         let quiet_ms = crate::tuning::get(crate::tuning::P::EvictIdleMs);
         crate::timer::sleep_ms(quiet_ms.clamp(100, 1_000)).await;
         let now = time::uptime_us();
-        let (left, first, heard) =
-            tcp::with_socket(handle, |s| (s.send_queue(), s.first_unacked(), s.last_heard()));
-        // `since` — время проверки, а сам запрос мог прийти чуть позже неё.
-        // Клиент, который не читает, отвечает на пробы окна и дальше.
-        let is_lost = heard <= (since + 2_000_000) as i64 && !super::pressure(client.port);
-        let stall_ms = if is_lost { config::SILENT_STALL_MS } else { config::SEND_STALL_MS };
+        let tight = super::pressure(client.port);
+        let (left, first, stall_ms) = tcp::with_socket(handle, |s| {
+            (s.send_queue(), s.first_unacked(), tcp::stall_ms(s, since, tight))
+        });
         if left == 0 || first != taken {
             (taken, since) = (first, now);
         } else if now - since > stall_ms * 1000 {
@@ -867,6 +865,7 @@ fn settings(slot: &Slot) -> ring3::Settings {
         tsc_base,
         us_per_tick,
         unix_ms,
+        first_byte_ms: config::FIRST_BYTE_MS,
         header_timeout_ms: config::HEADER_TIMEOUT_MS,
         header_pressure_ms: config::HEADER_PRESSURE_MS,
         keepalive_ms: keepalive.map_or(config::KEEPALIVE_IDLE_MS, |s| u64::from(s) * 1000),

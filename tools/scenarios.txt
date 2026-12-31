@@ -118,6 +118,7 @@ cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 fault-budget  full   partial  P12        tools/test-fault-budget.sh
 dead-neighbours full partial  P12        tools/test-dead-neighbours.sh
 loop-crowd    full   partial  P12        tools/test-loop-crowd.sh
+purge-flood   full   partial  P12        tools/test-purge-flood.sh
 lost-request  full   partial  P12        tools/test-lost-request.sh
 unread-body   full   partial  P12        tools/test-unread-body.sh
 busy-neighbours full partial  P12        tools/test-busy-neighbours.sh
@@ -182,6 +183,8 @@ ssh           full   -        N1         tools/test-ssh.sh
 console       full   -        -          tools/test-console.sh
 propose       full   -        -          tools/test-propose.sh
 sql           full   -        -          tools/test-sql.sh
+python        full   -        -          tools/test-python.sh
+mariadb       full   data     -          tools/test-mariadb.sh
 plan          full   -        -          tools/test-plan.sh
 hardware-keys full   -        -          tools/test-hardware-keys.sh
 ssh-firstboot full   -        -          tools/test-ssh-firstboot.sh

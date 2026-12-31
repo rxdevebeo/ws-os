@@ -740,6 +740,22 @@ pub fn heap_allows_service(bytes: u64) -> bool {
             <= heap_size().min(heap_limit())
 }
 
+/// То же для ответа самого ядра и входной точки: ему — три четверти запаса.
+/// Последняя четверть остаётся стеку: ниже половины входная точка отвечает
+/// 503 ([`heap_low`]), и этому ответу тоже нужен буфер.
+pub fn zeroed_answer(len: usize) -> Option<alloc::vec::Vec<u8>> {
+    let used = crate::metrics::HEAP_USED
+        .get()
+        .saturating_add(crate::metrics::HEAP_CACHED.get());
+    let want = used
+        .saturating_add(wsos_heap::cost(len) as u64)
+        .saturating_add(heap_headroom() / 4);
+    if !heap_allows(len as u64) && want > heap_size() {
+        return None;
+    }
+    zeroed(len)
+}
+
 /// То же для множества мелких выделений на `bytes` вместе: как одно большое
 /// их округлять не нужно.
 pub fn heap_allows_many(bytes: u64) -> bool {
@@ -880,6 +896,10 @@ pub fn try_zeroed(len: usize) -> Option<alloc::vec::Vec<u8>> {
     if !heap_allows(len as u64) {
         return None;
     }
+    zeroed(len)
+}
+
+fn zeroed(len: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
     v.try_reserve_exact(len).ok()?;
     v.resize(len, 0);

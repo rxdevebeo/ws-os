@@ -7,6 +7,7 @@
 //! Файл `…-shm` (память SQLite, общая для соединений) живёт только в памяти:
 //! его отображают, а после перезапуска SQLite собирает его заново из WAL.
 
+use super::budget::Charge;
 use super::files::{self, FileKind, O_APPEND, OpenFile};
 use super::stored::{self, DIR_MODE, FILE_MODE};
 use super::{Thread, changes, pressure};
@@ -50,11 +51,17 @@ const SHM_SUFFIX: &str = "-shm";
 const SHM_MAX: usize = 1024;
 
 /// Общая память SQLite по пути внутри хранилища.
-static SHM: IrqMutex<BTreeMap<String, Arc<MemFile>>> = IrqMutex::new("db shm", BTreeMap::new());
+static SHM: IrqMutex<BTreeMap<String, Shm>> = IrqMutex::new("db shm", BTreeMap::new());
+
+struct Shm {
+    file: Arc<MemFile>,
+    /// Имя — в счёте кучи программы, которая открыла его первой.
+    _name: Charge,
+}
 
 fn shm(path: &str) -> Option<Arc<MemFile>> {
     path.ends_with(SHM_SUFFIX)
-        .then(|| SHM.lock().get(path).cloned())
+        .then(|| SHM.lock().get(path).map(|s| s.file.clone()))
         .flatten()
 }
 
@@ -68,7 +75,7 @@ impl Drop for Sweep {
     fn drop(&mut self) {
         let gone: Vec<_> = {
             let mut all = SHM.lock();
-            all.extract_if(.., |_, f| Arc::strong_count(f) == 1)
+            all.extract_if(.., |_, s| Arc::strong_count(&s.file) == 1)
                 .collect()
         };
         drop(gone);
@@ -99,20 +106,34 @@ async fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
                 _ => return -ENOTDIR,
             }
             // Имя живёт в куче ядра, пока базу кто-нибудь держит, и бывает до 4 КиБ.
-            if !crate::memory::heap_allows(2 * path.len() as u64 + 256) {
+            let Some(charge) = t.proc.heap.charge(2 * path.len() as u64 + 256) else {
                 return -ENOMEM;
-            }
+            };
             let f = match MemFile::new_tmp(t.proc.tmp.clone()) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
+            let mut new = Some(Shm {
+                file: f,
+                _name: charge,
+            });
+            // Лишнее освобождается после замка: возврат кучи будит ждущих.
             let mut all = SHM.lock();
             // Предел — на область: одна программа не закрывает базы другим.
             let area = path.find('/').map_or(&path[..], |i| &path[..=i]);
             if all.keys().filter(|k| k.starts_with(area)).count() >= SHM_MAX {
                 return -ENOSPC;
             }
-            all.entry(path.clone()).or_insert(f).clone()
+            let Some(shm) = all.get(&path).or(new.as_ref()) else {
+                return -ENOMEM;
+            };
+            let file = shm.file.clone();
+            if !all.contains_key(&path)
+                && let Some(shm) = new.take()
+            {
+                all.insert(path.clone(), shm);
+            }
+            file
         }
     };
     if flags & O_TRUNC != 0
@@ -185,7 +206,9 @@ pub fn open_stat(h: &Handle) -> (u64, fs::Times) {
 
 pub fn unlink(path: &str, dir: bool) -> i64 {
     if !dir && path.ends_with(SHM_SUFFIX) {
-        return match SHM.lock().remove(path) {
+        // Освобождается после замка: возврат кучи будит ждущих.
+        let gone = SHM.lock().remove(path);
+        return match gone {
             Some(_) => 0,
             None => -ENOENT,
         };
@@ -286,6 +309,9 @@ async fn write_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result
             let copied = t.proc.space.lock().read(from, &mut data);
             copied.map_err(|_| -EFAULT)?;
             let at = at.checked_add(done).ok_or(-EINVAL)?;
+            // До записи: она ждёт диск, и выход процесса обрывает её, когда
+            // часть данных уже в файле.
+            changes::note(t);
             Ok::<_, i64>((h.write(at, &data, Some(&t.proc.cpu)).await? as u64, n as u64))
         };
         match step.await {
@@ -362,9 +388,6 @@ async fn transfer(
     }
     if at.is_none() {
         *f.pos.lock() = start + total;
-    }
-    if write && total > 0 {
-        changes::note(t);
     }
     if write && total > 0 && flags & O_DSYNC != 0 {
         h.sync().await?;

@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Программа не копит кучу ядра (userland/c/kernel-heap.c): подписки
 # завершившихся потоков, блоки символических ссылок одной фиксации, удалённые
-# файлы под отображениями и длинные имена в /db. Имена общей памяти SQLite
-# (-shm) у нескольких программ занимают кучу до отказа: программа получает
-# ENOMEM, а ядро работает. На машине с 256 МиБ памяти куча ядра — до 32 МиБ.
+# файлы под отображениями и длинные имена в /db. На машине с 256 МиБ памяти куча ядра — до 32 МиБ.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/qemu-server.sh
@@ -46,31 +44,37 @@ echo "ok   kernel-heap: $(said | grep "^waiters\|^links\|^mapped\|^names" | past
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 
+# Восемь программ заняли всю кучу, что им можно (с портом: остальным — только
+# половина). Самому первому ответу машины буфер отправки даёт запас ядра:
+# готовых ещё нет, и раньше соединение молчало.
 programs=8
-{
-    echo 'volume = true'
-    for ((i = 0; i < programs; i++)); do
-        printf '\n[program.shm%d]\ncommand = ["/bin/kernel-heap", "shm"]\nprofile = "unrestricted"\nmemory_mib = 16\ndb = true\nrestart = false\n' "$i"
-    done
-} >"$work/shm.toml"
+: >"$work/hold.toml"
+echo 'volume = true' >>"$work/hold.toml"
+for ((n = 1; n <= programs; n++)); do
+    cat >>"$work/hold.toml" <<TOML
+
+[program.hold$n]
+command = ["/bin/kernel-heap", "hold"]
+profile = "unrestricted"
+db = true
+kernel_heap_kib = 8192
+port = $((4000 + n))
+TOML
+done
 truncate -s 0 "$work/data.img" "$work/db.img"
 truncate -s 256M "$work/data.img" "$work/db.img"
-export MANIFEST=$work/shm.toml
-start_server kernel-heap-shm
-# Первый ответ — до того, как куча кончится: его буфер отправки остаётся в
-# запасе. Первый запрос уже при полной куче остаётся без ответа — это не проверяется.
-curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz до имён -shm"
-told() { tr -d '\r' <"$log" | sed -n 's/.*shm[0-9]*\[[0-9]*\]: //p'; }
-for ((i = 0; i < 600; i++)); do
-    ! told | grep "^FAIL" || fail "имена -shm"
-    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
-    (($(told | grep -c "^shm:") < programs)) || break
-    sleep 0.5
+MANIFEST=$work/hold.toml start_server kernel-heap-hold
+# По строке ядра, а не программы: её собственной строке куча тоже нужна.
+full='the kernel heap of this machine is used up: the program holds'
+held() { tr -d '\r' <"$log" | grep "user: hold.*$full" | sed 's/.*user: \(hold[0-9]*\).*/\1/' | sort -u | wc -l; }
+for ((i = 0; i < 300 && $(held) < programs; i++)); do sleep 1; done
+(($(held) == programs)) || fail "кучу заняли не все программы: $(held) из $programs"
+for ((i = 1; i <= 3; i++)); do
+    curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "куча занята программами: /healthz, запрос $i"
 done
-((i < 600)) || fail "имена -shm: ответили не все программы: $(told | paste -sd';')"
-told | grep -q "^shm: .*refused" || fail "куча ядра не кончилась, проверять нечего: $(told | paste -sd';')"
-curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz, когда имена -shm заняли кучу"
-echo "ok   kernel-heap: имена -shm упёрлись в кучу ядра, ENOMEM: $(told | grep "^shm:" | paste -sd';'), пик $(($(metric heap_peak) >> 10)) КиБ"
+log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+holds=$(tr -d '\r' <"$log" | sed -n "s/.*user: hold.*$full \([0-9]*\) of.*/\1/p" | paste -sd' ')
+echo "ok   kernel-heap: программы держат, КиБ: $holds; занято $(($(metric heap_used) >> 10)) из $(($(metric heap_size) >> 10)) КиБ, /healthz отвечает"
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 rm -rf -- "$work"

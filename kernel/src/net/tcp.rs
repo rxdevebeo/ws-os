@@ -1265,8 +1265,8 @@ pub fn state_changed(handle: SocketHandle) {
 /// встают в очередь, а ждущие обработчики будятся. Вызывается исполнителем на
 /// каждой итерации после обслуживания сети.
 ///
-/// Здесь же защита пула: полуоткрытое соединение (SYN без ACK) закрывается через
-/// `config::SYN_TIMEOUT_MS` — иначе поддельные SYN заняли бы все сокеты навсегда,
+/// Здесь же защита пула: полуоткрытое соединение (SYN без ACK) забывается через
+/// `config::SYN_TIMEOUT_MS`, а пока их мало — через `config::SYN_TIMEOUT_CALM_MS`, — иначе поддельные SYN заняли бы все сокеты навсегда,
 /// smoltcp сам такие соединения не закрывает; установленное соединение с
 /// адреса, у которого их в пуле уже `per_ip` (`config::PER_IP_MAX_CONNECTIONS`
 /// у пулов ядра), сбрасывается.
@@ -1481,10 +1481,16 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64) -> bool {
                     evict_half_open_of(pool, i, n);
                 }
             }
-            if now - since >= config::SYN_TIMEOUT_MS * 1000 {
+            // Границы — те же, что у конца режима cookie (`update_cookie_mode`) и
+            // у долей адресов: занятое полуоткрытым место уменьшает их всем.
+            let size = pool.entries.len();
+            let calm = pool.half_open * 8 < size && (size - pool.used_total) * 4 >= size;
+            let limit = if calm { config::SYN_TIMEOUT_CALM_MS } else { config::SYN_TIMEOUT_MS };
+            if now - since >= limit * 1000 {
                 metrics::SYN_TIMEOUTS.inc();
                 pool.set_syn(i, None);
-                n.sockets.get_mut::<tcp::Socket>(handle).abort();
+                // Без RST: живой клиент повторит SYN и начнёт заново.
+                n.sockets.get_mut::<tcp::Socket>(handle).forget_handshake();
             }
             false
         }
@@ -1561,7 +1567,7 @@ fn evict_half_open(pool: &mut Pool, n: &mut net::Net) {
         pool.set_syn(i, None);
         n.sockets
             .get_mut::<tcp::Socket>(pool.entries[i].handle)
-            .abort();
+            .forget_handshake();
     }
 }
 
@@ -1583,7 +1589,7 @@ fn evict_half_open_of(pool: &mut Pool, i: usize, n: &mut net::Net) {
     metrics::SYN_EVICTED.inc();
     let i = pool.slot[&oldest];
     pool.set_syn(i, None);
-    n.sockets.get_mut::<tcp::Socket>(oldest).abort();
+    n.sockets.get_mut::<tcp::Socket>(oldest).forget_handshake();
 }
 
 /// Порты в режиме SYN cookies (FAILURES С5), бит на порт: в пуле, открытом
@@ -1988,17 +1994,38 @@ pub fn gone(s: &tcp::Socket) -> bool {
     }
 }
 
+/// Сколько ждать соединение, у которого с `since` (мкс) не подтверждено ничего
+/// нового. Клиент, который не читает, закрыл окно и отвечает на его пробы:
+/// ему `SEND_STALL_MS`. Молчит или окно открыто — виновата связь, и повторам
+/// нужно время (`SILENT_STALL_MS`), если место не ждут другие (`tight`).
+pub fn stall_ms(socket: &tcp::Socket, since: u64, tight: bool) -> u64 {
+    // `since` — время проверки, а сам запрос мог прийти чуть позже неё.
+    let silent = socket.last_heard() <= (since + 2_000_000) as i64;
+    if !tight && (silent || !socket.peer_window_shut()) {
+        config::SILENT_STALL_MS
+    } else {
+        config::SEND_STALL_MS
+    }
+}
+
+/// Ждут ли в пуле соединения `handle` свободного обработчика.
+fn is_wanted(handle: SocketHandle) -> bool {
+    POOLS.with(|pools| {
+        locate(pools, handle).is_some_and(|(p, _)| !p.has_free_handler() && !p.queue.is_empty())
+    })
+}
+
 /// Ждёт, пока `done` не даст результат. Клиент, не забравший ни байта
-/// (очередь отправки не уменьшилась) за `SEND_STALL_MS`, сбрасывается: проверка
+/// (очередь отправки не уменьшилась) за [`stall_ms`], сбрасывается: проверка
 /// скорости (`SendRate`) срабатывает только после ответа, а нулевое окно или
 /// пропавший клиент не отвечают никогда.
 async fn wait_progress<T>(
     handle: SocketHandle,
     mut done: impl FnMut(&mut tcp::Socket) -> Option<Result<T, TcpError>>,
 ) -> Result<T, TcpError> {
-    let stall_us = config::SEND_STALL_MS * 1000;
     let mut queue = with_socket(handle, |socket| socket.send_queue());
-    let mut until = crate::time::uptime_us() + stall_us;
+    let mut since = crate::time::uptime_us();
+    let mut until = since + config::SEND_STALL_MS * 1000;
     loop {
         let step = poll_fn(|cx| {
             with_socket(handle, |socket| {
@@ -2016,9 +2043,16 @@ async fn wait_progress<T>(
             embassy_futures::select::Either::First(Some(r)) => return r,
             embassy_futures::select::Either::First(None) => {
                 queue = with_socket(handle, |socket| socket.send_queue());
-                until = crate::time::uptime_us() + stall_us;
+                since = crate::time::uptime_us();
+                until = since + config::SEND_STALL_MS * 1000;
             }
             embassy_futures::select::Either::Second(()) => {
+                let tight = is_wanted(handle);
+                let stall = with_socket(handle, |socket| stall_ms(socket, since, tight));
+                if crate::time::uptime_us() < since + stall * 1000 {
+                    until = crate::time::uptime_us() + 1_000_000;
+                    continue;
+                }
                 with_socket(handle, |socket| socket.abort());
                 metrics::CONN_SLOW.inc();
                 return Err(TcpError::Closed);
@@ -2027,22 +2061,22 @@ async fn wait_progress<T>(
     }
 }
 
-/// До какого момента клиент обязан забрать `queue` байт: дольше — он читает
-/// медленнее `MIN_SEND_RATE`.
-fn slowest_until(queue: usize) -> u64 {
-    crate::time::uptime_us()
-        + config::SEND_STALL_MS * 1000
-        + queue as u64 * 1_000_000 / config::MIN_SEND_RATE
+/// За сколько микросекунд клиент обязан забрать `queue` байт: дольше — он
+/// читает медленнее `MIN_SEND_RATE`.
+fn slowest_us(queue: usize, stall_ms: u64) -> u64 {
+    stall_ms * 1000 + queue as u64 * 1_000_000 / config::MIN_SEND_RATE
 }
 
 /// После `close`: ждёт, пока другая сторона подтвердит остаток и FIN. `false`
-/// — она ничего не забирает `SEND_STALL_MS` или забирает слишком медленно.
+/// — она ничего не забирает ([`stall_ms`]) или забирает слишком медленно.
+/// `tight` — место соединения нужно другим.
 ///
 /// Общего срока на весь остаток быть не должно: в буфере до 512 КиБ, и клиент
 /// с каналом в 20 КиБ/с или с потерями получал бы вместо конца ответа RST.
-pub async fn deliver(handle: SocketHandle) -> bool {
+pub async fn deliver(handle: SocketHandle, tight: impl Fn() -> bool) -> bool {
     let mut queue = with_socket(handle, |socket| socket.send_queue());
-    let until = slowest_until(queue);
+    let (start, whole) = (crate::time::uptime_us(), queue);
+    let (mut since, mut until) = (start, start + config::SEND_STALL_MS * 1000);
     loop {
         let step = poll_fn(|cx| {
             with_socket(handle, |socket| {
@@ -2058,12 +2092,20 @@ pub async fn deliver(handle: SocketHandle) -> bool {
                 }
             })
         });
-        match embassy_futures::select::select(step, crate::timer::sleep_ms(config::SEND_STALL_MS))
-            .await
-        {
+        let step = embassy_futures::select::select(step, crate::timer::sleep_until(until)).await;
+        let now = crate::time::uptime_us();
+        let is_tight = tight();
+        let stall = with_socket(handle, |socket| stall_ms(socket, since, is_tight));
+        match step {
             embassy_futures::select::Either::First(true) => return true,
             embassy_futures::select::Either::First(false)
-                if crate::time::uptime_us() < until => {}
+                if now < start + slowest_us(whole, stall) =>
+            {
+                (since, until) = (now, now + config::SEND_STALL_MS * 1000);
+            }
+            embassy_futures::select::Either::Second(()) if now < since + stall * 1000 => {
+                until = now + 1_000_000;
+            }
             _ => return false,
         }
     }
@@ -2119,7 +2161,8 @@ impl picoserve::io::BaseWrite for TcpWriter {
     }
 
     async fn flush(&mut self) -> Result<(), TcpError> {
-        let until = slowest_until(with_socket(self.handle, |socket| socket.send_queue()));
+        let queue = with_socket(self.handle, |socket| socket.send_queue());
+        let until = crate::time::uptime_us() + slowest_us(queue, config::SILENT_STALL_MS);
         wait_progress(self.handle, |socket| {
             if socket.send_queue() == 0 {
                 Some(Ok(()))
@@ -2198,7 +2241,7 @@ impl picoserve::io::Socket<KernelRuntime> for TcpConn {
 
         // 1. Клиент подтверждает остаток ответа и наш FIN. Медленный, но живой
         // клиент получает ответ целиком; переставший читать — нет.
-        let delivered = deliver(handle).await;
+        let delivered = deliver(handle, || is_wanted(handle)).await;
 
         // 2. Ждём FIN клиента недолго: всё отправленное уже подтверждено, и
         // молчащий клиент не должен держать слот. Дальше соединение забываем

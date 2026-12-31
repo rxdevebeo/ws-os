@@ -297,6 +297,10 @@ pub enum Metric {
 /// Сроки и пределы (`config.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// До первого байта первого запроса соединения, мс. Больше срока заголовка:
+    /// на пути с потерями клиент повторяет первый запрос через 3 и ещё через
+    /// 6 с, если рукопожатие удалось не сразу (RFC 6298, 5.7).
+    pub first_byte_ms: u64,
     /// Заголовок запроса целиком (от первого его байта), мс.
     pub header_timeout_ms: u64,
     /// Простой keep-alive между запросами до первого байта следующего, мс
@@ -1125,8 +1129,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         // (RESILIENCE Т2); при давлении — короткий срок заголовка, как раньше:
         // молчащие соединения освобождают обработчики.
         let pressure = env.under_pressure();
-        if !first && buf.is_empty() && !pressure {
-            let idle = deadline(env, env.keepalive_ms());
+        if buf.is_empty() && !pressure {
+            let idle = deadline(env, if first { cfg.first_byte_ms } else { env.keepalive_ms() });
             if fill(env, rd, &mut buf, idle).await? == 0 {
                 return Err(Stop::Close);
             }

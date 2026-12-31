@@ -2444,9 +2444,10 @@ async fn close_reset(handle: SocketHandle, _held: Held) {
 /// собеседник молчит, к нему ещё постучатся ([`knock`]).
 async fn close_gracefully(handle: SocketHandle, held: Held, remote: bool) {
     tcp::with_socket(handle, |s| s.close());
-    let delivered = tcp::deliver(handle).await;
-    let tight = held.1.as_ref().is_some_and(|c| c.budget().conns_left(CONN_HEAP) < TIGHT_CONNS);
-    let wait = match (delivered, tight) {
+    let tight =
+        || held.1.as_ref().is_some_and(|c| c.budget().conns_left(CONN_HEAP) < TIGHT_CONNS);
+    let delivered = tcp::deliver(handle, tight).await;
+    let wait = match (delivered, tight()) {
         (false, _) => 0,
         (true, true) => CLOSE_TIMEOUT_TIGHT_US,
         (true, false) => CLOSE_TIMEOUT_US,

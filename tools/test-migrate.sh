@@ -54,7 +54,9 @@
 #   - задание пишет и в /db: базы возвращаются вместе с /data — после упавшей
 #     миграции, по rollback --data, по отмене пробной загрузки и если питание
 #     пропало между двумя дисками; подтверждение снимок /db удаляет.
-# ONLY=main, ONLY=exit, ONLY=safety, ONLY=large, ONLY=db — одна часть (и образ): части идут рядом
+#   - задание изменило данные вызовом, который не удался или оборван выходом
+#     (userland/c/partial-change.c): снимок остаётся, откат возвращает данные.
+# ONLY=main, ONLY=exit, ONLY=safety, ONLY=large, ONLY=db, ONLY=partial — одна часть (и образ): части идут рядом
 # в разных копиях.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -79,10 +81,13 @@ cp "$work/release.pub" "$secrets/release/ed25519.pub"
 truncate -s 1G "$work/data.img"
 truncate -s 400M "$work/releases.img"
 db=
-if [[ -z ${ONLY:-} || $ONLY == db ]]; then
+if [[ -z ${ONLY:-} || $ONLY == db || $ONLY == partial ]]; then
     db='db = true'
     truncate -s 256M "$work/db.img"
     export DB_DISK=$work/db.img
+fi
+if [[ -z ${ONLY:-} || $ONLY == partial ]]; then
+    gcc -Wall -Wextra -Werror -O2 -static -pthread userland/c/partial-change.c -o "$work/partial-change"
 fi
 
 # app ВЕРСИЯ СХЕМА МИГРАЦИЯ → каталог. Миграция: ok — записать схему;
@@ -91,6 +96,7 @@ fi
 app() {
     local d=$work/app-$1
     mkdir -p "$d"
+    [[ ! -e $work/partial-change ]] || cp "$work/partial-change" "$d/"
     cat >"$d/live.js" <<EOF
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "fs";
 const VERSION = "$1", SCHEMA = "$2";
@@ -752,6 +758,37 @@ console release confirm </dev/null >/dev/null || fail "/db, confirm v7"
 echo "ok   /db: снимок уступает место программам ($held из $room МиБ), откат с данными отказан"
 [[ $(get /dbfill) == filled ]] || fail "запись в /db после снимка"
 echo "ok   /db: подтверждение удаляет снимок"
+fi
+
+if part partial; then
+# --- Данные изменил вызов без удачного ответа: задание — partial-change.
+partial() { # partial СЛУЧАЙ → манифест
+    sed '/^\[job.migrate\]/,$ s|^command = .*|command = ["/app/partial-change", "'"$1"'"]|' \
+        "$work/m.toml" >"$work/m-$1.toml"
+    echo "$work/m-$1.toml"
+}
+back() { # back СЛУЧАЙ — снимок есть, и откат к нему проходит
+    local out snap
+    snap=$(grep -o '^migrate-[0-9a-f]*' <<<"$(snapshots)") || fail "$1: снимок не сохранён"
+    out=$(console release rollback --data "$snap" </dev/null) || fail "$1, rollback --data: $out"
+}
+out=$(MANIFEST_V=$(partial mprotect) deploy p1 2 none --live --exclusive) || fail "mprotect: $out"
+grep -q "^job migrate| mprotect: ENOMEM, the page is written" <<<"$out" || fail "mprotect, задание: $out"
+[[ $(get /) == p1 && $(get /schema) == 2 ]] || fail "mprotect: $(get / || true) $(get /schema || true)"
+grep -q "the migration changed nothing" <<<"$out" && fail "mprotect: изменение не замечено: $out"
+back mprotect
+[[ $(get /) == "$cur" && $(get /schema) == 1 ]] || fail "mprotect, после отката: $(get / || true) $(get /schema || true)"
+echo "ok   mprotect с пропуском в диапазоне: запись замечена, откат вернул /data"
+
+[[ $(slow_get /dbfill) == filled ]] || fail "файл /db не записан"
+was=$(slow_get /dbsum)
+out=$(MANIFEST_V=$(partial exit) deploy p2 1 none --live --exclusive) || fail "оборванная запись: $out"
+grep -q "^job migrate| exit: the write is cut short" <<<"$out" || fail "оборванная запись, задание: $out"
+[[ $(get /) == p2 && $(slow_get /dbsum) != "$was" ]] || fail "оборванная запись: файл прежний, $(get / || true)"
+grep -q "the migration changed nothing" <<<"$out" && fail "оборванная запись: изменение не замечено: $out"
+back exit
+[[ $(get /) == "$cur" && $(slow_get /dbsum) == "$was" ]] || fail "оборванная запись, после отката: $(get / || true) $(slow_get /dbsum || true), было $was"
+echo "ok   запись в /db, оборванная выходом: замечена, откат вернул /db"
 fi
 
 if part large; then
