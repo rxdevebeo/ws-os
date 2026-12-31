@@ -137,6 +137,88 @@ impl Waiters {
     }
 }
 
+/// Очередь ждущих, из которой изменение будит одного: соединение достанется
+/// одному потоку, сколько бы их ни стояло в `accept`. Разбуди всех — и 64
+/// потока вдвое замедляли бы каждое соединение. Разбуженный отвечает за
+/// остальных ([`Turn`]). Будится вставший последним: его память ещё в кэше
+/// процессора.
+pub struct Queue(IrqMutex<Vec<Waker>>);
+
+impl Queue {
+    pub const fn new() -> Self {
+        Self(IrqMutex::new("poll queue", Vec::new()))
+    }
+
+    /// Ставит `waker` в очередь; нет кучи — будит его: он проверит ещё раз.
+    fn join(&self, waker: &Waker) {
+        let mut q = self.0.lock();
+        if q.iter().any(|w| w.will_wake(waker)) {
+            return;
+        }
+        let grown = crate::memory::try_grow(&mut q, 1);
+        if grown {
+            q.push(waker.clone());
+        }
+        drop(q);
+        if !grown {
+            waker.wake_by_ref();
+        }
+    }
+
+    /// Убирает `waker`; ответ — стоит ли в очереди кто-то ещё.
+    fn leave(&self, waker: &Waker) -> bool {
+        let mut q = self.0.lock();
+        let at = q.iter().position(|w| w.will_wake(waker));
+        let gone = at.map(|i| q.remove(i));
+        let others = !q.is_empty();
+        // Последняя ссылка на задачу освобождается вне замка.
+        drop(q);
+        drop(gone);
+        others
+    }
+
+    pub fn wake_one(&self) {
+        let last = self.0.lock().pop();
+        if let Some(w) = last {
+            w.wake();
+        }
+    }
+}
+
+/// Место потока в очереди слушающего сокета на время вызова `accept`. Поток
+/// мог взять соединение, не дождаться его или погибнуть; в любом случае,
+/// уходя, он взводит сокет заново и, если соединения ещё есть, будит
+/// следующего: израсходованное им пробуждение не пропадает.
+struct Turn {
+    file: Arc<OpenFile>,
+    waker: Option<Waker>,
+}
+
+impl Turn {
+    fn enter(&mut self, waker: &Waker) {
+        let FileKind::Socket(s) = &self.file.kind else {
+            return;
+        };
+        s.queue().join(waker);
+        s.arm();
+        self.waker = Some(waker.clone());
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (FileKind::Socket(s), Some(waker)) = (&self.file.kind, self.waker.take()) else {
+            return;
+        };
+        if s.queue().leave(&waker) {
+            s.arm();
+            if s.readiness() & EPOLLIN != 0 {
+                s.queue().wake_one();
+            }
+        }
+    }
+}
+
 /// eventfd: 64-битный счётчик.
 pub struct EventFd {
     pub counter: IrqMutex<u64>,
@@ -660,9 +742,21 @@ pub fn register(file: &OpenFile, waker: &Waker, pass: &mut Pass) {
 #[derive(Default)]
 pub struct Change {
     armed: bool,
+    turn: Option<Turn>,
 }
 
 impl Change {
+    /// Ожидание `accept`: новое соединение будит один поток ([`Queue`]).
+    pub fn in_turn(file: &Arc<OpenFile>) -> Self {
+        Self {
+            armed: false,
+            turn: Some(Turn {
+                file: file.clone(),
+                waker: None,
+            }),
+        }
+    }
+
     /// `false` — подписаться не на всё: не хватило кучи ядра ([`Pass::short`]).
     /// Бывает только с epoll среди `files`.
     pub async fn wait(&mut self, files: &[Arc<OpenFile>]) -> bool {
@@ -674,8 +768,13 @@ impl Change {
             }
             if !self.armed {
                 let mut pass = Pass::default();
-                for f in files {
-                    register(f, cx.waker(), &mut pass);
+                match &mut self.turn {
+                    Some(turn) => turn.enter(cx.waker()),
+                    None => {
+                        for f in files {
+                            register(f, cx.waker(), &mut pass);
+                        }
+                    }
                 }
                 self.armed = true;
                 return core::task::Poll::Ready(!pass.short());

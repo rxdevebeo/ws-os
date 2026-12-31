@@ -136,7 +136,8 @@ async fn open_shm(t: &Thread, path: &str, flags: u64, slot: Slot) -> i64 {
             // Лишнее освобождается после замка: возврат кучи будит ждущих.
             let new = Shm { file, ino, area, _name: Arc::new(charge) };
             let mut all = SHM.lock();
-            // Другое ядро могло успеть раньше, а память у базы одна на всех.
+            // Сейчас имя всегда новое: создание идёт на CPU 0 и выше не ждёт.
+            // Начни оно ждать — память у базы всё равно останется одна на всех.
             let old = all.get(&dir).and_then(|names| names.get(name)).cloned();
             match old {
                 Some(_) if flags & O_EXCL != 0 => return -EEXIST,

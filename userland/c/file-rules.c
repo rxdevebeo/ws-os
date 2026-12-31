@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -581,6 +582,60 @@ static void epolls(void) {
     }
 }
 
+#define OPENERS 4
+static atomic_int open_round, opened;
+static int open_flags, got[OPENERS];
+
+// Spins first: threads that wake up one by one never meet in the kernel.
+static void together(atomic_int *v, int n) {
+    for (int i = 0; atomic_load(v) < n; i++)
+        if (i > 200000) sched_yield();
+}
+
+static void *opener(void *arg) {
+    int me = (int)(intptr_t)arg;
+    for (int n = 1; n <= 2000; n++) {
+        together(&open_round, n);
+        got[me] = open("race-shm", O_RDWR | O_CREAT | open_flags, 0600);
+        atomic_fetch_add(&opened, 1);
+    }
+    return NULL;
+}
+
+// Several threads open one new name at the same moment: the file is one for
+// all, and O_EXCL lets exactly one of them create it.
+static void one_new_name(void) {
+    pthread_t threads[OPENERS - 1];
+    int split = 0, winners = 0;
+    atomic_store(&open_round, 0);
+    for (int i = 1; i < OPENERS; i++)
+        RULE(pthread_create(&threads[i - 1], NULL, opener, (void *)(intptr_t)i) == 0);
+    for (int n = 1; n <= 2000; n++) {
+        struct stat st;
+        ino_t first = 0;
+        int made = 0;
+        open_flags = n % 2 ? 0 : O_EXCL;
+        atomic_store(&opened, 1);
+        atomic_store(&open_round, n);
+        got[0] = open("race-shm", O_RDWR | O_CREAT | open_flags, 0600);
+        together(&opened, OPENERS);
+        for (int i = 0; i < OPENERS; i++) {
+            if (got[i] < 0) continue;
+            made++;
+            if (fstat(got[i], &st)) st.st_ino = 0;
+            if (!first) first = st.st_ino;
+            split += st.st_ino != first;
+            close(got[i]);
+        }
+        winners += made != (open_flags ? 1 : OPENERS);
+        unlink("race-shm");
+    }
+    for (int i = 1; i < OPENERS; i++) pthread_join(threads[i - 1], NULL);
+    if (split || winners) printf("%s: one new name: %d other files, %d rounds with a wrong count\n", area, split, winners);
+    RULE(split == 0);
+    RULE(winners == 0);
+}
+
 int main(int argc, char **argv) {
     char base[512];
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -602,6 +657,8 @@ int main(int argc, char **argv) {
         if (links) removed_directory();
         path_parts();
         changed_in_place();
+        // In /files a name appears when its file is closed: each opener has its own.
+        if (!stored) one_new_name();
         if (i == 1) {
             no_number_for_a_connection();
             two_readers();
