@@ -1658,25 +1658,42 @@ pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64
         FileKind::Random => (len as usize).min(1 << 16),
         _ => (len as usize).min(1 << 20),
     };
+    // Что чтение снимает со входа, должно войти в буфер целиком: обратно не
+    // вернуть. О сокете — [`Socket::recv_to`](super::socket::Socket::recv_to).
+    let taken = match &f.kind {
+        FileKind::EventFd(_) | FileKind::TimerFd(_) => size.min(8),
+        FileKind::Inotify(i) => size.min(i.pending()),
+        _ => 0,
+    };
     // Начало буфера недоступно на запись — EFAULT сразу: иначе ядро сначала
     // готовит мегабайт (из /dev/urandom в отладочной сборке — секунды круга
     // исполнителя, tools/test-sysfuzz-glibc.sh) и выбрасывает его. Хвост буфера
     // проверяет запись: короткое чтение в частично отображённый буфер
     // законно, как в Linux.
-    if size > 0
-        && !t
-            .proc
-            .space
-            .lock()
-            .vma_at(buf)
-            .is_some_and(|v| v.prot.write)
-    {
-        return -EFAULT;
-    }
+    let ready = {
+        let mut space = t.proc.space.lock();
+        let ready = matches!(f.kind, FileKind::Socket(_)) && space.ready(buf, size);
+        if size > 0 && !ready && !space.vma_at(buf).is_some_and(|v| v.prot.write) {
+            return -EFAULT;
+        }
+        if taken > 0 && space.check_write(buf, taken).is_err() {
+            return -EFAULT;
+        }
+        ready
+    };
     let Some(data) = buffer(size) else {
         return -ENOMEM;
     };
     let mut data = copied(&f, data);
+    if let FileKind::Socket(s) = &f.kind {
+        if let Err(e) = f.check_access(false, at.is_some()) {
+            return e;
+        }
+        let got = s.recv_to(&mut data, false, ready, |data, _| {
+            t.proc.space.lock().write(buf, data).map_err(|_| -EFAULT)
+        });
+        return got.map_or_else(|e| e, |n| n as i64);
+    }
     // Программе не досталось ни байта — и позиция прежняя. Очередь занята —
     // её держит этот же вызов: он из нескольких порций.
     let place = at.is_none() && transfer_source(&f).is_ok();
@@ -1916,6 +1933,15 @@ pub fn transfer_source(f: &OpenFile) -> Result<(), i64> {
     Ok(())
 }
 
+/// Длина источника ([`transfer_source`]).
+fn length(f: &OpenFile) -> u64 {
+    match &f.kind {
+        FileKind::Mem(m) => m.len(),
+        FileKind::Data(d) => d.bytes().len() as u64,
+        _ => stored::open_stat(f).map_or(0, |(size, _)| size),
+    }
+}
+
 /// Смещение по указателю `ptr`; `None` — его нет. Новое запишется туда же,
 /// поэтому место проверяется и на запись: после передачи отказывать поздно.
 pub fn read_offset(t: &Thread, ptr: u64) -> Result<Option<u64>, i64> {
@@ -1961,9 +1987,14 @@ pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u6
         let out = file(t, out_fd)?;
         let input = file(t, in_fd)?;
         transfer_source(&input)?;
+        out.check_access(true, false)?;
         let offset = read_offset(t, off_ptr)?;
         let _cursor = cursor(&input, offset)?;
         let start = offset.unwrap_or_else(|| *input.pos.lock());
+        // Передавать нечего — и места в сокете ждать не для чего.
+        if start >= length(&input) {
+            return Ok(0);
+        }
         let count = (count as usize).min(MAX_TRANSFER);
         let n = match &out.kind {
             FileKind::Socket(s) => s.send_from(count, |buf, done| {
@@ -2056,6 +2087,12 @@ pub fn splice(
         let FileKind::Socket(source) = &input.kind else {
             return Err(-EINVAL);
         };
+        // Между концами одного канала байты только поменялись бы местами.
+        if let FileKind::Socket(to) = &out.kind
+            && source.one_pipe(to)
+        {
+            return Err(-EINVAL);
+        }
         // У сокета своего смещения нет.
         if in_ptr != 0 {
             return Err(-ESPIPE);
@@ -2075,23 +2112,35 @@ pub fn splice(
             }
             _ => return Err(-EINVAL),
         };
-        let mut buf = buffer(source.read_size(room as u64)).ok_or(-ENOMEM)?;
-        let n = match source.recv(&mut buf, true) {
-            Err(e) if e == -EAGAIN => return Ok(SPLICE_EMPTY),
-            r => r?,
+        let dgram = source.is_dgram();
+        let size = match dgram {
+            true => source.pending().min(count),
+            false => source.read_size(room as u64),
         };
-        if n == 0 {
-            return Ok(0);
-        }
-        let w = write_bytes(t, &out, &buf[..n], offset);
-        if w < 0 {
-            return Err(w);
-        }
-        source.recv(&mut buf[..w as usize], false)?;
+        let mut buf = buffer(size).ok_or(-ENOMEM)?;
+        let mut came = false;
+        let moved = source.recv_given(&mut buf, |data, _| {
+            came = true;
+            if data.is_empty() {
+                return Ok(0);
+            }
+            match &out.kind {
+                // Часть датаграммы не передать: остаток снялся бы вместе с ней.
+                FileKind::Socket(to) if dgram => to.send_whole(data),
+                _ => match write_bytes(t, &out, data, offset) {
+                    w if w < 0 => Err(w),
+                    w => Ok(w as usize),
+                },
+            }
+        });
+        let w = match moved {
+            Err(e) if e == -EAGAIN && !came => return Ok(SPLICE_EMPTY),
+            r => r?.0 as u64,
+        };
         if let Some(o) = offset {
-            advance(t, &out, out_ptr, Some(o), w as u64)?;
+            advance(t, &out, out_ptr, Some(o), w)?;
         }
-        Ok(w)
+        Ok(w as i64)
     })();
     r.unwrap_or_else(|e| e)
 }

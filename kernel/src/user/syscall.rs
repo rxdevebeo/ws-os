@@ -964,6 +964,9 @@ async fn send_db(t: &mut Thread, out: u64, from: Arc<files::OpenFile>, ptr: u64,
     let Some(to) = files::get(t, out) else {
         return -files::EBADF;
     };
+    if let Err(e) = to.check_access(true, false) {
+        return e;
+    }
     loop {
         let portion = match super::dbfile::portion(t, &from, ptr, len).await {
             Ok(p) => p,
@@ -1670,6 +1673,7 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
                 events,
                 data,
                 reported: None,
+                given: (0, 0),
                 fired: false,
                 quiet: None,
                 waiting: None,
@@ -1699,11 +1703,13 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
 /// Ждёт событий: готовые сразу, иначе до изменения готовности или тайм-аута
 /// (`None` — без тайм-аута, `Some(0)` — не ждать).
 /// Готовые события epoll — не больше `max` (≤ 4096) записей `epoll_event`
-/// по 12 байт; `None` — не хватило памяти. Без ожидания и без памяти
-/// программы: годится и для других ядер (`user::fast`).
-pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Vec<u8>> {
+/// по 12 байт — и номер сбора ([`poll::Epoll::undelivered`]); `None` — не
+/// хватило памяти. Без ожидания и без памяти программы: годится и для других
+/// ядер (`user::fast`).
+pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
     let mut out = crate::memory::try_with_capacity::<u8>(max as usize * 12)?;
     let mut list = ep.interests.lock();
+    let number = ep.collect_number();
     let mut scanned = 0;
     let mut full = false;
     let mut pass = poll::Pass::default();
@@ -1724,6 +1730,7 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
             i.readiness(&mut pass)
         };
         if r != 0 {
+            i.given = (number, (out.len() / 12) as u32);
             out.extend_from_slice(&r.to_le_bytes());
             out.extend_from_slice(&i.data.to_le_bytes());
             i.fired = i.events & poll::EPOLLONESHOT != 0;
@@ -1736,7 +1743,27 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
         list.rotate_left(scanned);
     }
     // Собранное отдаётся и при нехватке: эти события уже отмечены.
-    (!out.is_empty() || !pass.short()).then_some(out)
+    (!out.is_empty() || !pass.short()).then_some((out, number))
+}
+
+/// Выдаёт программе собранные события. Массив доступен не весь — число
+/// вошедших целиком, остальные достанутся следующему вызову.
+fn epoll_deliver(t: &Thread, ep: &poll::Epoll, to: u64, out: &[u8], number: u32) -> i64 {
+    let events = out.as_chunks::<12>().0;
+    let mut space = t.proc.space.lock();
+    if space.write(to, out).is_ok() {
+        return events.len() as i64;
+    }
+    let mut done = 0;
+    while events
+        .get(done)
+        .is_some_and(|e| space.write(to.wrapping_add(done as u64 * 12), e).is_ok())
+    {
+        done += 1;
+    }
+    drop(space);
+    ep.undelivered(number, done as u32);
+    if done > 0 { done as i64 } else { -EFAULT }
 }
 
 /// epoll_pwait и epoll_pwait2: ожидание с маской сигналов из памяти программы.
@@ -1781,14 +1808,11 @@ async fn epoll_wait(
         let files::FileKind::Epoll(ep) = &ep_file.kind else {
             unreachable!()
         };
-        let Some(out) = epoll_collect(ep, max) else {
+        let Some((out, number)) = epoll_collect(ep, max) else {
             return -ENOMEM;
         };
         if !out.is_empty() {
-            return match t.proc.space.lock().write(events, &out) {
-                Ok(()) => (out.len() / 12) as i64,
-                Err(_) => -EFAULT,
-            };
+            return epoll_deliver(t, ep, events, &out, number);
         }
         if deadline.is_some_and(|d| time::uptime_us() >= d) || t.proc.exiting() {
             return 0;

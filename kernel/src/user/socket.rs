@@ -229,6 +229,9 @@ pub struct Socket {
     /// Конец канала `pipe2` ([`Fifo`]), а не сокет: различает их `splice`.
     fifo: AtomicU32,
     pub state: IrqMutex<State>,
+    /// CPU 0 отдаёт прочитанное и ещё не снял его с входа
+    /// ([`Socket::recv_given`]).
+    giving: AtomicBool,
     /// Датаграмм прочитано подряд: с последнего `EAGAIN`, который видела
     /// программа, или опроса готовности ([`UDP_BURST`]).
     burst: AtomicU32,
@@ -504,6 +507,7 @@ impl Socket {
             v6only: AtomicBool::new(false),
             fifo: AtomicU32::new(Fifo::None as u32),
             state: IrqMutex::new("socket", state),
+            giving: AtomicBool::new(false),
             burst: AtomicU32::new(0),
             connecting: AtomicBool::new(false),
             proxy: Arc::new(Proxy(Waiters::new())),
@@ -726,6 +730,12 @@ impl Socket {
             f if f == Fifo::Write as u32 => Fifo::Write,
             _ => Fifo::None,
         }
+    }
+
+    /// Концы одного канала — этот сокет и `other`.
+    pub fn one_pipe(&self, other: &Socket) -> bool {
+        let id = self.with_pipe(pipe::End::pipe_id);
+        id.is_some() && id == other.with_pipe(pipe::End::pipe_id)
     }
 
     /// Какие семейства адресов видит сокет.
@@ -1332,6 +1342,48 @@ impl Socket {
         r
     }
 
+    /// Чтение, которое снимает с входа только отданное: `give` получает байты и
+    /// отвечает, сколько из них ушло. Другое ядро их за это время не возьмёт
+    /// ([`Self::recv_with`]), а на CPU 0 вызов не прерывается. У датаграммы
+    /// остаток пропадает, как в Linux.
+    pub fn recv_given(
+        &self,
+        out: &mut [u8],
+        give: impl FnOnce(&[u8], Option<Addr>) -> Result<usize, i64>,
+    ) -> Result<(usize, Option<Addr>), i64> {
+        self.giving.store(true, Ordering::Relaxed);
+        let r = self.recv_from(out, true).and_then(|(n, from)| {
+            let given = give(&out[..n], from)?;
+            if n == 0 && !self.is_dgram() {
+                return Ok((0, from));
+            }
+            // Байты уже отданы: обрыв соединения этого не отменит.
+            let _ = self.recv_from(&mut out[..given], false);
+            Ok((given, from))
+        });
+        self.giving.store(false, Ordering::Relaxed);
+        r
+    }
+
+    /// Чтение в память программы: `put` копирует туда прочитанное, и не
+    /// вошедшее остаётся в потоке; датаграмма пропадает, как в Linux. `ready` —
+    /// страницы программы на месте ([`AddressSpace::ready`]), копия не откажет:
+    /// смотреть и снимать порознь незачем.
+    pub fn recv_to(
+        &self,
+        out: &mut [u8],
+        peek: bool,
+        ready: bool,
+        put: impl FnOnce(&[u8], Option<Addr>) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        if ready || peek || self.is_dgram() {
+            let (n, from) = self.recv_from(out, peek)?;
+            return put(&out[..n], from).map(|()| n);
+        }
+        self.recv_given(out, |data, from| put(data, from).map(|()| data.len()))
+            .map(|(n, _)| n)
+    }
+
     fn recv_from_inner(&self, out: &mut [u8], peek: bool) -> Result<(usize, Option<Addr>), i64> {
         self.unwatched()?;
         if let State::Interfaces { ref mut reply, .. } = *self.state.lock() {
@@ -1465,13 +1517,17 @@ impl Socket {
 
     /// Чтение потока без промежуточной копии (`user::fast`): `take(данные,
     /// смещение)` забирает их под блокировкой соединения. `-EFAULT` — память
-    /// программы недоступна, всё прочитанное осталось в соединении. Только
+    /// программы недоступна или эти байты уже отдаёт CPU 0
+    /// ([`Self::recv_given`]): всё прочитанное осталось в соединении. Только
     /// [`Self::copies_directly`].
     pub fn recv_with(
         &self,
         max: usize,
-        take: impl FnMut(&[u8], usize) -> bool,
+        mut take: impl FnMut(&[u8], usize) -> bool,
     ) -> Result<usize, i64> {
+        // `take` зовётся под блокировкой соединения, под ней же CPU 0 смотрит
+        // и снимает: отметки до взгляда и после снятия довольно.
+        let take = |data: &[u8], at: usize| !self.giving.load(Ordering::Relaxed) && take(data, at);
         let r = match self.recv_with_inner(max, take) {
             Err(e) if e == -EAGAIN && self.read_closed.load(Ordering::Relaxed) => Ok(0),
             r => r,
@@ -1663,6 +1719,18 @@ impl Socket {
         self.send_to(data, None)
     }
 
+    /// Датаграмма `data` в канал `pipe2` — целиком или никак.
+    pub fn send_whole(&self, data: &[u8]) -> Result<usize, i64> {
+        let r = match *self.state.lock() {
+            State::Pipe { ref end } => pipe_result(end.write_whole(data)),
+            _ => Err(-EINVAL),
+        };
+        if r == Err(-EAGAIN) {
+            self.proxy.0.bump();
+        }
+        r
+    }
+
     /// Запись; у UDP — датаграмма на `to` или адрес из connect.
     pub fn send_to(&self, data: &[u8], to: Option<Addr>) -> Result<usize, i64> {
         let r = self.send_to_inner(data, to);
@@ -1814,6 +1882,9 @@ impl Socket {
         max: usize,
         fill: impl FnMut(&mut [u8], usize) -> Result<usize, i64>,
     ) -> Result<usize, i64> {
+        if max == 0 {
+            return Ok(0);
+        }
         // У датаграмм скорость считает `send_to`.
         let meter = match *self.state.lock() {
             State::Udp { .. } => Meter::Free,
@@ -1849,10 +1920,8 @@ impl Socket {
                 let st = end.state();
                 return if st.reset {
                     Err(-ECONNRESET)
-                } else if st.hangup {
+                } else if st.hangup || st.shut {
                     Err(-EPIPE)
-                } else if max == 0 {
-                    Ok(0)
                 } else {
                     match end.room_for(max).min(max) {
                         0 => Err(-EAGAIN),
@@ -1876,9 +1945,6 @@ impl Socket {
             }
             if !s.may_send() {
                 return Err(failure_of(s).unwrap_or(-EPIPE));
-            }
-            if max == 0 {
-                return Ok(0);
             }
             if !s.can_send() {
                 return Err(-EAGAIN);
@@ -2725,6 +2791,7 @@ pub fn pipe2(t: &mut Thread, fds: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     if let State::Pipe { ref end } = *r.state.lock() {
+        end.mark_fifo();
         end.shutdown_write();
     }
     r.fifo.store(Fifo::Read as u32, Ordering::Relaxed);
@@ -3087,23 +3154,19 @@ pub fn recvfrom(
     let Some(mut data) = buffer(s.read_size(len)) else {
         return -ENOBUFS;
     };
-    match s.recv_from(&mut data, flags & MSG_PEEK != 0) {
-        Ok((n, from)) => {
-            if t.proc.space.lock().write(buf, &data[..n]).is_err() {
-                return -EFAULT;
-            }
-            let r = match from {
-                Some((ip, port)) => put_addr(t, addr, lenp, &encode_addr(s.family, port, ip)),
-                None if s.is_interfaces() => put_addr(t, addr, lenp, &interfaces_addr()),
-                None => 0,
-            };
-            if r < 0 {
-                return r;
-            }
-            n as i64
+    let ready = t.proc.space.lock().ready(buf, data.len());
+    let got = s.recv_to(&mut data, flags & MSG_PEEK != 0, ready, |data, from| {
+        if t.proc.space.lock().write(buf, data).is_err() {
+            return Err(-EFAULT);
         }
-        Err(e) => e,
-    }
+        let r = match from {
+            Some((ip, port)) => put_addr(t, addr, lenp, &encode_addr(s.family, port, ip)),
+            None if s.is_interfaces() => put_addr(t, addr, lenp, &interfaces_addr()),
+            None => 0,
+        };
+        if r < 0 { Err(r) } else { Ok(()) }
+    });
+    got.map_or_else(|e| e, |n| n as i64)
 }
 
 /// sendto без ожидания; адрес назначения нужен UDP без connect.
@@ -3229,48 +3292,54 @@ fn msg_within(
             return -ENOBUFS;
         };
         *budget = budget.saturating_sub(size);
-        let (n, from) = match s.recv_from(&mut data, flags & MSG_PEEK != 0) {
-            Ok(r) => r,
-            Err(e) => return e,
+        let ready = {
+            let space = t.proc.space.lock();
+            let mut left = size;
+            parts().all(|(base, len)| {
+                let len = len.min(left);
+                left -= len;
+                space.ready(base, len)
+            })
         };
-        let copied = n.min(total);
-        let mut space = t.proc.space.lock();
-        let mut done = 0;
-        for (base, len) in parts() {
-            let len = len.min(copied - done);
-            if len > 0 && space.write(base, &data[done..done + len]).is_err() {
-                return -EFAULT;
+        let put = |data: &[u8], from: Option<Addr>| {
+            let copied = data.len().min(total);
+            let mut space = t.proc.space.lock();
+            let mut done = 0;
+            for (base, len) in parts() {
+                let len = len.min(copied - done);
+                if len > 0 && space.write(base, &data[done..done + len]).is_err() {
+                    return Err(-EFAULT);
+                }
+                done += len;
             }
-            done += len;
-        }
-        let truncated = if n > total { MSG_TRUNC } else { 0 };
-        if space.write(msg + 40, &0u64.to_le_bytes()).is_err()
-            || space.write(msg + 48, &truncated.to_le_bytes()).is_err()
-        {
-            return -EFAULT;
-        }
-        // msg_namelen берётся из копии заголовка: программа могла изменить
-        // его после первого чтения.
-        let r = match from {
-            Some((ip, port)) if name != 0 => write_addr(
-                &mut space,
-                name,
-                namelen as u32,
-                msg + 8,
-                &encode_addr(s.family, port, ip),
-            ),
-            None if name != 0 && s.is_interfaces() => {
-                write_addr(&mut space, name, namelen as u32, msg + 8, &interfaces_addr())
+            let truncated = if data.len() > total { MSG_TRUNC } else { 0 };
+            if space.write(msg + 40, &0u64.to_le_bytes()).is_err()
+                || space.write(msg + 48, &truncated.to_le_bytes()).is_err()
+            {
+                return Err(-EFAULT);
             }
-            _ => match space.write(msg + 8, &0u32.to_le_bytes()) {
-                Ok(()) => 0,
-                Err(_) => -EFAULT,
-            },
+            // msg_namelen берётся из копии заголовка: программа могла изменить
+            // его после первого чтения.
+            let r = match from {
+                Some((ip, port)) if name != 0 => write_addr(
+                    &mut space,
+                    name,
+                    namelen as u32,
+                    msg + 8,
+                    &encode_addr(s.family, port, ip),
+                ),
+                None if name != 0 && s.is_interfaces() => {
+                    write_addr(&mut space, name, namelen as u32, msg + 8, &interfaces_addr())
+                }
+                _ => match space.write(msg + 8, &0u32.to_le_bytes()) {
+                    Ok(()) => 0,
+                    Err(_) => -EFAULT,
+                },
+            };
+            if r < 0 { Err(r) } else { Ok(()) }
         };
-        if r < 0 {
-            return r;
-        }
-        copied as i64
+        let got = s.recv_to(&mut data, flags & MSG_PEEK != 0, ready, put);
+        got.map_or_else(|e| e, |n| n.min(total) as i64)
     }
 }
 
@@ -3307,7 +3376,8 @@ pub fn mmsg(t: &mut Thread, fd: u64, vec: u64, count: u64, write: bool, flags: u
             .write(entry + 56, &(r as u32).to_le_bytes())
             .is_err()
         {
-            return -EFAULT;
+            // Прежние сообщения программа уже получила: о них — их число.
+            return if sent > 0 { sent } else { -EFAULT };
         }
         sent += 1;
         if !write && r == 0 {

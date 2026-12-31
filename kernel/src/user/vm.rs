@@ -836,6 +836,25 @@ impl AddressSpace {
         self.copy(va, len, Some(Access::Write), |_, _, _| {})
     }
 
+    /// Все страницы `len` байт с `va` уже есть и открыты программе на запись:
+    /// [`Self::write`] в них не откажет. Ничего не выделяет; `false` — не
+    /// отказ, а «неизвестно».
+    pub fn ready(&self, va: u64, len: usize) -> bool {
+        let need = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let Some(end) = va.checked_add(len as u64).filter(|&end| end <= USER_END) else {
+            return false;
+        };
+        let mut page = if len == 0 { end } else { page_down(va) };
+        while page < end {
+            let entry = self.tables().entry(&Physical, page);
+            if !entry.is_some_and(|e| flags_of(e).contains(need)) {
+                return false;
+            }
+            page += PAGE_SIZE;
+        }
+        true
+    }
+
     /// Отображение `old` вместо прежнего места — на свободном, длиной `len`
     /// (`mremap` с MREMAP_MAYMOVE); возвращает новое начало. Свои страницы
     /// переезжают без копирования, страницы файла (MAP_SHARED) отобразятся
