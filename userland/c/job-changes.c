@@ -32,7 +32,8 @@ int main(int argc, char **argv) {
         for (;;)
             pause();
     if (!strcmp(what, "setup"))
-        return put("/data/db") || put("/data/a-wal") || put("/data/b-wal");
+        return put("/data/db") || put("/data/a-wal") || put("/data/b-wal") || put("/data/c-shm") ||
+               put("/data/d-shm");
     if (!strcmp(what, "reads")) {
         // Так базу открывает на чтение SQLite.
         TRY((fd = open("/data/db", O_RDWR | O_CREAT, 0600)) >= 0);
@@ -44,6 +45,12 @@ int main(int argc, char **argv) {
         close(fd);
         TRY(unlink("/data/db-wal") == 0);
         TRY(mkdir("/data", 0700) == -1 && errno == EEXIST);
+        // Общая память базы в /db — не файл: SQLite строит её заново.
+        TRY((fd = open("/db/x-shm", O_RDWR | O_CREAT, 0600)) >= 0);
+        TRY(ftruncate(fd, 4096) == 0);
+        TRY((map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) != MAP_FAILED);
+        map[0] = 'x';
+        TRY(munmap(map, 4096) == 0 && close(fd) == 0 && unlink("/db/x-shm") == 0);
         // Своё и временное.
         TRY(put("/tmp/x") == 0 && rename("/tmp/x", "/tmp/y") == 0 && unlink("/tmp/y") == 0);
     } else if (!strcmp(what, "protect")) {
@@ -51,6 +58,13 @@ int main(int argc, char **argv) {
         TRY((map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0)) != MAP_FAILED);
         TRY(mprotect(map, 4096, PROT_READ | PROT_WRITE) == 0);
         map[0] = 'd';
+    } else if (!strcmp(what, "map-shm")) {
+        // В /data файл с таким именем — обычный.
+        TRY((fd = open("/data/c-shm", O_RDWR)) >= 0);
+        TRY((map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) != MAP_FAILED);
+        map[0] = 'D';
+    } else if (!strcmp(what, "remove-shm")) {
+        TRY(unlink("/data/d-shm") == 0);
     } else if (!strcmp(what, "rename")) {
         TRY(rename("/data/db", "/data/db-wal") == 0);
     } else if (!strcmp(what, "back")) {

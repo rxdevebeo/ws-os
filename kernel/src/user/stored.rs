@@ -9,7 +9,7 @@
 //! Пути `/db` (`db = true`) разбираются здесь же, а работает с ними
 //! `dbfile.rs`.
 
-use super::files::{self, FileKind, O_APPEND, OpenFile};
+use super::files::{self, FileKind, O_APPEND, OpenFile, Slot};
 use super::pressure;
 use super::{Process, Thread, changes, dbfile};
 use crate::dbstore;
@@ -58,18 +58,34 @@ const COPY: u64 = 256 * 1024;
 
 /// Открытый каталог хранилища.
 pub struct Dir {
-    /// Путь внутри хранилища.
-    path: String,
+    /// Номер каталога: по пути после переноса лежал бы уже другой.
+    id: u64,
+    /// Путь внутри хранилища при открытии.
+    was: String,
     /// Каталог из `/db`, а не из `/files`.
     pub db: bool,
-    /// Последнее имя, отданное `getdents64`.
-    pub last: IrqMutex<Option<String>>,
+    /// Место в списке и последнее имя перед ним, отданное `getdents64`.
+    pub last: IrqMutex<Option<(u64, String)>>,
 }
 
 impl Dir {
-    pub fn new(path: String, db: bool) -> Self {
+    pub fn new(id: u64, was: String, db: bool) -> Self {
         let last = IrqMutex::new("files dir", None);
-        Self { path, db, last }
+        Self { id, was, db, last }
+    }
+
+    /// Тот же каталог для другого открытия.
+    pub fn again(&self) -> Self {
+        Self::new(self.id, self.was.clone(), self.db)
+    }
+
+    /// Нынешнее место каталога; `None` — его удалили.
+    pub fn now(&self) -> Option<Place> {
+        let path = match self.db {
+            true => dbstore::dir_path(self.id, &self.was),
+            false => filestore::dir_path(self.id, &self.was),
+        };
+        path.map(|path| Place { db: self.db, path })
     }
 }
 
@@ -81,11 +97,35 @@ pub struct Place {
     path: String,
 }
 
-/// Место в хранилище, если `path` ведёт в `/files` или `/db`; `follow` —
-/// раскрывать ли ссылку в последнем компоненте. `None` — путь обычного дерева.
+impl Place {
+    /// Путь внутри хранилища.
+    pub fn inner(&self) -> &str {
+        &self.path
+    }
+
+    /// Путь программы.
+    pub fn name(&self) -> String {
+        let mount = if self.db { dbstore::MOUNT } else { MOUNT };
+        let rest = self.path.find('/').map_or("", |i| &self.path[i..]);
+        alloc::format!("{mount}{rest}")
+    }
+
+    /// Номер каталога, в котором лежит имя: по нему файл найдётся и после
+    /// переноса.
+    pub fn parent(&self) -> u64 {
+        let dir = self.path.rsplit_once('/').and_then(|(dir, _)| match self.db {
+            true => dbstore::dir_id(dir),
+            false => filestore::dir_id(dir),
+        });
+        dir.unwrap_or(0)
+    }
+}
+
+/// Место в хранилище, если полный путь `path` ([`files::absolute`]) ведёт в
+/// `/files` или `/db`; `follow` — раскрывать ли ссылку в последнем компоненте. `None` — путь обычного дерева.
 /// Файл по пути с `/` в конце — `ENOTDIR`, как у `Tree::lookup`.
-pub fn place(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<Place>, i64> {
-    let place = find(t, dirfd, path, follow)?;
+pub fn place(t: &Thread, path: &str, follow: bool) -> Result<Option<Place>, i64> {
+    let place = find(t, path, follow)?;
     if let Some(p) = place.as_ref().filter(|_| fs::wants_dir(path))
         && stat(p).is_ok_and(|(mode, ..)| mode != DIR_MODE)
     {
@@ -94,13 +134,12 @@ pub fn place(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<
     Ok(place)
 }
 
-fn find(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<Place>, i64> {
+fn find(t: &Thread, path: &str, follow: bool) -> Result<Option<Place>, i64> {
     let policy = &t.proc.policy;
-    if policy.files.is_none() && policy.db.is_none() || path.is_empty() {
+    if policy.files.is_none() && policy.db.is_none() {
         return Ok(None);
     }
-    let base = files::base_dir(t, dirfd, path)?;
-    let full = fs::normalize(&base, path);
+    let full = fs::normalize("/", path);
     if let Some(inner) = inside(&t.proc, &full) {
         return Ok(Some(inner));
     }
@@ -141,16 +180,6 @@ fn inside(proc: &Process, full: &str) -> Option<Place> {
     Some(Place { db: true, path })
 }
 
-/// Путь программы для пути хранилища.
-fn outside(path: &str) -> String {
-    let rest = path.split_once('/').map_or("", |(_, r)| r);
-    if rest.is_empty() {
-        String::from(MOUNT)
-    } else {
-        alloc::format!("{MOUNT}/{rest}")
-    }
-}
-
 fn is_root(path: &str) -> bool {
     !path.contains('/')
 }
@@ -159,24 +188,31 @@ fn code(r: Result<(), i64>) -> i64 {
     r.err().unwrap_or(0)
 }
 
-pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bool) -> i64 {
-    if db {
-        return dbfile::open(t, path, flags, cloexec).await;
+/// Открывает файл; номер дескриптора `slot` под него уже занят, и отказать в
+/// нём после создания или усечения некому.
+pub async fn open(t: &Thread, p: Place, flags: u64, mut slot: Slot) -> i64 {
+    if let Err(e) = slot.name(p.name()) {
+        return e;
+    }
+    if p.db {
+        return dbfile::open(t, p, flags, slot).await;
     }
     let writing = flags & 3 != 0;
-    let name = outside(&path);
+    let parent = p.parent();
+    let path = p.path;
     let (kind, ino) = match filestore::lookup(&path) {
         Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -EEXIST,
         Ok(Found::Dir(_)) if writing || flags & O_CREAT != 0 => return -EISDIR,
-        Ok(Found::Dir(ino)) => {
-            (FileKind::StoreDir(Dir::new(path, false)), ino)
+        Ok(Found::Dir(id)) => {
+            let ino = filestore::dir_ino(id);
+            (FileKind::StoreDir(Dir::new(id, path, false)), ino)
         }
         Ok(Found::File(_)) if flags & O_DIRECTORY != 0 => return -ENOTDIR,
         Ok(Found::File(f)) if !writing => {
             if flags & O_TRUNC != 0 {
                 return -EPERM;
             }
-            let ino = f.id;
+            let ino = filestore::ino(f.id);
             (FileKind::Stored(Reader::new(f)), ino)
         }
         // Дописать закрытый файл нельзя.
@@ -189,8 +225,8 @@ pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bo
             let old = (flags & O_TRUNC == 0).then_some(f.size);
             match Writer::open(path, true, old) {
                 Ok(w) => {
-                    let id = w.id;
-                    (FileKind::Draft(w), id)
+                    let ino = filestore::ino(w.id);
+                    (FileKind::Draft(w), ino)
                 }
                 Err(e) => return e,
             }
@@ -198,8 +234,8 @@ pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bo
         Err(e) if e == -ENOENT && flags & O_CREAT != 0 && flags & O_DIRECTORY == 0 => {
             match Writer::open(path, flags & O_EXCL == 0, None) {
                 Ok(w) => {
-                    let id = w.id;
-                    (FileKind::Draft(w), id)
+                    let ino = filestore::ino(w.id);
+                    (FileKind::Draft(w), ino)
                 }
                 Err(e) => return e,
             }
@@ -214,7 +250,7 @@ pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bo
         FileKind::StoreDir(_) => DIR_MODE,
         _ => FILE_MODE,
     };
-    files::install_file(&t.proc, kind, name, mode, ino, flags, cloexec)
+    slot.fill(kind, mode, ino, parent, flags)
 }
 
 /// `(st_mode, ino, size, метки)` пути.
@@ -223,8 +259,8 @@ pub fn stat(p: &Place) -> Result<(u32, u64, u64, fs::Times), i64> {
         return dbfile::stat(&p.path);
     }
     Ok(match filestore::lookup(&p.path)? {
-        Found::Dir(ino) => (DIR_MODE, ino, 4096, fs::Times::default()),
-        Found::File(f) => (FILE_MODE, f.id, f.size, fs::Times::at(f.mtime)),
+        Found::Dir(id) => (DIR_MODE, filestore::dir_ino(id), 4096, fs::Times::default()),
+        Found::File(f) => (FILE_MODE, filestore::ino(f.id), f.size, fs::Times::at(f.mtime)),
     })
 }
 
@@ -244,6 +280,38 @@ pub fn open_stat(f: &OpenFile) -> Option<(u64, fs::Times)> {
         FileKind::Db(h) => Some(dbfile::open_stat(h)),
         _ => None,
     }
+}
+
+/// Имён у открытого файла хранилища: 0 — имя удалили или заняли другим.
+pub fn links(f: &OpenFile) -> u32 {
+    let named = match &f.kind {
+        FileKind::Stored(r) => filestore::has_name(&r.file),
+        FileKind::Db(h) => h.stat().is_ok_and(|s| !s.gone),
+        _ => true,
+    };
+    u32::from(named)
+}
+
+/// Нынешний путь открытого файла или каталога хранилища: каталог над ним
+/// могли перенести. `None` — под прежним именем его больше нет.
+pub fn name_now(t: &Thread, f: &OpenFile) -> Option<String> {
+    if let FileKind::StoreDir(d) = &f.kind {
+        return d.now().map(|p| p.name());
+    }
+    let Place { db, path } = inside(&t.proc, &f.path)?;
+    let (dir, name) = path.rsplit_once('/')?;
+    let dir = match db {
+        true => dbstore::dir_path(f.dir, dir),
+        false => filestore::dir_path(f.dir, dir),
+    };
+    let now = Place { db, path: alloc::format!("{}/{name}", dir?) };
+    let same = match &f.kind {
+        FileKind::Stored(r) => filestore::is_named(&now.path, &r.file),
+        // Имя появится, когда файл допишут.
+        FileKind::Draft(_) => true,
+        _ => stat(&now).is_ok_and(|(_, ino, ..)| ino == f.ino),
+    };
+    same.then(|| now.name())
 }
 
 pub fn access(p: &Place, mode: u64) -> i64 {
@@ -272,7 +340,7 @@ pub fn mkdir(t: &Thread, p: &Place) -> i64 {
         return -EEXIST;
     }
     noted(t, code(if p.db {
-        dbstore::mkdir(&p.path)
+        dbfile::mkdir(&p.path)
     } else {
         filestore::mkdir(&p.path)
     }))
@@ -283,12 +351,7 @@ pub fn unlink(t: &Thread, p: &Place, dir: bool) -> i64 {
         return -EBUSY;
     }
     if p.db {
-        let len = stat(p).map_or(1, |(_, _, len, _)| len);
-        let r = dbfile::unlink(&p.path, dir);
-        if r == 0 {
-            changes::emptied(t, &p.path, len);
-        }
-        return r;
+        return dbfile::unlink(t, &p.path, dir);
     }
     noted(t, code(filestore::remove(&p.path, dir)))
 }
@@ -345,6 +408,21 @@ pub fn set_times(f: &OpenFile, mtime: i64) -> i64 {
     }
 }
 
+/// Каталог хранилища для [`FileKind::StoreDir`] и номер его узла.
+pub fn dir(p: &Place) -> Result<(Dir, u64), i64> {
+    let (id, ino) = match p.db {
+        true => match dbstore::lookup(&p.path)? {
+            dbstore::Found::Dir(id) => (id, dbstore::dir_ino(id)),
+            dbstore::Found::File(_) => return Err(-ENOTDIR),
+        },
+        false => match filestore::lookup(&p.path)? {
+            Found::Dir(id) => (id, filestore::dir_ino(id)),
+            Found::File(_) => return Err(-ENOTDIR),
+        },
+    };
+    Ok((Dir::new(id, p.path.clone(), p.db), ino))
+}
+
 /// Блоков по 4 КиБ у области и свободных.
 fn space(t: &Thread, db: bool) -> (u64, u64) {
     let policy = &t.proc.policy;
@@ -370,16 +448,28 @@ pub fn space_of(t: &Thread, f: &OpenFile) -> Option<(u64, u64)> {
     Some(space(t, db))
 }
 
-/// Записи каталога для `getdents64`: (имя, каталог ли, номер) по одной.
-pub fn next_entry(f: &OpenFile, index: u64, last: Option<&str>) -> Option<(String, bool, u64)> {
+/// Запись каталога для `getdents64`: (имя, каталог ли, номер). `dir` —
+/// нынешнее место каталога `f`, `last` — имя, отданное перед ней.
+pub fn next_entry(
+    f: &OpenFile,
+    dir: &Place,
+    index: u64,
+    last: Option<&str>,
+) -> Option<(String, bool, u64)> {
     match index {
         0 => Some((String::from("."), true, f.ino)),
         1 => Some((String::from(".."), true, 0)),
-        _ => match &f.kind {
-            FileKind::StoreDir(d) if d.db => dbstore::child(&d.path, last),
-            FileKind::StoreDir(d) => filestore::child(&d.path, last),
-            _ => None,
-        },
+        _ if dir.db => dbfile::child(&dir.path, last),
+        _ => filestore::child(&dir.path, last),
+    }
+}
+
+/// Имя каталога под номером `n`, с нуля.
+pub fn nth(dir: &Place, n: u64) -> Option<String> {
+    let n = usize::try_from(n).ok()?;
+    match dir.db {
+        true => dbfile::nth(&dir.path, n),
+        false => filestore::nth(&dir.path, n),
     }
 }
 
@@ -390,7 +480,8 @@ pub async fn settle(t: &mut Thread, dirfd: u64, path: u64) {
         return;
     }
     let place = files::read_path(t, path)
-        .and_then(|p| place(t, i64::from(dirfd as i32), &p, false))
+        .and_then(|p| files::absolute(t, i64::from(dirfd as i32), &p))
+        .and_then(|p| place(t, &p, false))
         .ok()
         .flatten();
     if let Some(p) = place.filter(|p| !p.db) {
@@ -409,8 +500,9 @@ pub async fn settle_dir(t: &mut Thread, fd: u64) {
     if let FileKind::StoreDir(d) = &f.kind
         && !d.db
         && *f.pos.lock() == 0
+        && let Some(p) = d.now()
     {
-        filestore::settle(&d.path, true).await;
+        filestore::settle(&p.path, true).await;
     }
 }
 

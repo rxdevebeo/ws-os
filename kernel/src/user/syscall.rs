@@ -51,6 +51,7 @@ const SYS_PREADV2: u64 = 327;
 const SYS_PWRITEV2: u64 = 328;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
 const SYS_READLINK: u64 = 89;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_OPENAT: u64 = 257;
@@ -470,6 +471,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETDENTS64 => files::getdents64(t, a0, a1, a2),
         SYS_GETCWD => files::getcwd(t, a0, a1),
         SYS_CHDIR => files::chdir(t, a0),
+        SYS_FCHDIR => files::fchdir(t, a0),
         SYS_DUP => files::dup(t, a0, None, false),
         SYS_DUP2 => dup_to(t, a0, a1, false).await,
         // dup3 на тот же номер — EINVAL (Linux), а не тихий dup2.
@@ -498,8 +500,8 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_RENAMEAT2 => files::renameat(t, int(a0), a1, int(a2), a3, a4),
         SYS_SYMLINK => files::symlinkat(t, a0, AT_FDCWD, a1),
         SYS_SYMLINKAT => files::symlinkat(t, a0, int(a1), a2),
-        SYS_LINK => files::linkat(t, AT_FDCWD, a0, AT_FDCWD, a1).await,
-        SYS_LINKAT => files::linkat(t, int(a0), a1, int(a2), a3).await,
+        SYS_LINK => files::linkat(t, (AT_FDCWD, a0), (AT_FDCWD, a1), 0).await,
+        SYS_LINKAT => files::linkat(t, (int(a0), a1), (int(a2), a3), a4 & 0xffff_ffff).await,
         SYS_TRUNCATE => files::truncate(t, a0, a1).await,
         SYS_FTRUNCATE => files::ftruncate(t, a0, a1).await,
         SYS_CHMOD => files::fchmodat(t, AT_FDCWD, a0, a1, 0),

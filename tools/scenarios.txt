@@ -173,6 +173,7 @@ secure-boot   full   -        -          tools/test-secure-boot.sh
 abi           full   -        -          tools/test-abi.sh
 abi-diff      full   -        -          tools/test-abi-diff.sh
 file-calls    full   -        -          tools/test-file-calls.sh
+file-rules    full   -        -          tools/test-file-rules.sh
 smp           full   -        -          tools/test-smp.sh
 tls           full   -        -          tools/test-tls.sh
 acme          full   -        -          tools/test-acme.sh

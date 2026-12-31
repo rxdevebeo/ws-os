@@ -405,9 +405,9 @@ impl State {
     }
 
     fn vacant(&self, area: &str) -> Result<(), String> {
-        match self.child(area, None) {
-            None => Ok(()),
-            Some(_) => Err(format!(
+        match self.names.has_children(area) {
+            false => Ok(()),
+            true => Err(format!(
                 "{} is not empty: add --replace to put the new files in its place",
                 area.escape_debug()
             )),

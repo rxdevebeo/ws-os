@@ -7,17 +7,17 @@
 //! Файл `…-shm` (память SQLite, общая для соединений) живёт только в памяти:
 //! его отображают, а после перезапуска SQLite собирает его заново из WAL.
 
-use super::files::{self, FileKind, O_APPEND, OpenFile};
-use super::stored::{self, DIR_MODE, FILE_MODE};
+use super::files::{self, FileKind, O_APPEND, OpenFile, Slot};
+use super::stored::{self, DIR_MODE, FILE_MODE, Place};
 use super::{Thread, changes, pressure};
-use crate::dbstore::{self, Found, Handle, Held, MOUNT, Scope};
+use crate::dbstore::{self, Found, Handle, Held, SHM_INO, Scope};
 use crate::fs::{self, MemFile};
 use crate::sync::IrqMutex;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
@@ -29,6 +29,7 @@ const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const ENOSPC: i64 = 28;
+const ENOTEMPTY: i64 = 39;
 
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
@@ -41,21 +42,48 @@ const MAX_CALL: u64 = 0x7fff_f000;
 /// Одна порция между программой и кэшем страниц.
 const STEP: u64 = 256 * 1024;
 
-/// Номера файлов отдельно от `/data` и корня: SQLite различает файлы по
-/// `(st_dev, st_ino)`. Бит ниже 2^53 — номер цел и в числах JavaScript.
-const INO: u64 = 1 << 48;
-
 const SHM_SUFFIX: &str = "-shm";
 /// Файлов `-shm` в одной области `/db`.
 const SHM_MAX: usize = 1024;
 
-/// Общая память SQLite по пути внутри хранилища.
-static SHM: IrqMutex<BTreeMap<String, Arc<MemFile>>> = IrqMutex::new("db shm", BTreeMap::new());
+/// Файл общей памяти SQLite.
+#[derive(Clone)]
+struct Shm {
+    file: Arc<MemFile>,
+    ino: u64,
+    /// Чья она: область внутри хранилища.
+    area: Arc<str>,
+}
 
-fn shm(path: &str) -> Option<Arc<MemFile>> {
-    path.ends_with(SHM_SUFFIX)
-        .then(|| SHM.lock().get(path).cloned())
-        .flatten()
+/// Общая память SQLite: номер каталога, имя в нём. По пути её нашли бы и
+/// после переноса каталога — на прежнем месте.
+static SHM: IrqMutex<BTreeMap<u64, BTreeMap<String, Shm>>> = IrqMutex::new("db shm", BTreeMap::new());
+
+/// Каталог и имя в нём; ошибка — каталога нет.
+fn split(path: &str) -> Result<(u64, &str), i64> {
+    let (dir, name) = path.rsplit_once('/').ok_or(-ENOTDIR)?;
+    match dbstore::lookup(dir)? {
+        Found::Dir(id) => Ok((id, name)),
+        Found::File(_) => Err(-ENOTDIR),
+    }
+}
+
+fn shm(path: &str) -> Option<Shm> {
+    if !path.ends_with(SHM_SUFFIX) {
+        return None;
+    }
+    let (dir, name) = split(path).ok()?;
+    SHM.lock().get(&dir)?.get(name).cloned()
+}
+
+/// Есть ли общая память в каталоге `path`: пустым он не считается.
+fn shares(path: &str) -> bool {
+    dbstore::dir_id(path).is_some_and(|dir| SHM.lock().contains_key(&dir))
+}
+
+/// Это общая память, а не файл `/data` или `/tmp`.
+pub fn is_shm(f: &OpenFile) -> bool {
+    matches!(f.kind, FileKind::Mem(_)) && f.ino & SHM_INO != 0
 }
 
 /// Процесс завершился, его файлы и отображения отпущены: память баз, которую
@@ -66,53 +94,51 @@ pub struct Sweep;
 
 impl Drop for Sweep {
     fn drop(&mut self) {
-        let gone: Vec<_> = {
+        let gone: Vec<(String, Shm)> = {
             let mut all = SHM.lock();
-            all.extract_if(.., |_, f| Arc::strong_count(f) == 1)
-                .collect()
+            let dirs = all.values_mut();
+            let gone = dirs.flat_map(|dir| dir.extract_if(.., |_, s| Arc::strong_count(&s.file) == 1));
+            let gone = gone.collect();
+            all.retain(|_, dir| !dir.is_empty());
+            gone
         };
         drop(gone);
     }
 }
 
-fn shm_ino(path: &str) -> u64 {
-    INO << 1 | wsos_store::hash(0, path.as_bytes()) & (INO - 1)
-}
-
-/// Путь программы для пути хранилища.
-fn outside(path: &str) -> String {
-    let rest = path.find('/').map_or("", |i| &path[i..]);
-    alloc::format!("{MOUNT}{rest}")
-}
-
-async fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
-    let found = shm(&path);
-    let file = match found {
+async fn open_shm(t: &Thread, path: &str, flags: u64, slot: Slot) -> i64 {
+    /// Номер — у каждого файла свой: прежний, удалённый, бывает ещё открыт.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let (dir, name) = match split(path) {
+        Ok(place) => place,
+        Err(e) => return e,
+    };
+    let Shm { file, ino, .. } = match shm(path) {
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -EEXIST,
-        Some(f) => f,
-        None if flags & O_CREAT == 0 => return -ENOENT,
+        Some(_) if flags & O_DIRECTORY != 0 => return -ENOTDIR,
+        Some(s) => s,
+        None if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 => return -ENOENT,
         None => {
-            // Каталог должен быть.
-            match path.rsplit_once('/').map(|(dir, _)| dbstore::lookup(dir)) {
-                Some(Ok(Found::Dir(_))) => {}
-                Some(Err(e)) => return e,
-                _ => return -ENOTDIR,
-            }
             // Имя живёт в куче ядра, пока базу кто-нибудь держит, и бывает до 4 КиБ.
-            if !crate::memory::heap_allows(2 * path.len() as u64 + 256) {
+            if !crate::memory::heap_allows(2 * path.len() as u64 + 512) {
                 return -ENOMEM;
             }
-            let f = match MemFile::new_tmp(t.proc.tmp.clone()) {
+            let Some(area) = t.proc.policy.db.clone() else { return -ENOENT };
+            let file = match MemFile::new_tmp(t.proc.tmp.clone()) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
             let mut all = SHM.lock();
             // Предел — на область: одна программа не закрывает базы другим.
-            let area = path.find('/').map_or(&path[..], |i| &path[..=i]);
-            if all.keys().filter(|k| k.starts_with(area)).count() >= SHM_MAX {
+            let own = all.values().flat_map(|dir| dir.values()).filter(|s| s.area == area);
+            if own.count() >= SHM_MAX {
                 return -ENOSPC;
             }
-            all.entry(path.clone()).or_insert(f).clone()
+            let ino = SHM_INO | NEXT.fetch_add(1, Ordering::Relaxed);
+            file.names.add(FILE_MODE, ino);
+            let new = Shm { file, ino, area };
+            all.entry(dir).or_default().insert(name.into(), new.clone());
+            new
         }
     };
     if flags & O_TRUNC != 0
@@ -120,46 +146,45 @@ async fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     {
         return e;
     }
-    let ino = shm_ino(&path);
-    let name = outside(&path);
-    files::install_file(&t.proc, FileKind::Mem(file), name, FILE_MODE, ino, flags, cloexec)
+    slot.fill(FileKind::Mem(file), FILE_MODE, ino, dir, flags)
 }
 
-pub async fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
-    if path.ends_with(SHM_SUFFIX) {
-        return open_shm(t, path, flags, cloexec).await;
+/// Открывает файл; номер дескриптора под него уже занят.
+pub async fn open(t: &Thread, p: Place, flags: u64, slot: Slot) -> i64 {
+    let path = p.inner();
+    let found = dbstore::lookup(path);
+    if path.ends_with(SHM_SUFFIX) && !matches!(found, Ok(Found::Dir(_))) {
+        return open_shm(t, path, flags, slot).await;
     }
     let writing = flags & 3 != 0;
-    let name = outside(&path);
     let create = flags & O_CREAT != 0;
-    match dbstore::lookup(&path) {
+    let truncate = writing && flags & O_TRUNC != 0;
+    let mut old = None;
+    match found {
         Ok(_) if create && flags & O_EXCL != 0 => return -EEXIST,
         Ok(Found::Dir(_)) if writing || create => return -EISDIR,
-        Ok(Found::Dir(ino)) => {
-            let kind = FileKind::StoreDir(stored::Dir::new(path, true));
-            return files::install_file(&t.proc, kind, name, DIR_MODE, ino, flags, cloexec);
+        Ok(Found::Dir(id)) => {
+            let kind = FileKind::StoreDir(stored::Dir::new(id, path.into(), true));
+            return slot.fill(kind, DIR_MODE, dbstore::dir_ino(id), 0, flags);
         }
         Ok(Found::File(_)) if flags & O_DIRECTORY != 0 => return -ENOTDIR,
-        Ok(Found::File(_)) => {}
+        Ok(Found::File(f)) => {
+            old = Some(f.len);
+            if truncate {
+                changes::emptied(t, path, f.len);
+                dbstore::shed(f.ino, 0).await;
+            }
+        }
         Err(e) if e == -ENOENT && create && flags & O_DIRECTORY == 0 => {}
         Err(e) => return e,
     }
-    let truncate = writing && flags & O_TRUNC != 0;
-    let mut old = None;
-    if let Ok(Found::File(f)) = dbstore::lookup(&path) {
-        old = Some(f.len);
-        if truncate {
-            changes::emptied(t, &path, f.len);
-            dbstore::shed(f.ino, 0).await;
-        }
-    }
-    match dbstore::open(&path, create, truncate) {
+    match dbstore::open(path, create, truncate) {
         Ok(h) => {
             if old.is_none() {
-                changes::created(t, &path);
+                changes::created(t, path);
             }
-            let ino = h.ino | INO;
-            files::install_file(&t.proc, FileKind::Db(h), name, FILE_MODE, ino, flags, cloexec)
+            let ino = dbstore::ino(h.ino);
+            slot.fill(FileKind::Db(h), FILE_MODE, ino, p.parent(), flags)
         }
         Err(e) => e,
     }
@@ -167,12 +192,12 @@ pub async fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
 
 /// `(st_mode, ino, size, метки)` пути.
 pub fn stat(path: &str) -> Result<(u32, u64, u64, fs::Times), i64> {
-    if let Some(m) = shm(path) {
-        return Ok((FILE_MODE, shm_ino(path), m.len(), m.times()));
+    if let Some(s) = shm(path) {
+        return Ok((FILE_MODE, s.ino, s.file.len(), s.file.times()));
     }
     Ok(match dbstore::lookup(path)? {
-        Found::Dir(ino) => (DIR_MODE, ino, 4096, fs::Times::default()),
-        Found::File(f) => (FILE_MODE, f.ino | INO, f.len, fs::Times::at(f.mtime)),
+        Found::Dir(id) => (DIR_MODE, dbstore::dir_ino(id), 4096, fs::Times::default()),
+        Found::File(f) => (FILE_MODE, dbstore::ino(f.ino), f.len, fs::Times::at(f.mtime)),
     })
 }
 
@@ -183,26 +208,95 @@ pub fn open_stat(h: &Handle) -> (u64, fs::Times) {
     })
 }
 
-pub fn unlink(path: &str, dir: bool) -> i64 {
-    if !dir && path.ends_with(SHM_SUFFIX) {
-        return match SHM.lock().remove(path) {
-            Some(_) => 0,
-            None => -ENOENT,
-        };
+/// Имена общей памяти в каталоге `path` после `after`, по порядку.
+fn shared(dir: u64, after: Option<&str>) -> Option<(String, u64)> {
+    use core::ops::Bound::{Excluded, Unbounded};
+    let all = SHM.lock();
+    let from = after.map_or(Unbounded, Excluded);
+    let (name, s) = all.get(&dir)?.range::<str, _>((from, Unbounded)).next()?;
+    Some((name.clone(), s.ino))
+}
+
+/// Следующее имя каталога: (имя, каталог ли, номер узла).
+pub fn child(path: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
+    let dir = dbstore::dir_id(path)?;
+    let file = dbstore::child(dir, after);
+    match (shared(dir, after), file) {
+        (Some((name, ino)), file) if file.as_ref().is_none_or(|f| name < f.0) => Some((name, false, ino)),
+        (_, file) => file,
     }
-    dbstore::remove(path, dir).err().unwrap_or(0)
+}
+
+/// Имя каталога под номером `n`, с нуля.
+pub fn nth(path: &str, n: usize) -> Option<String> {
+    let dir = dbstore::dir_id(path)?;
+    let extra: Vec<String> = SHM.lock().get(&dir).map_or_else(Vec::new, |d| d.keys().cloned().collect());
+    dbstore::nth(dir, n, &extra)
+}
+
+pub fn mkdir(path: &str) -> Result<(), i64> {
+    if shm(path).is_some() {
+        return Err(-EEXIST);
+    }
+    dbstore::mkdir(path)
+}
+
+pub fn unlink(t: &Thread, path: &str, dir: bool) -> i64 {
+    if let Some(s) = shm(path) {
+        if dir {
+            return -ENOTDIR;
+        }
+        if let Ok((id, name)) = split(path) {
+            let mut all = SHM.lock();
+            if let Some(names) = all.get_mut(&id) {
+                names.remove(name);
+                if names.is_empty() {
+                    all.remove(&id);
+                }
+            }
+        }
+        s.file.names.remove();
+        // Не изменение данных: SQLite строит её заново из журнала.
+        return 0;
+    }
+    if dir && shares(path) {
+        return -ENOTEMPTY;
+    }
+    let len = stat(path).map_or(1, |(_, _, len, _)| len);
+    match dbstore::remove(path, dir) {
+        Ok(()) => {
+            changes::emptied(t, path, len);
+            0
+        }
+        Err(e) => e,
+    }
 }
 
 pub fn rename(from: &str, to: &str, replace: bool) -> i64 {
-    if from.ends_with(SHM_SUFFIX) || to.ends_with(SHM_SUFFIX) {
+    let dir = match stat(from) {
+        Ok((mode, ..)) => mode == DIR_MODE,
+        Err(e) => return e,
+    };
+    if shm(to).is_some() {
+        return match (replace, dir) {
+            (false, _) => -EEXIST,
+            (_, true) => -ENOTDIR,
+            _ => -EACCES,
+        };
+    }
+    // Каталог переезжает вместе с общей памятью в нём, а сама она — нет.
+    if !dir && (from.ends_with(SHM_SUFFIX) || to.ends_with(SHM_SUFFIX)) {
         return -EACCES;
+    }
+    if dir && replace && from != to && shares(to) {
+        return -ENOTEMPTY;
     }
     dbstore::rename(from, to, replace).err().unwrap_or(0)
 }
 
 pub async fn truncate_path(path: &str, len: u64) -> i64 {
-    if let Some(m) = shm(path) {
-        return m.truncate(len).await.err().unwrap_or(0);
+    if let Some(s) = shm(path) {
+        return s.file.truncate(len).await.err().unwrap_or(0);
     }
     match dbstore::open(path, false, false) {
         Ok(h) => truncate(&h, len).await,
@@ -360,7 +454,8 @@ async fn transfer(
             Err(_) => break,
         }
     }
-    if at.is_none() {
+    // Пустая запись в конец файла позицию не двигает.
+    if at.is_none() && total > 0 {
         *f.pos.lock() = start + total;
     }
     if write && total > 0 {

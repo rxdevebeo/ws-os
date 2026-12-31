@@ -3024,13 +3024,18 @@ pub fn accept(t: &mut Thread, fd: u64, addr: u64, lenp: u64, flags: u64) -> i64 
         Err(e) => return e,
     };
     let listener = as_socket(&f);
+    // Сначала номер: соединение, которому его не хватило, остаётся в очереди.
+    let slot = match files::Slot::take(&t.proc, flags & SOCK_CLOEXEC != 0) {
+        Ok(slot) => slot,
+        Err(e) => return e,
+    };
     let conn = match listener.accept(&t.proc.heap, &t.proc.net) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let peer = conn.peer().unwrap_or((0, UNSPECIFIED));
     let family = conn.family;
-    let newfd = files::install_object(t, FileKind::Socket(conn), fd_flags(flags));
+    let newfd = slot.socket(conn, flags & SOCK_NONBLOCK != 0);
     if newfd >= 0 {
         let r = put_addr(t, addr, lenp, &encode_addr(family, peer.0, peer.1));
         if r < 0 {

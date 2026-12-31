@@ -196,7 +196,8 @@ fn place(t: &Thread, path: u64, mask: u32) -> Result<String, i64> {
     if own(&path) {
         return refused(t, &path);
     }
-    let (full, dir) = match stored::place(t, AT_FDCWD, &path, follow)? {
+    let path = files::absolute(t, AT_FDCWD, &path)?;
+    let (full, dir) = match stored::place(t, &path, follow)? {
         Some(place) => {
             stored::stat(&place)?;
             return refused(t, &path);

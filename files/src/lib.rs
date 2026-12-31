@@ -841,10 +841,19 @@ impl Store {
         self.names.walk("", after).map_err(|_| Error::NoMemory)
     }
 
-    /// Следующее имя в каталоге `dir` после `after` (по порядку байт) и его
-    /// узел. Содержимое вложенных каталогов не обходится.
-    pub fn child(&self, dir: &str, after: Option<&str>) -> Option<(&str, &Node)> {
-        self.names.child(dir, after)
+    /// Номер каталога `path` ([`Names::dir_id`]).
+    pub fn dir_id(&self, path: &str) -> Option<u64> {
+        self.names.dir_id(path)
+    }
+
+    /// Нынешний путь каталога по номеру ([`Names::dir_path`]).
+    pub fn dir_path(&self, id: u64, was: &str) -> Option<String> {
+        self.names.dir_path(id, was)
+    }
+
+    /// Имена каталога номер `dir` после `after` ([`Names::children`]).
+    pub fn children(&self, dir: u64, after: Option<&str>) -> impl Iterator<Item = (&str, u64, &Node)> + use<'_> {
+        self.names.children(dir, after)
     }
 
     /// Есть ли что фиксировать: изменения или место, которое освободит
@@ -1021,7 +1030,8 @@ impl Store {
     /// [`MAX_PATH`].
     pub fn rename(&mut self, from: &str, to: &str, replace: bool, most: u64) -> Result<(), Refused> {
         if from == to {
-            return self.names.find(from).map(|_| ()).map_err(gone);
+            self.names.find(from).map_err(gone)?;
+            return if replace { Ok(()) } else { Err(Refused::Exists) };
         }
         // Две: удаление цели и перенос.
         self.ops.try_reserve(2).map_err(|_| Refused::Memory)?;

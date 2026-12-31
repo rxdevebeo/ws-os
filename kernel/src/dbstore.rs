@@ -870,7 +870,10 @@ pub enum Found {
 }
 
 pub struct Stat {
+    /// Номер в хранилище; программа видит [`ino`].
     pub ino: u64,
+    /// Имя удалили или заняли другим файлом.
+    pub gone: bool,
     pub len: u64,
     pub mtime: i64,
 }
@@ -882,8 +885,38 @@ pub fn within(area: &str, path: &str) -> Option<String> {
     (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("{area}{rest}"))
 }
 
-fn dir_ino(path: &str) -> u64 {
-    wsos_store::hash(0, path.as_bytes()) | 1 << 63
+/// Номера узлов `/db` отдельно от `/data`, `/files` и корня: SQLite различает
+/// файлы по `(st_dev, st_ino)`. Биты ниже 2^53 — номер цел и в числах
+/// JavaScript. Второй — у общей памяти SQLite (`dbfile.rs`), третий — у
+/// каталогов.
+const FILE_INO: u64 = 1 << 48;
+pub const SHM_INO: u64 = 1 << 49;
+const DIR_INO: u64 = 1 << 50;
+
+/// Номер узла файла по его номеру в хранилище.
+pub fn ino(id: u64) -> u64 {
+    FILE_INO | id
+}
+
+/// Номер узла каталога `id`.
+pub fn dir_ino(id: u64) -> u64 {
+    DIR_INO | id
+}
+
+/// Нынешний путь каталога `id`, открытого по пути `was`; `None` — его удалили.
+/// Каталог области — всегда на своём месте, хотя загрузка архива и заводит его
+/// заново.
+pub fn dir_path(id: u64, was: &str) -> Option<String> {
+    if !was.contains('/') {
+        return Some(was.into());
+    }
+    let path = with(|s| s.names.dir_path(id, was)).ok()??;
+    (area_of(&path) == area_of(was)).then_some(path)
+}
+
+/// Номер каталога `path`.
+pub fn dir_id(path: &str) -> Option<u64> {
+    with(|s| s.names.dir_id(path)).ok()?
 }
 
 impl State {
@@ -895,6 +928,7 @@ impl State {
         let i = self.inodes.get(&ino).ok_or(EIO)?;
         Ok(Stat {
             ino,
+            gone: i.gone,
             len: i.len,
             mtime: i.mtime,
         })
@@ -981,11 +1015,6 @@ impl State {
         self.areas.get_mut(area_of(path)).ok_or(EIO)
     }
 
-    /// Прямые потомки каталога после имени `after`.
-    fn child(&self, dir: &str, after: Option<&str>) -> Option<(String, Node)> {
-        self.names.child(dir, after).map(|(name, n)| (name.into(), *n))
-    }
-
     /// Имя файла снято: он живёт, пока открыт, и место до тех пор за
     /// областью. Иначе программа держала бы весь диск удалёнными файлами.
     fn forget(&mut self, path: &str, ino: u64) -> Result<(), i64> {
@@ -1059,22 +1088,38 @@ impl State {
 
 pub fn lookup(path: &str) -> Result<Found, i64> {
     with(|s| match s.names.get(path) {
-        Some(Node::Dir) => Ok(Found::Dir(dir_ino(path))),
+        Some(Node::Dir) => Ok(Found::Dir(s.names.dir_id(path).ok_or(EIO)?)),
         Some(&Node::File(ino)) => Ok(Found::File(s.stat(ino)?)),
         None => Err(s.missing(path)),
     })?
 }
 
-/// Следующее имя каталога: (имя, каталог ли, номер).
-pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
-    let (name, node) = with(|s| s.child(dir, after)).ok()??;
-    Some(match node {
-        Node::Dir => {
-            let ino = dir_ino(&alloc::format!("{dir}/{name}"));
-            (name, true, ino)
-        }
-        Node::File(ino) => (name, false, ino),
+/// Следующее имя каталога `dir`: (имя, каталог ли, номер узла).
+pub fn child(dir: u64, after: Option<&str>) -> Option<(String, bool, u64)> {
+    with(|s| {
+        let (name, id, node) = s.names.children(dir, after).next()?;
+        Some(match node {
+            Node::Dir => (name.into(), true, dir_ino(id)),
+            Node::File(id) => (name.into(), false, ino(*id)),
+        })
     })
+    .ok()?
+}
+
+/// Имя каталога `dir` под номером `n`, с нуля; `extra` — имена по порядку,
+/// которых в хранилище нет, а в каталоге они есть.
+pub fn nth(dir: u64, n: usize, extra: &[String]) -> Option<String> {
+    let mut extra = extra.iter().map(String::as_str).peekable();
+    with(|s| {
+        let mut names = s.names.children(dir, None).map(|c| c.0).peekable();
+        let mut all = core::iter::from_fn(|| match (names.peek(), extra.peek()) {
+            (Some(a), Some(b)) if b < a => extra.next(),
+            (Some(_), _) => names.next(),
+            _ => extra.next(),
+        });
+        all.nth(n).map(String::from)
+    })
+    .ok()?
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {

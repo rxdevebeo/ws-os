@@ -23,7 +23,7 @@ jobs:
             scenarios: user,abi,smp
           # Ответы вызовов — те же, что у Linux; файлы на ядре программы.
           - area: linux-answers
-            scenarios: abi-diff,file-calls
+            scenarios: abi-diff,file-calls,file-rules
           - area: frame-reserve
             scenarios: frame-reserve
           - area: storage

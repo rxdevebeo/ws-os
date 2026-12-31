@@ -1813,7 +1813,8 @@ fn spawn_process(
         budget::HeapBudget::new(limit, !policy.serves())
     };
     let fds = policy.budget.fds as usize;
-    let files = files::FdTable::new(fds, heap.clone(), policy.cwd.clone());
+    let cwd = files::first_dir(&policy).ok_or(elf::ElfError::Unsupported("workdir: no such directory"))?;
+    let files = files::FdTable::new(fds, heap.clone(), cwd);
     let main_heap = heap
         .charge(THREAD_HEAP)
         .ok_or(elf::ElfError::Vm(vm::VmError::NoMemory))?;

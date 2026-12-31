@@ -435,17 +435,19 @@ fn listing_skips_what_is_deeper() {
     for dir in ["r", "r/a", "r/a/x", "r/a/x/y", "r/a-b", "r/a.txt", "r/a0", "r-2", "r/z"] {
         s.mkdir(dir).unwrap();
     }
+    let r = s.dir_id("r").unwrap();
     let mut got = Vec::new();
     let mut last: Option<String> = None;
-    while let Some((name, _)) = s.child("r", last.as_deref()) {
+    while let Some((name, ..)) = s.children(r, last.as_deref()).next() {
         got.push(name.to_string());
         last = Some(name.to_string());
     }
     assert_eq!(got, ["a", "a-b", "a.txt", "a0", "z"]);
-    assert!(s.child("r/z", None).is_none() && s.child("none", None).is_none());
+    let empty = s.dir_id("r/z").unwrap();
+    assert!(s.children(empty, None).next().is_none() && s.dir_id("none").is_none());
     // Имя, которое удалили между вызовами, списка не сбивает.
     s.remove("r/a-b", true).unwrap();
-    assert_eq!(s.child("r", Some("a-b")).unwrap().0, "a.txt");
+    assert_eq!(s.children(r, Some("a-b")).next().unwrap().0, "a.txt");
 }
 
 #[test]

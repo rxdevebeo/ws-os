@@ -31,7 +31,7 @@ use wsos_files::{
     At, BLOCK, Block, Bulk, CHUNK, Cipher, Disk as _, Draft, Error, File, NO_KEY, Node, Refused,
     Seal, Store, chunk_at, chunks, data_blocks, from_words, sum_blocks, sum_table, to_words, words,
 };
-use wsos_store::{BlockBuf, Guard as _, hash, hash_pages};
+use wsos_store::{BlockBuf, Guard as _, hash_pages};
 
 pub const MOUNT: &str = "/files";
 
@@ -69,6 +69,7 @@ const QUEUE_WAITS: usize = 8;
 const NAMES_MOST: u64 = 2 * 4096 + NAME_HEAP;
 
 const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
 const EIO: i64 = -5;
 const ENOMEM: i64 = -12;
 const EXDEV: i64 = -18;
@@ -826,17 +827,55 @@ pub fn within(area: &str, path: &str) -> Option<String> {
     (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("{area}{rest}"))
 }
 
-/// Номер узла каталога: имён каталогов формат не нумерует.
-fn dir_ino(path: &str) -> u64 {
-    hash(0, path.as_bytes()) | 1 << 63
+/// Номера узлов `/files` отдельно от остальных деревьев: программы (`cp`, `mv`,
+/// SQLite) узнают файл по `(st_dev, st_ino)`. Биты ниже 2^53 — номер цел и в
+/// числах JavaScript.
+const FILE_INO: u64 = 1 << 51;
+const DIR_INO: u64 = FILE_INO | 1 << 50;
+
+/// Номер узла файла.
+pub fn ino(id: u64) -> u64 {
+    FILE_INO | id
 }
 
 pub fn lookup(path: &str) -> Result<Found, i64> {
     with(|s| match s.store.get(path) {
-        Some(Node::Dir) => Ok(Found::Dir(dir_ino(path))),
+        Some(Node::Dir) => Ok(Found::Dir(s.store.dir_id(path).ok_or(EIO)?)),
         Some(Node::File(f)) => Ok(Found::File(f.clone())),
         None => Err(missing(&s.store, path)),
     })?
+}
+
+/// Номер узла каталога `id`.
+pub fn dir_ino(id: u64) -> u64 {
+    DIR_INO | id
+}
+
+/// Нынешний путь каталога `id`, открытого по пути `was`; `None` — его удалили.
+/// Каталог области — всегда на своём месте, хотя загрузка архива и заводит его
+/// заново.
+pub fn dir_path(id: u64, was: &str) -> Option<String> {
+    if !was.contains('/') {
+        return Some(was.into());
+    }
+    let path = with(|s| s.store.dir_path(id, was)).ok()??;
+    (area_of(&path) == area_of(was)).then_some(path)
+}
+
+/// Номер каталога `path`.
+pub fn dir_id(path: &str) -> Option<u64> {
+    with(|s| s.store.dir_id(path)).ok()?
+}
+
+/// Лежит ли под именем `path` файл `file`.
+pub fn is_named(path: &str, file: &Arc<File>) -> bool {
+    let same = |n: &Node| matches!(n, Node::File(f) if Arc::ptr_eq(f, file));
+    with(|s| s.store.get(path).is_some_and(same)).unwrap_or(false)
+}
+
+/// Осталось ли у открытого файла имя.
+pub fn has_name(file: &Arc<File>) -> bool {
+    with(|s| !s.store.unnamed(file)).unwrap_or(true)
 }
 
 /// Код для имени, которого нет: файл вместо каталога в пути — ENOTDIR.
@@ -856,7 +895,7 @@ pub async fn settle(path: &str, dir: bool) {
     let drafts: Vec<Arc<Writer>> = with(|s| {
         s.drafts.retain(|w| w.strong_count() > 0);
         let all = s.drafts.iter().filter_map(Weak::upgrade);
-        all.filter(|w| match w.path.strip_prefix(path) {
+        all.filter(|w| match w.now(s).as_deref().and_then(|p| p.strip_prefix(path)) {
             Some(rest) => rest.is_empty() || dir && rest.starts_with('/'),
             None => false,
         })
@@ -886,18 +925,38 @@ pub async fn settle(path: &str, dir: bool) {
     }
 }
 
-/// Следующее имя каталога: (имя, каталог ли, номер).
+/// Следующее имя каталога `dir`: (имя, каталог ли, номер узла).
 pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
     with(|s| {
-        s.store.child(dir, after).map(|(name, node)| match node {
-            Node::Dir => {
-                let path = alloc::format!("{dir}/{name}");
-                (name.into(), true, dir_ino(&path))
-            }
-            Node::File(f) => (name.into(), false, f.id),
+        let dir = s.store.dir_id(dir)?;
+        let (name, id, node) = s.store.children(dir, after).next()?;
+        Some(match node {
+            Node::Dir => (name.into(), true, dir_ino(id)),
+            Node::File(f) => (name.into(), false, ino(f.id)),
         })
     })
     .ok()?
+}
+
+/// Имя каталога `dir` под номером `n`, с нуля.
+pub fn nth(dir: &str, mut n: usize) -> Option<String> {
+    /// Имён за один захват: прерывания закрыты, а имён бывает миллион.
+    const PART: usize = 4096;
+    let mut last: Option<String> = None;
+    loop {
+        let skip = n.min(PART - 1);
+        last = with(|s| {
+            let dir = s.store.dir_id(dir)?;
+            let mut names = s.store.children(dir, last.as_deref());
+            names.nth(skip).map(|c| c.0.into())
+        })
+        .ok()?;
+        last.as_ref()?;
+        if n == skip {
+            return last;
+        }
+        n -= skip + 1;
+    }
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
@@ -1563,8 +1622,10 @@ async fn write_behind(w: Arc<Writer>, mut items: Vec<(u64, Frame)>) {
 
 /// Файл, который пишется. Имя в каталоге появится в [`Writer::finish`].
 pub struct Writer {
-    /// Путь внутри хранилища, с областью.
+    /// Путь внутри хранилища, с областью, каким он был при открытии.
     path: String,
+    /// Номер каталога: его могли перенести, пока файл писали ([`Writer::now`]).
+    dir: u64,
     pub id: u64,
     cipher: Option<Cipher>,
     /// Заменить прежний файл с этим именем.
@@ -1591,11 +1652,13 @@ pub struct Writer {
 impl Writer {
     /// `old` — длина прежнего файла, если его открыли без `O_TRUNC`.
     pub fn open(path: String, replace: bool, old: Option<u64>) -> Result<Arc<Self>, i64> {
-        let (id, replaced, cipher) = with(|s| {
+        let (dir, id, replaced, cipher) = with(|s| {
             if !(replace && s.file_blocks(&path).is_some()) {
                 s.store.may_create(&path).map_err(refusal)?;
                 s.name_fits(&path)?;
             }
+            let dir = path.rsplit_once('/').and_then(|(dir, _)| s.store.dir_id(dir));
+            let dir = dir.ok_or(EIO)?;
             let u = s.usage(&path)?;
             if u.drafts >= MAX_DRAFTS {
                 return Err(EMFILE);
@@ -1605,10 +1668,11 @@ impl Writer {
                 Some(Node::File(f)) if replace => Some(Arc::downgrade(f)),
                 _ => None,
             };
-            Ok((s.store.new_id(), replaced, s.store.cipher().cloned()))
+            Ok((dir, s.store.new_id(), replaced, s.store.cipher().cloned()))
         })??;
         let w = Arc::new(Self {
             path,
+            dir,
             id,
             cipher,
             replace,
@@ -1660,8 +1724,19 @@ impl Writer {
         self.exact.store(true, Ordering::Relaxed);
     }
 
-    fn unchanged(&self, s: &State) -> bool {
-        match (s.store.get(&self.path), &self.replaced) {
+    /// Нынешний путь имени, которое получит файл: в том же каталоге, куда бы
+    /// его ни перенесли. `None` — каталог удалили.
+    fn now(&self, s: &State) -> Option<String> {
+        let (dir, name) = self.path.rsplit_once('/')?;
+        if !dir.contains('/') {
+            return Some(self.path.clone());
+        }
+        let dir = s.store.dir_path(self.dir, dir)?;
+        (area_of(&dir) == area_of(&self.path)).then(|| alloc::format!("{dir}/{name}"))
+    }
+
+    fn unchanged(&self, s: &State, path: &str) -> bool {
+        match (s.store.get(path), &self.replaced) {
             (Some(Node::File(f)), Some(old)) => old.as_ptr() == Arc::as_ptr(f),
             (None, None) => true,
             _ => false,
@@ -2022,7 +2097,8 @@ impl Writer {
             return Err(EIO);
         }
         with_names(&self.path, |s| {
-            if self.exact.load(Ordering::Relaxed) && !self.unchanged(s) {
+            let path = &*self.now(s).ok_or(ENOENT)?;
+            if self.exact.load(Ordering::Relaxed) && !self.unchanged(s, path) {
                 return Err(ESTALE);
             }
             s.unsure.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -2035,26 +2111,26 @@ impl Writer {
                 extents: Vec::new(),
             };
             let replaced = match self.replace {
-                true => s.doomed(&self.path)?,
+                true => s.doomed(path)?,
                 false => None,
             };
             match replaced {
-                None => s.name_fits(&self.path)?,
-                Some(_) => s.queue_fits(&self.path, NAME_HEAP + 2 * self.path.len() as u64)?,
+                None => s.name_fits(path)?,
+                Some(_) => s.queue_fits(path, NAME_HEAP + 2 * path.len() as u64)?,
             }
             let (held, used) = (b.draft.blocks(), file.blocks());
             let file = s
                 .store
-                .finish(&mut b.draft, &self.path, file, self.replace)
+                .finish(&mut b.draft, path, file, self.replace)
                 .map_err(refusal)?;
             s.unsure.push(Unsure {
                 file: Arc::downgrade(&file),
                 since,
             });
             if replaced.is_some() {
-                s.dropped(&self.path, replaced);
+                s.dropped(path, replaced);
             }
-            let u = s.usage(&self.path)?;
+            let u = s.usage(path)?;
             u.names += 1;
             u.blocks = u.blocks.saturating_sub(held - used);
             u.drafts = u.drafts.saturating_sub(1);
