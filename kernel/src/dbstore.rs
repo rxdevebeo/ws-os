@@ -2460,10 +2460,13 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
             continue;
         }
         r?;
+        // Очистка места удалённых файлов — не за счёт тех, чьи данные пишутся.
+        let begun = crate::time::uptime_us();
         let reaping = reap().await?;
+        let reaped = crate::time::uptime_us() - begun;
         write_plan(half, pin && !more, owed).await?;
         if !shares.is_empty() {
-            state(|s| s.account(&shares, crate::time::uptime_us() - start))?;
+            state(|s| s.account(&shares, crate::time::uptime_us() - start - reaped))?;
         }
         match (more, reaping) {
             (true, _) => {}
