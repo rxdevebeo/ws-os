@@ -357,7 +357,7 @@ impl Charge {
         self.bytes += core::mem::take(&mut other.bytes);
     }
 
-    /// Оставляет в записи (не туннеля) `keep` байт; остальное — в ответе, вернуть его
+    /// Оставляет в записи `keep` байт; остальное — в ответе, вернуть его
     /// (сбросить) можно вне чужих блокировок: сброс будит ждущих.
     pub fn split_above(&mut self, keep: u64) -> Option<Charge> {
         let rest = self.bytes.checked_sub(keep).filter(|&n| n > 0)?;
@@ -365,7 +365,7 @@ impl Charge {
         Some(Charge {
             budget: self.budget.clone(),
             bytes: rest,
-            tunnel: false,
+            tunnel: self.tunnel,
         })
     }
 }

@@ -613,6 +613,7 @@ impl Socket {
                 Err(pipe::PipeError::Reset) => -ECONNRESET,
                 Err(pipe::PipeError::Closed) => marks(0, false, true),
                 Err(pipe::PipeError::Fault) => -EFAULT,
+                Err(pipe::PipeError::NoMemory) => -ENOBUFS,
             },
             _ => -ENOTCONN,
         }
@@ -1384,6 +1385,7 @@ impl Socket {
                 Err(pipe::PipeError::Reset) => Err(-ECONNRESET),
                 Err(pipe::PipeError::Closed) => Ok((0, None)),
                 Err(pipe::PipeError::Fault) => Err(-EFAULT),
+                Err(pipe::PipeError::NoMemory) => Err(-ENOBUFS),
             };
         }
         let handle = self.handle().ok_or(-ENOTCONN)?;
@@ -2381,6 +2383,7 @@ fn pipe_result(r: Result<usize, pipe::PipeError>) -> Result<usize, i64> {
         Err(pipe::PipeError::Closed) => Err(-EPIPE),
         Err(pipe::PipeError::Reset) => Err(-ECONNRESET),
         Err(pipe::PipeError::Fault) => Err(-EFAULT),
+        Err(pipe::PipeError::NoMemory) => Err(-ENOBUFS),
     }
 }
 

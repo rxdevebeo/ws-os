@@ -53,6 +53,8 @@ pub enum PipeError {
     /// Память программы недоступна, в канале ничего не изменилось
     /// ([`End::read_with`], [`End::write_with`]).
     Fault,
+    /// Нет памяти под первые байты: канал пуст, и разбудить пишущего некому.
+    NoMemory,
 }
 
 impl core::fmt::Display for PipeError {
@@ -227,6 +229,31 @@ impl Inner {
         self.grow[side] = self.grow[side].max(self.cap[side]);
         self.cap[side] = self.start[side];
         self.data[side].shrink_to(self.start[side]);
+    }
+}
+
+impl Inner {
+    /// Программа закрыла свой конец. Присланное ей больше никто не прочтёт, а её
+    /// ответ ещё читает входная точка: за ним запись о куче остаётся, пока жив
+    /// канал, — иначе медленные клиенты держали бы буферы сверх предела.
+    /// Возвращает лишнее, сбросить вне блокировки.
+    fn left_by_program(&mut self) -> Option<Charge> {
+        self.data[GATEWAY] = Ring::new();
+        let mut all = self.charge.take();
+        for mut more in self.more.iter_mut().filter_map(Option::take) {
+            match &mut all {
+                Some(all) => all.absorb(&mut more),
+                None => all = Some(more),
+            }
+        }
+        // Выросшее сверх обычного числится в [`GROWN`].
+        let kept = self.data[PROGRAM].capacity().min(self.full[PROGRAM]);
+        if kept == 0 {
+            return all;
+        }
+        let rest = all.as_mut().and_then(|c| c.split_above(kept as u64));
+        self.charge = all;
+        rest
     }
 }
 
@@ -546,13 +573,20 @@ impl End {
         if room == 0 {
             return Err(PipeError::WouldBlock);
         }
-        let n = room.min(len);
+        let mut n = room.min(len);
         // Удвоением, но не дальше ёмкости: на неё рассчитан учёт кучи.
         let (queued, held) = (s.data[side].len(), s.data[side].capacity());
         let want = (2 * held).clamp(queued + n, s.cap[side]);
         if held < queued + n && s.data[side].reserve(want).is_err() {
-            s.starved[side] = true;
-            return Err(PipeError::WouldBlock);
+            // Памяти мало: сколько войдёт в то, что есть.
+            n = held - queued;
+            if n == 0 && queued == 0 {
+                return Err(PipeError::NoMemory);
+            }
+            if n == 0 {
+                s.starved[side] = true;
+                return Err(PipeError::WouldBlock);
+            }
         }
         if !put(&mut s.data[side], n) {
             return Err(PipeError::Fault);
@@ -781,7 +815,7 @@ impl Drop for End {
             let mut s = self.pipe.inner.lock();
             s.gone[self.side] = true;
             s.torn[self.peer()] = s.unix && !s.data[self.peer()].is_empty();
-            (self.side == PROGRAM).then(|| (s.charge.take(), core::mem::take(&mut s.more)))
+            (self.side == PROGRAM).then(|| s.left_by_program())
         };
         drop(held);
         self.pipe.wake(self.peer());
@@ -1160,7 +1194,7 @@ pub async fn tunnel(
                     }
                     let k = room.min(tmp.len());
                     match up.read(&mut tmp[..k], false) {
-                        Ok((0, _)) | Err(PipeError::Closed | PipeError::Reset | PipeError::Fault) => {
+                        Ok((0, _)) | Err(PipeError::Closed | PipeError::Reset | PipeError::Fault | PipeError::NoMemory) => {
                             done = true;
                             break;
                         }
@@ -1399,7 +1433,7 @@ pub async fn tunnel_pipes(
                         let k = room.min(tmp.len());
                         match from.read(&mut tmp[..k], false) {
                             Ok((0, _))
-                            | Err(PipeError::Closed | PipeError::Reset | PipeError::Fault) => {
+                            | Err(PipeError::Closed | PipeError::Reset | PipeError::Fault | PipeError::NoMemory) => {
                                 done = true;
                                 break;
                             }
