@@ -804,7 +804,8 @@ pub fn set_state_hook(f: StateHook) -> Result<(), StateHook> {
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]
 pub struct TxBufferHooks {
-    pub alloc: fn(usize) -> Option<alloc::vec::Vec<u8>>,
+    /// `true` — у сокета нет начального буфера ([`Socket::set_tx_start`]).
+    pub alloc: fn(usize, bool) -> Option<alloc::vec::Vec<u8>>,
     pub free: fn(alloc::vec::Vec<u8>),
     /// Большой буфер приёма ([`Socket::set_rx_grow`]) и его возврат.
     /// `true` — сокет со своим пределом ([`Socket::set_rx_allowance`]).
@@ -2478,7 +2479,7 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn take_usual(&mut self, hooks: &TxBufferHooks, size: usize) -> Option<alloc::vec::Vec<u8>> {
         if self.tx_start == 0 {
-            return (hooks.alloc)(self.tx_lazy);
+            return (hooks.alloc)(self.tx_lazy, true);
         }
         let absent = self.tx_buffer.capacity() == 0;
         let room = self.tx_start - self.tx_buffer.len();
@@ -2490,7 +2491,7 @@ impl<'a> Socket<'a> {
             }
             self.tx_full_denied = true;
         }
-        if absent { (hooks.alloc)(self.tx_start) } else { None }
+        if absent { (hooks.alloc)(self.tx_start, false) } else { None }
     }
 
     /// WSOS: взять буфер отправки под запись `size` байт (0 — неизвестно
@@ -7690,7 +7691,7 @@ mod test {
 
     fn set_test_hooks() {
         let _ = set_tx_buffer_hooks(TxBufferHooks {
-            alloc: |n| Some(alloc::vec![0; n]),
+            alloc: |n, _| Some(alloc::vec![0; n]),
             free: drop,
             alloc_rx: |n, _| (n < REFUSED_RX).then(|| alloc::vec![0; n]),
             free_rx: |_, _| (),

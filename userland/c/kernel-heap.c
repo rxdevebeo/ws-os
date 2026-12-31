@@ -5,6 +5,7 @@
 //             диска на каждую;
 //   names   — имена в /db с путём почти в 4096 байт: место кончается раньше,
 //             чем куча ядра.
+// С доводом `hold` занимает кучу ядра именами `-shm` в /db и держит её.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -151,8 +152,30 @@ static void mapped(void) {
     if (made[1] + 200 < made[0]) die("munmap does not return the charge");
 }
 
-int main(void) {
+// Имя `-shm` живёт в куче ядра, пока файл открыт, и записано на программу.
+static void hold(void) {
+    char path[4096], part[201];
+    memset(part, 'n', 200);
+    part[200] = 0;
+    int len = snprintf(path, sizeof path, "/db");
+    while (len < 3700) {
+        len += snprintf(path + len, sizeof path - len, "/%s", part);
+        if (mkdir(path, 0755) && errno != EEXIST) die("mkdir in /db");
+    }
+    int held = 0;
+    for (; held < 1000; held++) {
+        snprintf(path + len, sizeof path - len, "/%d-shm", held);
+        if (open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644) < 0) break;
+    }
+    printf("held: %d names, %s\n", held, strerror(errno));
+}
+
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "hold")) {
+        hold();
+        sleep(100000);
+    }
     waiters();
     links();
     mapped();
