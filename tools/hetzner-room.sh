@@ -52,5 +52,5 @@ all)
     up
     run
     ;;
-*) sed -n '2,15p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

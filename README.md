@@ -252,7 +252,8 @@ Each procedure is recorded in the signed journal.
   until the owner enters the spare key.
 - **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
   touch per release. A code-only key for CI or an AI agent can change program
-  files but not the manifest, the kernel, or `wsos-out` and its rules (`out.toml`).
+  files but not the manifest, the kernel, the programs `wsos-out`, `wsos-tls` and
+  `wsos-acme`, or the rules of `wsos-out` (`out.toml`).
   Everything else a program runs or reads from the release is a program file: a script
   of a `before` job too. A release can be bound to named
   servers (`release_target`). The same rules apply when a release is stored and when

@@ -175,5 +175,5 @@ balance)
     "$java" -cp "$kafka/libs/*" org.apache.kafka.tools.LeaderElectionCommand --bootstrap-server 127.0.0.1:18072,127.0.0.1:18073,127.0.0.1:18074 \
         --election-type preferred --all-topic-partitions >/dev/null
     ;;
-*) sed -n '2,26p' "$self"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$self"; exit 2 ;;
 esac

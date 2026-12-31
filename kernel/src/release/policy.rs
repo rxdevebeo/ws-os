@@ -7,7 +7,7 @@
 //! - выпуск назначен этому серверу (`release_target`);
 //! - `profile = "unrestricted"` приносит только образ;
 //! - ключ только для кода (`release/code.pub`) не меняет прав, ядра и файлов
-//!   шлюза `wsos-out` ([`gateway_change`]);
+//!   программ WS-OS — `wsos-out`, `wsos-tls`, `wsos-acme` ([`gateway_change`]);
 //! - ядро выпуска не старее записанной на томе эпохи безопасности;
 //! - ядро выпуска не подписано ключом, отозванным на томе ([`REVOKED_FILE`]).
 //!
@@ -158,8 +158,8 @@ fn unrestricted(m: &Manifest) -> Option<&str> {
     all.find(|p| p.profile.is_unrestricted()).map(|p| p.name.as_str())
 }
 
-/// Повторяет ли выпуск образ: тот же манифест и ядро образа. Выпуск со шлюзом
-/// `wsos-out` может отличаться его правилами: о нём решает `release set`.
+/// Повторяет ли выпуск образ: тот же манифест и ядро образа. Выпуск с
+/// программами WS-OS может отличаться их файлами: о нём решает `release set`.
 pub(super) fn as_image(m: &Manifest, own_kernel: bool) -> bool {
     !own_kernel && gateway::paths(m).is_empty() && wsos_manifest::rights::code_only(*IMAGE.lock(), m).is_ok()
 }
@@ -367,6 +367,21 @@ pub(super) async fn gateway_files(generation: u32, m: &Manifest) -> Vec<(String,
     out
 }
 
+/// Оставляет в `have` только то, что назвал раздел: выпуск, принятый прежним
+/// ядром, перечисляет лишь файлы `wsos-out`. Нового `release set` такой не
+/// пройдёт ([`gateway_change`]).
+fn named_only(section: Option<&[u8]>, have: &mut Vec<(String, Sha)>) {
+    if let Some(named) = section.and_then(configs::parse_section) {
+        have.retain(|(p, _)| named.iter().any(|(n, _)| n == p));
+    }
+}
+
+/// Чем файлы принятого раньше выпуска расходятся с его разделом.
+pub(super) fn not_as_listed(section: Option<&[u8]>, mut have: Vec<(String, Sha)>) -> Option<String> {
+    named_only(section, &mut have);
+    gateway_differs(section, &have)
+}
+
 /// Чем раздел выпуска расходится с файлами `have`. Без шлюза раздел не нужен.
 pub(super) fn gateway_differs(section: Option<&[u8]>, have: &[(String, Sha)]) -> Option<String> {
     if have.is_empty() {
@@ -374,12 +389,12 @@ pub(super) fn gateway_differs(section: Option<&[u8]>, have: &[(String, Sha)]) ->
     }
     let Some(named) = section.and_then(configs::parse_section) else {
         return Some(String::from(
-            "the release does not list the files of wsos-out: build it with a newer wsos",
+            "the release does not list the files of the WS-OS programs: build it with a newer wsos",
         ));
     };
     let changed = gateway::changed(have, &named);
     (!changed.is_empty()).then(|| {
-        alloc::format!("the files or rules of wsos-out change: {}", changed.join(", "))
+        alloc::format!("files of the WS-OS programs change: {}", changed.join(", "))
     })
 }
 
@@ -447,7 +462,7 @@ fn gateway_refusal_at_boot() -> Option<String> {
         };
         have.push((String::from(path), sha));
     }
-    let why = gateway_differs(Some(section), &have);
+    let why = not_as_listed(Some(section), have);
     *DONE.lock() = Some(why.clone());
     why
 }

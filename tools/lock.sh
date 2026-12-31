@@ -58,5 +58,5 @@ case ${1:-} in
     "") generate >image.lock; echo "image.lock: $(grep -vc '^#' image.lock) записей" ;;
     check)
         if diff -u image.lock <(generate); then echo "image.lock совпадает"; else echo "image.lock устарел: tools/lock.sh" >&2; exit 1; fi ;;
-    *) sed -n '2,10p' "$0"; exit 2 ;;
+    *) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

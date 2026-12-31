@@ -30,7 +30,7 @@ trust_net=${TRUST_NET:-172.31.0.0/16}
 # out/aws/profile-СЦЕНАРИЙ.txt.
 profile=${PROFILE:-0}
 [[ $kind == wsos ]] || profile=0
-[[ $kind == wsos || $kind == linux ]] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ $kind == wsos || $kind == linux ]] || { sed -n '1d;/^#/!q;p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 port=$(awk '/HTTP_PORT:/ { gsub(";", ""); print $NF }' kernel/src/config.rs)
 aws() { python3 -I tools/aws.py "$@"; }
 mkdir -p out/aws

@@ -23,7 +23,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cmd=${1:-}
-[[ -n $cmd ]] || { sed -n '2,21p' "$0"; exit 2; }
+[[ -n $cmd ]] || { sed -n '1d;/^#/!q;p' "$0"; exit 2; }
 shift
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/wsos_cherry}
 CHERRY_PROJECT=${CHERRY_PROJECT:-299898}
@@ -141,5 +141,5 @@ status)
     capi GET "/servers/$id" | json "f\"{d['id']} {d.get('status')} {d.get('plan', {}).get('slug')}\""
     echo "адрес: $(server_ip)"
     ;;
-*) sed -n '2,21p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

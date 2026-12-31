@@ -167,7 +167,7 @@ build)
 check) check "${2:-}" ;;
 test) test_image "${2:-}" ;;
 *)
-    sed -n '2,26p' "$0" >&2
+    sed -n '1d;/^#/!q;p' "$0" >&2
     exit 2
     ;;
 esac

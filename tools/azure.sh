@@ -147,7 +147,7 @@ down)
     rm -f "$dir/image" "$dir/storage" "$dir/ip" "$dir/ssh_key" "$dir/ssh_key.pub" "$dir/known_hosts"
     ;;
 *)
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '1d;/^#/!q;p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
