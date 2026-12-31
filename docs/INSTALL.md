@@ -362,6 +362,9 @@ volume.
 
 ## After the installation
 
+`wsos doctor HOST` names the steps for the journal key and the spare key of a TPM until
+they are done.
+
 - [ ] Limit SSH to your addresses: `ssh_allow` or `ssh HOST allow ssh add`.
 - [ ] Give the journal a key that is not in the image, and keep it on your side:
 

@@ -250,7 +250,8 @@ ssh HOST log --since 7d --grep ssh-command
 
 `--grep audit` shows all of them.
 
-After the installation replace the first key with one that was never on the server:
+After the installation replace the first key with one that was never on the server. Until
+then `ssh HOST status` and `wsos doctor HOST` remind you:
 
 ```bash
 openssl rand -hex 32 > journal.hex

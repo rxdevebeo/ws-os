@@ -179,6 +179,7 @@ copies() { # copies ЧИСЛО: столько копий ключа на том
 }
 host_of() { ssh-keygen -lf "$keys/known" | cut -d' ' -f2; }
 state() { console status --json | python3 -I -c 'import json,sys; v=json.load(sys.stdin); print(v["vault"]["state"], v["vault"]["spare_taken"], v["health"])'; }
+journal() { console status --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["journal"])'; }
 send_release() { cat "$work/$1.img.sig" "$work/$1.img" | run_ssh release set; }
 part() { [[ " $PARTS " == *" $1 "* ]]; }
 
@@ -198,6 +199,7 @@ if part first; then
     [[ $host != "$image_host" ]] || fail "ключ хоста — из образа"
     wait_log "apps: app: waiting for secrets token" 30 || fail "программа не ждёт секрета: $(shown)"
     log_has "audit = true, but there is no key" || fail "журнал включён ключом образа"
+    [[ $(journal) == no-key ]] || fail "status: journal: $(journal)"
     [[ $(state) == "sealed False unhealthy" ]] || fail "status: $(state)"
     out=$(console ps)
     grep -q "app .*waiting for secrets token" <<<"$out" || fail "ps: $out"
@@ -207,6 +209,7 @@ if part first; then
     audit_key=$(random_hex)
     out=$(run_ssh audit rekey <<<"$audit_key") || fail "audit rekey: $out"
     grep -q "journal on" <<<"$out" || fail "audit rekey: $out"
+    [[ $(journal) == own-key ]] || fail "status: journal после audit rekey: $(journal)"
     echo "ok   первая загрузка: ключи свои, образ не нужен; программа дождалась secret set, журнал — audit rekey"
     spare=$(console vault spare | head -1)
     [[ $spare =~ ^([0-9a-f]{8}-){7}[0-9a-f]{8}$ ]] || fail "запасной ключ: $spare"

@@ -277,6 +277,17 @@ pub fn on() -> bool {
     STATE.lock().is_some()
 }
 
+/// Поле `journal` сводки. `image-key` — начальный ключ остался в образе (или
+/// новый не лёг на том): из него вычисляются ключи прошлых записей.
+pub fn state_name() -> &'static str {
+    match STATE.lock().as_ref() {
+        Some(s) if s.on_volume => "own-key",
+        Some(_) => "image-key",
+        None if crate::apps::get().is_some_and(|m| m.audit) => "no-key",
+        None => "off",
+    }
+}
+
 /// Первая запись журнала и его часы.
 fn begin(mut initial: State) {
     initial.epoch_start_us = crate::time::uptime_us();

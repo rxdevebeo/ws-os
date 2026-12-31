@@ -447,6 +447,51 @@ fn findings(host: &str, a: &Answers, h: &History) -> Vec<Finding> {
     out
 }
 
+/// Чего не сделано после установки: сервер работает, но обещанного нет.
+fn unfinished(host: &str, status: &Value) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut step = |title: &str, detail: &str, next: Vec<String>| {
+        out.push(Finding { title: title.into(), details: vec![detail.into()], next, ..Finding::default() });
+    };
+    let rekey = || vec!["openssl rand -hex 32 > journal.hex".into(), format!("ssh {host} audit rekey < journal.hex")];
+    match status.get("journal").str() {
+        Some("no-key") => step("the journal is off: it has no key", "logins and commands are not signed", rekey()),
+        Some("image-key") => step(
+            "the first key of the journal is in the image",
+            "whoever takes the machine can forge the records already sent away",
+            rekey(),
+        ),
+        _ => {}
+    }
+    let vault = status.get("vault");
+    if vault.get("state").str() == Some("sealed") && !vault.get("spare_taken").is_true() {
+        step(
+            "the spare key is not taken",
+            "without it a change of the machine that the TPM does not accept loses the secrets",
+            vec![format!("ssh {host} vault spare")],
+        );
+    }
+    out
+}
+
+fn list(o: &mut String, found: &[Finding]) {
+    for (i, f) in found.iter().enumerate() {
+        let _ = writeln!(o, "  {}. {}", i + 1, f.title);
+        for d in &f.details {
+            let _ = writeln!(o, "     {d}");
+        }
+        if !f.words.is_empty() {
+            o.push_str("     the program wrote before it (its own words, not of the kernel):\n");
+        }
+        for w in &f.words {
+            let _ = writeln!(o, "       | {w}");
+        }
+        for n in &f.next {
+            let _ = writeln!(o, "     next: {n}");
+        }
+    }
+}
+
 fn report(host: &str, since: &str, a: &Answers) -> String {
     let h = History::read(&a.log);
     let mut o = String::new();
@@ -476,21 +521,12 @@ fn report(host: &str, since: &str, a: &Answers) -> String {
     if !found.is_empty() {
         let _ = writeln!(o, "\nLikely causes, from the last {since}");
     }
-    for (i, f) in found.iter().enumerate() {
-        let _ = writeln!(o, "  {}. {}", i + 1, f.title);
-        for d in &f.details {
-            let _ = writeln!(o, "     {d}");
-        }
-        if !f.words.is_empty() {
-            o.push_str("     the program wrote before it (its own words, not of the kernel):\n");
-        }
-        for w in &f.words {
-            let _ = writeln!(o, "       | {w}");
-        }
-        for n in &f.next {
-            let _ = writeln!(o, "     next: {n}");
-        }
+    list(&mut o, &found);
+    let left = unfinished(host, &a.status);
+    if !left.is_empty() {
+        o.push_str("\nLeft to do after the installation\n");
     }
+    list(&mut o, &left);
 
     if !h.events.is_empty() {
         let _ = writeln!(o, "\nWhat happened in the last {since}, UTC");
@@ -934,6 +970,23 @@ mod tests {
         assert!(r.contains("Not checked: log: not for this key"), "{r}");
         let calm = report("box", "1h", &Answers { boot: String::new(), ..a });
         assert!(calm.contains("Nothing wrong in what could be seen."), "{calm}");
+    }
+
+    #[test]
+    fn steps_left_after_the_installation_are_named() {
+        let told = |journal: &str, spare: bool| {
+            let status = format!(
+                r#"{{"health":"ok","journal":"{journal}","vault":{{"state":"sealed","spare_taken":{spare}}}}}"#
+            );
+            report("box", "1h", &Answers { status: Value::parse(&status).unwrap(), ..Answers::default() })
+        };
+        let r = told("image-key", false);
+        assert!(r.contains("Left to do after the installation\n  1. the first key of the journal is in the image"), "{r}");
+        assert!(r.contains("next: ssh box audit rekey < journal.hex\n  2. the spare key is not taken"), "{r}");
+        assert!(told("no-key", true).contains("1. the journal is off: it has no key"));
+        for journal in ["own-key", "off"] {
+            assert!(!told(journal, true).contains("Left to do"));
+        }
     }
 
     #[test]

@@ -338,6 +338,7 @@ pub fn json() -> String {
     j.key("health").str(health(&problems));
     j.key("release").obj(crate::release::json);
     j.key("vault").obj(crate::vaultkey::json);
+    j.key("journal").str(crate::audit::state_name());
     list(&mut j, &programs);
     j.key("problems").arr(|j| {
         for p in &problems {
@@ -365,6 +366,11 @@ pub fn text() -> String {
     );
     let _ = writeln!(t, "release {}", crate::release::summary());
     let _ = writeln!(t, "{}", crate::vaultkey::summary());
+    match crate::audit::state_name() {
+        "no-key" => t.push_str("journal: WARNING: off, there is no key (audit rekey < KEY)\n"),
+        "image-key" => t.push_str("journal: WARNING: its first key is in the image (audit rekey < KEY)\n"),
+        _ => {}
+    }
     for p in &programs {
         let _ = writeln!(
             t,

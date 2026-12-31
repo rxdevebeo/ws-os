@@ -161,6 +161,9 @@ or programs: only names from the manifest and words of the kernel.
   encrypted (`/data`, `/db`, `/files`), `reason` why the key is not sealed, is
   locked or has no copy for a release whose slot does not read. A key that is not sealed or a spare one not taken does not make the
   machine unhealthy: watch these fields.
+- `journal` is the signed journal: `off` in the manifest, `no-key` if it waits for
+  `audit rekey`, `image-key` if it started from the key in the image, `own-key` after
+  `audit rekey`. It does not make the machine unhealthy either.
 - `problems[]` has `code`, the program, an explanation and `next`, the command
   to start with.
 - `revision` is the state number. It grows with changes of the release, rules,

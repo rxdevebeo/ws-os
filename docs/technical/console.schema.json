@@ -129,6 +129,7 @@
       "health": {"enum": ["ok", "unhealthy", "recovery"]},
       "release": {"$ref": "#/$defs/release"},
       "vault": {"$ref": "#/$defs/vault"},
+      "journal": {"enum": ["off", "no-key", "image-key", "own-key"]},
       "programs": {"$ref": "#/$defs/programs"},
       "problems": {
         "type": "array",
@@ -180,6 +181,7 @@
       "health",
       "release",
       "vault",
+      "journal",
       "programs",
       "problems"
     ]

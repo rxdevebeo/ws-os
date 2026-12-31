@@ -145,6 +145,9 @@ json status status
 [[ $(field 'v["build"]["commit"]') == "$want" && $(field 'v["build"]["kernel_from"]') == image ]] || fail "build в status: $out"
 grep -qE "^base: bun [0-9.]+ r[0-9]+$" <<<"$(console version </dev/null)" &&
     [[ $(field 'v["build"]["base"][0]["name"]') == bun ]] || fail "среда базы не названа: $out"
+json status status
+[[ $(field 'v["journal"]') == image-key ]] || fail "ключ журнала из образа не назван: $out"
+grep -q "^journal: WARNING: its first key is in the image" <<<"$(console status </dev/null)" || fail "status не напоминает об audit rekey"
 echo "ok   version и status называют коммит сборки ($want) и среду базы"
 
 # 2. Отказы.
