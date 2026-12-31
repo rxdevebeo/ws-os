@@ -104,6 +104,29 @@ impl Default for Pace {
     }
 }
 
+/// Время одной фиксации, мкс: из него вычитается работа не ради тех, чьи
+/// данные в ней пишутся, — возврат места удалённых файлов.
+pub struct Spent {
+    since: u64,
+    others: u64,
+}
+
+impl Spent {
+    pub const fn new(now: u64) -> Self {
+        Self { since: now, others: 0 }
+    }
+
+    /// С `begun` до `now` работали не ради пишущих.
+    pub fn for_others(&mut self, begun: u64, now: u64) {
+        self.others += now.saturating_sub(begun);
+    }
+
+    /// Сколько к `now` потрачено на сами данные.
+    pub fn own(&self, now: u64) -> u64 {
+        now.saturating_sub(self.since).saturating_sub(self.others)
+    }
+}
+
 /// До какого времени (мкс) программа расплатилась, если её данные заняли
 /// диск ещё на `cost_us`. Раньше этого, пока соседи ждут `fsync`, следующая
 /// порция не начинается.

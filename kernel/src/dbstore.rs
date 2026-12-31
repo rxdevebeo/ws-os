@@ -2450,7 +2450,7 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
     // Изменений имён за раз: все, а на почти полном диске — сколько поместится.
     let mut portion = usize::MAX;
     loop {
-        let start = crate::time::uptime_us();
+        let mut spent = pace::Spent::new(crate::time::uptime_us());
         let (changes, names, acts, (mut parts, more), shares) = state(|s| {
             // Подмена могла сорваться, пока шла прошлая часть.
             abandoned()?;
@@ -2475,7 +2475,7 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
             let acts = changes.acts(names);
             Ok((changes, names, acts, (parts, more), shares))
         })??;
-        let enough = ensure(acts, &parts, owed).await;
+        let enough = ensure(acts, &parts, owed, &mut spent).await;
         let r = match enough {
             Ok(()) => apply(changes, names, &mut parts, owed).await,
             Err(e) => {
@@ -2498,10 +2498,10 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
         // Очистка места удалённых файлов — не за счёт тех, чьи данные пишутся.
         let begun = crate::time::uptime_us();
         let reaping = reap().await?;
-        let reaped = crate::time::uptime_us() - begun;
+        spent.for_others(begun, crate::time::uptime_us());
         write_plan(half, pin && !more, owed).await?;
         if !shares.is_empty() {
-            state(|s| s.account(&shares, crate::time::uptime_us() - start - reaped))?;
+            state(|s| s.account(&shares, spent.own(crate::time::uptime_us())))?;
         }
         match (more, reaping) {
             (true, _) => {}
@@ -2514,8 +2514,14 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
 /// Хватает ли хранилищу места на весь снимок; если нет — возвращает место
 /// удалённого, затем то, что держит выгрузка: программы важнее. Половина
 /// снимка в хранилище попасть не должна: фиксация, которая вернёт место,
-/// записала бы и её.
-async fn ensure(acts: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Error> {
+/// записала бы и её. Возврат места удалённых файлов — не за счёт пишущих
+/// (`spent`), а своего переписанного — за их.
+async fn ensure(
+    acts: usize,
+    parts: &[Part],
+    owed: &mut Owed,
+    spent: &mut pace::Spent,
+) -> Result<(), Error> {
     let leaf = state(|s| s.leaf)?;
     let mut count = 0;
     let mut sizes = Vec::new();
@@ -2540,29 +2546,41 @@ async fn ensure(acts: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Erro
     if enough().await? {
         return Ok(());
     }
+    let begun = crate::time::uptime_us();
+    let deleted = on_store(|s| s.deleted() > 0).await?;
     reclaim(owed).await?;
+    if deleted {
+        spent.for_others(begun, crate::time::uptime_us());
+    }
     if enough().await? {
         return Ok(());
     }
-    if archive::release(true).await {
-        reclaim(owed).await?;
-        if enough().await? {
-            return Ok(());
+    // Место, которое держали выгрузка и снимки, — тоже не за счёт пишущих.
+    let begun = crate::time::uptime_us();
+    let freed = async {
+        if archive::release(true).await {
+            reclaim(owed).await?;
+            if enough().await? {
+                return Ok(());
+            }
+            // Освобождённое последней фиксацией отдаст следующая.
+            write_plan(0, false, owed).await?;
+            if enough().await? {
+                return Ok(());
+            }
         }
-        // Освобождённое последней фиксацией отдаст следующая.
-        write_plan(0, false, owed).await?;
-        if enough().await? {
-            return Ok(());
+        if snapshots::give(owed).await? {
+            reclaim(owed).await?;
+            write_plan(0, false, owed).await?;
+            if enough().await? {
+                return Ok(());
+            }
         }
+        Err(Error::NoSpace)
     }
-    if snapshots::give(owed).await? {
-        reclaim(owed).await?;
-        write_plan(0, false, owed).await?;
-        if enough().await? {
-            return Ok(());
-        }
-    }
-    Err(Error::NoSpace)
+    .await;
+    spent.for_others(begun, crate::time::uptime_us());
+    freed
 }
 
 /// Возвращает место удалённого и переписанного: контрольные точки, пока есть
