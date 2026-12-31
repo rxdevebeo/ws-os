@@ -406,7 +406,13 @@ fn follow_slaac(net: &mut Net) {
 
 fn sync_own(net: &Net) {
     let ifaces = core::iter::once(&net.iface).chain(net.links.iter().map(|l| &l.iface));
-    own::set(ifaces.flat_map(|i| i.ip_addrs()).map(|a| a.address().into()));
+    own::set(ifaces.flat_map(|i| i.ip_addrs()).map(|a| {
+        let cast = match a {
+            IpCidr::Ipv4(a) => a.broadcast(),
+            IpCidr::Ipv6(_) => None,
+        };
+        (a.address().into(), cast)
+    }));
 }
 
 // SAFETY: устройство и стек принадлежат ядру, а не потоку; доступ только под NET.

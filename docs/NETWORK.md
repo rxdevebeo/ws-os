@@ -79,6 +79,8 @@ A program connects only where `outbound` allows:
   `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`. Name the address,
   its network or its DNS name: `"10.0.0.5:5432"`, `"10.0.0.0/8:5432"`,
   `"db.internal.example:5432"`.
+- A rule for a network does not include the broadcast address of a subnet of the
+  machine.
 - `"*:443"` together with `"dns:*"` lets a captured program send data anywhere.
   Use names, or the [outbound gateway](technical/EGRESS.md) for addresses that
   users enter.

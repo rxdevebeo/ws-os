@@ -10,7 +10,7 @@ port = 3000
 command = ["/bin/log-fixture"]
 profile = "bun"
 console = true
-outbound = ["dns", "10.0.2.2:18130", "10.0.2.2:18132", "api.test:18131", "meta.test:80"]
+outbound = ["dns", "10.0.2.2:18130", "10.0.2.2:18132", "api.test:18131", "meta.test:80", "10.0.2.0/24:18140"]
 
 # Без DNS: имён не узнать.
 [job.nodns]

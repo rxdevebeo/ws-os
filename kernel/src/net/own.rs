@@ -14,20 +14,24 @@ const MAX: usize = 16;
 /// Чётный — копия целая, нечётный — её меняют ([`set`], под локом сети).
 static VERSION: AtomicU32 = AtomicU32::new(0);
 static V4: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+/// Широковещательный адрес подсети каждого из [`V4`]; 0 — нет (`/31`, `/32`).
+static CAST: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
 static V6: [[AtomicU64; 2]; MAX] = [const { [const { AtomicU64::new(0) }; 2] }; MAX];
 /// Протокол IPv6 включён: есть адрес или SLAAC.
 static IPV6: AtomicBool = AtomicBool::new(false);
 
-/// Записывает адреса интерфейса, кроме петли. Вызывается под локом сети.
-pub(super) fn set(addrs: impl Iterator<Item = IpAddr>) {
+/// Записывает адреса интерфейса, кроме петли, и широковещательные адреса их
+/// подсетей. Вызывается под локом сети.
+pub(super) fn set(addrs: impl Iterator<Item = (IpAddr, Option<Ipv4Addr>)>) {
     let version = VERSION.load(Ordering::Relaxed);
     VERSION.store(version.wrapping_add(1), Ordering::Relaxed);
     fence(Ordering::Release);
     let (mut n4, mut n6) = (0, 0);
-    for a in addrs.filter(|a| !a.is_loopback()) {
+    for (a, cast) in addrs.filter(|(a, _)| !a.is_loopback()) {
         match a {
             IpAddr::V4(a) if n4 < MAX => {
                 V4[n4].store(a.to_bits(), Ordering::Relaxed);
+                CAST[n4].store(cast.map_or(0, Ipv4Addr::to_bits), Ordering::Relaxed);
                 n4 += 1;
             }
             IpAddr::V6(a) if n6 < MAX => {
@@ -88,6 +92,17 @@ pub fn is_own(ip: IpAddr) -> bool {
             IpAddr::V4(ip) => v4().any(|a| a == ip),
             IpAddr::V6(ip) => v6().any(|a| a == ip),
         })
+}
+
+/// Широковещательный адрес подсети машины: ответят на него все соседи сразу.
+pub fn is_broadcast(ip: IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return false;
+    };
+    read(|| {
+        v4().zip(&CAST)
+            .any(|(_, c)| c.load(Ordering::Relaxed) == ip.to_bits())
+    })
 }
 
 /// Адреса интерфейса, кроме петли: IPv4 (первый — основной), затем IPv6.

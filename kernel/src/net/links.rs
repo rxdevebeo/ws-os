@@ -107,7 +107,8 @@ pub fn name_of(ip: IpAddr) -> Option<&'static str> {
     of(ip).map(|i| known()[i].link.name.as_str())
 }
 
-/// Разрешает ли правило `rule` соединение с `ip:port` (в своей сети).
+/// Разрешает ли правило `rule` соединение с `ip:port` (в своей сети). На
+/// широковещательный адрес подсети — только правило ровно о нём.
 pub fn allows(
     rule: &Rule,
     ip: IpAddr,
@@ -115,7 +116,9 @@ pub fn allows(
     dns: &[IpAddr],
     resolves: &dyn Fn(&str, IpAddr) -> bool,
 ) -> bool {
-    rule.allows_on(name_of(ip), ip, port, dns, resolves)
+    let exact = || matches!(rule.base(), Rule::Addr { net: Some(n), .. } if n.is_host());
+    (!super::own::is_broadcast(ip) || exact())
+        && rule.allows_on(name_of(ip), ip, port, dns, resolves)
 }
 
 /// Служебные адреса внутри частных сетей: они — основной.
