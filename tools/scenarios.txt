@@ -105,6 +105,7 @@ quota         full   -        -          tools/test-quota.sh
 db-neighbour  full   partial  -          tools/test-db-neighbour.sh
 quota-flood   full   partial  -          tools/test-quota-flood.sh
 quota-fill    full   partial  -          tools/test-quota-flood.sh fill
+quota-empty   full   partial  -          tools/test-quota-flood.sh empty
 room          full   partial  -          tools/test-room.sh
 room-names    full   partial  -          tools/test-room.sh names
 db-full       full   partial  -          tools/test-db-full.sh

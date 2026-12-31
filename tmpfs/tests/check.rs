@@ -1158,6 +1158,9 @@ fn a_crowded_area_leaves_heap_to_others() {
     view(&mut t, "b");
     file(&mut t, String::from("/data/f0")).unwrap();
     t.view(0);
+    // Ядро, объясняя отказ, видит запас и без подмен.
+    assert_eq!(t.area_spare("/data/.apps/a"), 100_000);
+    assert_eq!(t.area_spare("/data/.apps/b"), 0);
     file(&mut t, String::from("/data/.apps/a/kernel")).unwrap();
     // Стало меньше — снова можно.
     view(&mut t, "a");

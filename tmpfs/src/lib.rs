@@ -1626,7 +1626,8 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// Сколько кучи область `dir` (путь глазами ядра) обязана оставить,
     /// создавая имя; 0 — область небольшая.
     pub fn area_spare(&self, dir: &str) -> u64 {
-        self.spare_for(&alloc::format!("{}/", self.raw_key(Cow::Borrowed(dir))))
+        let key = alloc::format!("{}/", self.raw_key(Cow::Borrowed(dir)));
+        self.area_of(&key).map_or(0, |i| self.spare_of(i))
     }
 
     fn area_of(&self, key: &str) -> Option<usize> {
@@ -1637,9 +1638,14 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// обычного, берёт общий остаток. Большая оставляет долю соседям и место
     /// под фиксацию всего незаписанного: иначе она откажет, и не только ей.
     fn spare_for(&self, key: &str) -> u64 {
-        let (usual, spare) = self.spare;
+        // Ядро и консоль пишут без подмен: запас — не для них.
         let area = self.binds.as_ref().and_then(|_| self.area_of(key));
-        if area.is_none_or(|i| self.areas[i].used.units() <= usual) {
+        area.map_or(0, |i| self.spare_of(i))
+    }
+
+    fn spare_of(&self, area: usize) -> u64 {
+        let (usual, spare) = self.spare;
+        if self.areas[area].used.units() <= usual {
             return 0;
         }
         let waiting = self.log.as_ref().map_or(0, |(_, c)| c.paths.len() as u64 + c.moved);

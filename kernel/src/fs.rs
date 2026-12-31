@@ -1762,11 +1762,14 @@ pub fn machine_full(area: Option<&DataOwner>, tmp: Option<&TmpOwner>) -> Option<
 }
 
 /// Куча ядра, которой не хватило области с большим числом имён: другим
-/// программам она должна оставить долю (`Tree::set_spare`).
-pub fn names_heap(p: &crate::user::Process) -> Option<String> {
+/// программам она должна оставить долю (`Tree::set_spare`). `lately` — и если
+/// сейчас хватает, но впритык: место было отложено под фиксацию новых имён, а
+/// она с отказа уже прошла.
+pub fn names_heap(p: &crate::user::Process, lately: bool) -> Option<String> {
     let area = &p.policy.data.as_ref()?.area;
     let spare = with(p.policy.generation, |t| t.area_spare(&area_dir(area))).ok()?;
-    (spare > 0 && !crate::memory::heap_allows(spare + PAGE)).then(|| {
+    let short = spare * (1 + u64::from(lately)) + PAGE;
+    (spare > 0 && !crate::memory::heap_allows(short)).then(|| {
         let left = spare.div_ceil(1 << 20);
         crate::memory::heap_state() + &alloc::format!("; a program with many files leaves {left} MiB to others")
     })
