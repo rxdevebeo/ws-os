@@ -109,6 +109,9 @@ pub struct Dir {
     file: File,
     #[cfg(windows)]
     path: PathBuf,
+    /// Где каталог на самом деле: путь тома, без ссылок.
+    #[cfg(windows)]
+    real: Vec<u16>,
 }
 
 /// Обычный файл или отказ: тип — у открытого, а не у имени.
@@ -271,14 +274,40 @@ mod unix {
 
 /// Windows: каталог открыт без FILE_SHARE_DELETE, и пока он открыт, ни его, ни
 /// каталоги над ним не переименовать и не заменить — путь к ним прежний.
+/// Опустошить его и сделать точкой соединения всё же можно, и путь поведёт
+/// наружу: поэтому у открытого по пути сверяется настоящее место.
 #[cfg(windows)]
 mod windows {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFinalPathNameByHandleW, VOLUME_NAME_NT,
     };
+
+    /// Настоящее место открытого файла. С томом, а не с буквой диска: букв у
+    /// тома бывает несколько или ни одной.
+    fn real(file: &File) -> io::Result<Vec<u16>> {
+        let mut path = vec![0u16; 512];
+        loop {
+            let room = path.len() as u32;
+            // SAFETY: дескриптор открыт, буфер — той длины, что передана.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), room, VOLUME_NAME_NT)
+            };
+            match n {
+                0 => return Err(io::Error::last_os_error()),
+                // Не поместилось: `n` — сколько нужно.
+                n if n >= room => path.resize(n as usize + 1, 0),
+                n => {
+                    path.truncate(n as usize);
+                    return Ok(path);
+                }
+            }
+        }
+    }
 
     fn pinned(path: &Path, flags: u32) -> io::Result<Dir> {
         let file = fs::OpenOptions::new()
@@ -289,10 +318,18 @@ mod windows {
         if !file.metadata()?.is_dir() {
             return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
         }
+        let mut real = real(&file)?;
+        // У корня тома косая черта на конце.
+        real.pop_if(|c| *c == u16::from(b'\\'));
         Ok(Dir {
             file,
             path: path.into(),
+            real,
         })
+    }
+
+    fn moved() -> io::Error {
+        io::Error::new(ErrorKind::PermissionDenied, "the directory was replaced while it was read")
     }
 
     impl Dir {
@@ -301,27 +338,47 @@ mod windows {
         }
 
         pub fn dir(&self, name: &OsStr) -> io::Result<Dir> {
-            pinned(&self.path.join(name), FILE_FLAG_OPEN_REPARSE_POINT)
+            let dir = pinned(&self.path.join(name), FILE_FLAG_OPEN_REPARSE_POINT)?;
+            if !self.holds(&dir.real) {
+                return Err(moved());
+            }
+            Ok(dir)
+        }
+
+        /// Лежит ли `real` прямо в этом каталоге.
+        fn holds(&self, real: &[u16]) -> bool {
+            let end = real.iter().rposition(|c| *c == u16::from(b'\\'));
+            end.is_some_and(|end| real[..end] == self.real)
+        }
+
+        /// Каталог — всё ещё каталог, а не ссылка: прочитанное по пути — его.
+        fn check(&self) -> io::Result<()> {
+            if self.file.metadata()?.is_dir() { Ok(()) } else { Err(moved()) }
         }
 
         /// `follow` — ссылка ведёт к своему файлу.
         pub fn file(&self, name: &OsStr, follow: bool) -> io::Result<File> {
-            let flags = if follow {
-                0
-            } else {
-                FILE_FLAG_OPEN_REPARSE_POINT
+            let open = |flags| {
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true).custom_flags(flags).open(self.path.join(name))
             };
-            let path = self.path.join(name);
-            regular(
-                fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(flags)
-                    .open(path)?,
-            )
+            if follow {
+                // Цель ссылки может быть где угодно; своей должна быть она сама.
+                let file = open(0)?;
+                self.check()?;
+                return regular(file);
+            }
+            let file = open(FILE_FLAG_OPEN_REPARSE_POINT)?;
+            if !self.holds(&real(&file)?) {
+                return Err(moved());
+            }
+            regular(file)
         }
 
         pub fn link(&self, name: &OsStr) -> io::Result<OsString> {
-            fs::read_link(self.path.join(name)).map(PathBuf::into_os_string)
+            let to = fs::read_link(self.path.join(name))?;
+            self.check()?;
+            Ok(to.into_os_string())
         }
 
         pub fn items(&self) -> io::Result<Vec<Item>> {
@@ -341,6 +398,7 @@ mod windows {
                     time: seconds(&meta),
                 });
             }
+            self.check()?;
             Ok(items)
         }
     }
@@ -477,6 +535,100 @@ mod tests {
         assert!(fs::rename(d.join("tree/sub"), d.join("tree/moved")).is_err());
         drop((sub, tree));
         fs::rename(d.join("tree"), d.join("moved")).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Делает пустой каталог `at` точкой соединения с `to`, не открывая его
+    /// заново: `mklink` создал бы новый, а открытому каталогу хватает и этого.
+    #[cfg(windows)]
+    fn become_junction(at: &Path, to: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+        let to: Vec<u16> = std::ffi::OsStr::new(r"\??\").encode_wide().chain(to.as_os_str().encode_wide()).collect();
+        let len = 2 * to.len() as u16;
+        // Метка, длина, запас; место и длина цели, место и длина имени.
+        let head = [0x0003, 0xa000, len + 12, 0, 0, len, len + 2, 0];
+        let data: Vec<u16> = head.into_iter().chain(to).chain([0, 0]).collect();
+        let dir = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(at)?;
+        let mut n = 0;
+        // SAFETY: дескриптор открыт, длина — данных, ответа у вызова нет.
+        let ok = unsafe {
+            DeviceIoControl(
+                dir.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                2 * data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Открытый каталог опустошили и сделали точкой соединения: путь к нему
+    /// прежний, а ведёт наружу.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_directory_turned_into_a_junction_does_not_lead_outside() {
+        let d = scratch("turned");
+        for p in ["tree/sub/deep", "outside/deep"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("tree/sub/a"), "own").unwrap();
+        fs::write(d.join("outside/a"), "secret").unwrap();
+        let tree = Dir::open(&d.join("tree")).unwrap();
+        let sub = tree.dir("sub".as_ref()).unwrap();
+        assert_eq!(sub.items().unwrap().len(), 2);
+        assert!(sub.file("a".as_ref(), false).is_ok() && sub.dir("deep".as_ref()).is_ok());
+        fs::remove_file(d.join("tree/sub/a")).unwrap();
+        fs::remove_dir(d.join("tree/sub/deep")).unwrap();
+        become_junction(&d.join("tree/sub"), &d.join("outside")).unwrap();
+        assert_eq!(fs::read(d.join("tree/sub/a")).unwrap(), b"secret");
+        assert!(sub.file("a".as_ref(), false).is_err(), "file");
+        assert!(sub.file("a".as_ref(), true).is_err(), "file of a link");
+        assert!(sub.dir("deep".as_ref()).is_err(), "directory");
+        assert!(sub.items().is_err(), "names");
+        drop((sub, tree));
+        fs::remove_dir(d.join("tree/sub")).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Настоящее место сверяется и там, где у файла второе имя (так кладёт
+    /// зависимости pnpm), а к каталогу ведёт точка соединения или другой
+    /// регистр букв.
+    #[cfg(windows)]
+    #[test]
+    fn files_with_two_names_and_directories_behind_a_link_are_read() {
+        let d = scratch("names");
+        for p in ["Tree/Sub", "store"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("store/one"), "own").unwrap();
+        for n in ["a", "b"] {
+            fs::hard_link(d.join("store/one"), d.join("Tree/Sub").join(n)).unwrap();
+        }
+        fs::create_dir(d.join("link")).unwrap();
+        become_junction(&d.join("link"), &d.join("Tree")).unwrap();
+        for root in ["Tree", "tree", "link"] {
+            let tree = Dir::open(&d.join(root)).unwrap();
+            let sub = tree.dir("sub".as_ref()).unwrap();
+            assert_eq!(sub.items().unwrap().len(), 2);
+            for n in ["a", "B"] {
+                assert!(sub.file(n.as_ref(), false).is_ok(), "{root} {n}");
+            }
+        }
+        fs::remove_dir(d.join("link")).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 
