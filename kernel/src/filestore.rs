@@ -28,8 +28,8 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_files::{
-    At, BLOCK, Block, Bulk, CHUNK, Cipher, Disk as _, Draft, Error, File, NO_KEY, Node, Refused,
-    Seal, Store, chunk_at, chunks, data_blocks, from_words, sum_blocks, sum_table, to_words, words,
+    At, BLOCK, Block, Bulk, CHUNK, Cipher, Disk as _, Draft, Error, File, NAME_HEAP, NO_KEY, Node,
+    Refused, Seal, Store, chunk_at, chunks, data_blocks, from_words, sum_blocks, sum_table, to_words, words,
 };
 use wsos_store::{BlockBuf, Guard as _, hash_pages};
 
@@ -58,8 +58,6 @@ const SETTLE_MS: u64 = 1000;
 const SETTLE_OLD_MS: u64 = 50;
 /// Период фиксации удалений и переносов.
 const PERIOD_MS: u64 = 1000;
-/// Куча на имя в каталоге: для отказа до предела [`wsos_files::MAX_NAMES`].
-const NAME_HEAP: u64 = 512;
 /// Больше неписанных изменений имён не держится: до фиксации — отказ. У каждой
 /// области — равная доля: чужие переименования её не займут.
 const QUEUE_MOST: u64 = 32 << 20;
@@ -252,7 +250,7 @@ pub fn init(nvme: crate::nvme::Selection) {
             continue;
         }
         let open = |id, keys: &[u8]| Some(shared(storage::opened(storage::FILES, id, keys)?));
-        match Store::mount(&mut d.disk, open) {
+        match Store::mount_within(&mut d.disk, open, crate::memory::heap_allows_many) {
             Ok(Some(s)) => found = Some((d, s)),
             Ok(None) => {
                 let empty = matches!(wsos_store::Store::blank(&mut d.disk), Ok(true));
@@ -265,6 +263,15 @@ pub fn init(nvme: crate::nvme::Selection) {
             }
             Err(NO_KEY) => {
                 storage::unopened("files", MOUNT);
+                broken = Some(d.name.clone());
+                rest.push(d);
+            }
+            Err(Error::NoMemory) => {
+                log!(
+                    "files",
+                    "ERROR: {}: the kernel heap of this machine is too small for the names in {MOUNT}: the disk is left alone, mount it on a machine with more memory",
+                    d.name
+                );
                 broken = Some(d.name.clone());
                 rest.push(d);
             }

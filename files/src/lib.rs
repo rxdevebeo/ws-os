@@ -126,6 +126,8 @@ pub const MAX_PATH: usize = 1024;
 pub const MAX_NAME: usize = 255;
 /// Имён (файлов и каталогов) в хранилище.
 pub const MAX_NAMES: usize = 1 << 20;
+/// Кучи на имя в каталоге, не считая самого пути и кусков файла, — с запасом.
+pub const NAME_HEAP: u64 = 512;
 /// Участков у файла: больше — диск раздроблен, места под файл нет.
 pub const MAX_EXTENTS: usize = 2048;
 /// Назначение диска в суперблоке: `/data` — 1, `/db` — 2.
@@ -649,6 +651,17 @@ impl Store {
         disk: &mut impl Disk,
         cipher: impl Fn(u8, &[u8]) -> Option<Cipher>,
     ) -> Result<Option<Self>, Error> {
+        Self::mount_within(disk, cipher, |_| true)
+    }
+
+    /// То же, когда куча мала: `room` отвечает, есть ли в ней столько байт под
+    /// очередное имя каталога. Нет — [`Error::NoMemory`]: диск мог прийти с
+    /// машины побольше, а мелкое выделение, на которое кучи нет, ядро обрывает.
+    pub fn mount_within(
+        disk: &mut impl Disk,
+        cipher: impl Fn(u8, &[u8]) -> Option<Cipher>,
+        room: impl Fn(u64) -> bool,
+    ) -> Result<Option<Self>, Error> {
         if disk.blocks() < MIN_BLOCKS {
             return Ok(None);
         }
@@ -677,7 +690,7 @@ impl Store {
                 o.guard == h.guard
                     && by.as_ref().is_none_or(|c| (*o).clone().stamped(|b| c.stamp(b)) == **o)
             });
-            match Self::load(disk, h, old, by) {
+            match Self::load(disk, h, old, by, &room) {
                 Ok(mut s) => {
                     // Следующая фиксация — новее и испорченного.
                     s.generation = top.unwrap_or(h.generation);
@@ -717,7 +730,13 @@ impl Store {
         }
     }
 
-    fn load(disk: &mut impl Disk, h: &Head, old: Option<&Head>, by: Option<Cipher>) -> Result<Self, Error> {
+    fn load(
+        disk: &mut impl Disk,
+        h: &Head,
+        old: Option<&Head>,
+        by: Option<Cipher>,
+        room: &impl Fn(u64) -> bool,
+    ) -> Result<Self, Error> {
         let (generation, blocks) = (h.generation, h.blocks);
         if generation > MAX_ID || !(MIN_BLOCKS..=disk.blocks().min(MAX_BLOCKS)).contains(&blocks) {
             return Err(Error::Corrupt("superblock"));
@@ -746,7 +765,12 @@ impl Store {
         for link in s.chain.clone() {
             let data = read_record(disk, blocks, link, s.cipher.as_ref())?;
             for op in record::ops(&data, &mut part)? {
-                replay(&mut s, op?, held)?;
+                let op = op?;
+                // Удаление кучу освобождает.
+                if !matches!(op, Op::Remove(_)) && !room(NAME_HEAP + op.item().len() as u64) {
+                    return Err(Error::NoMemory);
+                }
+                replay(&mut s, op, held)?;
             }
             // Дальше — изменения, которых в прежнем состоянии нет.
             if let Some(old) = old

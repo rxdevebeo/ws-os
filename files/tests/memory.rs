@@ -175,3 +175,27 @@ fn journal_goes_on_without_memory_for_the_catalogue() {
     assert!(s.free() > free + 400, "the journal was not rewritten");
     check(&mut d, &s);
 }
+
+/// Диск с большой машины на маленькой: куча кончилась на середине каталога.
+/// Ответ — отказ, а не порча и не прежнее состояние; диск цел.
+#[test]
+fn a_catalogue_larger_than_the_heap_is_refused() {
+    let mut d = Mem(vec![[0; BLOCK]; MIN_BLOCKS as usize]);
+    let mut s = filled(&mut d);
+    until_done(|| done(s.commit(&mut d)));
+    let mount = |d: &mut Mem, heap: u64| {
+        let used = Cell::new(0);
+        let r = Store::mount_within(d, |_, _| None, |n| {
+            used.set(used.get() + n);
+            used.get() <= heap
+        });
+        (r.map(|s| s.map(|s| names(&s).len())), used.get())
+    };
+    let (all, need) = mount(&mut d, u64::MAX);
+    assert_eq!(all, Ok(Some(DIRS + 1)));
+    assert!(need > DIRS as u64 * 700, "{need}");
+    for heap in [0, need / 2, need - 1] {
+        assert_eq!(mount(&mut d, heap).0, Err(Error::NoMemory), "{heap}");
+    }
+    assert_eq!(mount(&mut d, need).0, Ok(Some(DIRS + 1)));
+}
