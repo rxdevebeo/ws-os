@@ -515,27 +515,8 @@ fn unknown_proto_with_multicast_dst_address(#[case] medium: Medium) {
         0x0, 0x0, 0x0, 0x0, 0x1,
     ];
 
-    let response = Some(Packet::new_ipv6(
-        Ipv6Repr {
-            src_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 0x0001),
-            dst_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 0x0002),
-            hop_limit: 64,
-            next_header: IpProtocol::Icmpv6,
-            payload_len: 48,
-        },
-        IpPayload::Icmpv6(Icmpv6Repr::ParamProblem {
-            reason: Icmpv6ParamProblem::UnrecognizedNxtHdr,
-            pointer: 40,
-            header: Ipv6Repr {
-                src_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 0x0002),
-                dst_addr: Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 0x0001),
-                hop_limit: 64,
-                next_header: IpProtocol::Unknown(0x0c),
-                payload_len: 0,
-            },
-            data: &[],
-        }),
-    ));
+    // WSOS: a group gets no such answer (RFC 4443 section 2.4 e.3).
+    let response = None;
 
     let (mut iface, mut sockets, _device) = setup(medium);
 
@@ -558,7 +539,6 @@ fn unknown_proto_with_multicast_dst_address(#[case] medium: Medium) {
 #[case::ieee802154(Medium::Ieee802154)]
 #[cfg(feature = "medium-ieee802154")]
 fn unknown_proto(#[case] medium: Medium) {
-    // Since the destination address is multicast, we should answer with an ICMPv6 message.
     let data = [
         0x60, 0x0, 0x0, 0x0, 0x0, 0x0, 0xc, 0x40, 0xfd, 0xbe, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
         0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0xfd, 0xbe, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,

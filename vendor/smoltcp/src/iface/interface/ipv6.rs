@@ -580,6 +580,21 @@ impl InterfaceInner {
         let src_addr = ipv6_repr.dst_addr;
         let dst_addr = ipv6_repr.src_addr;
 
+        // WSOS: no errors about a packet sent to a group, or one packet with a
+        // false source calls answers from everyone on the link. An unknown
+        // option is the exception (RFC 4443 section 2.4 e.3).
+        let to_group = matches!(
+            icmp_repr,
+            Icmpv6Repr::EchoReply { .. }
+                | Icmpv6Repr::ParamProblem {
+                    reason: Icmpv6ParamProblem::UnrecognizedOption,
+                    ..
+                }
+        );
+        if src_addr.is_multicast() && !to_group {
+            return None;
+        }
+
         let src_addr = if src_addr.x_is_unicast() {
             src_addr
         } else {

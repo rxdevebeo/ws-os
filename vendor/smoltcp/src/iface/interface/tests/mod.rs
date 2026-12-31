@@ -303,6 +303,70 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
 
+// WSOS: a segment sent to everyone opens nothing and gets no reset (RFC 1122
+// section 4.2.3.10): the answer would carry the broadcast address as its source.
+#[test]
+#[cfg(all(feature = "medium-ethernet", feature = "socket-tcp", feature = "proto-ipv4"))]
+pub fn tcp_to_broadcast_is_dropped() {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, _) = setup(Medium::Ethernet);
+    iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::new(IpAddress::v4(192, 168, 1, 1), 24)).unwrap();
+    });
+    let handle = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 64]),
+        tcp::SocketBuffer::new(vec![0; 64]),
+    ));
+    sockets.get_mut::<tcp::Socket>(handle).listen(1234).unwrap();
+
+    let src_addr = Ipv4Address::new(192, 168, 1, 2);
+    for dst_addr in [
+        Ipv4Address::BROADCAST,
+        Ipv4Address::new(192, 168, 1, 255),
+        Ipv4Address::new(224, 0, 0, 1),
+    ] {
+        for dst_port in [1234, 4321] {
+            let tcp = TcpRepr {
+                src_port: 65000,
+                dst_port,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(0),
+                ack_number: None,
+                window_len: 1024,
+                window_scale: None,
+                max_seg_size: Some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            };
+            let mut tcp_bytes = vec![0u8; tcp.buffer_len()];
+            tcp.emit(
+                &mut TcpPacket::new_unchecked(&mut tcp_bytes),
+                &src_addr.into(),
+                &dst_addr.into(),
+                &ChecksumCapabilities::default(),
+            );
+            let reply = iface.inner.process_tcp(
+                &mut sockets,
+                PacketMeta::default(),
+                false,
+                IpRepr::Ipv4(Ipv4Repr {
+                    src_addr,
+                    dst_addr,
+                    next_header: IpProtocol::Tcp,
+                    payload_len: tcp.buffer_len(),
+                    hop_limit: 64,
+                }),
+                &tcp_bytes,
+            );
+            assert_eq!(reply, None, "{dst_addr}:{dst_port}");
+            assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening(), "{dst_addr}");
+        }
+    }
+}
+
 // WSOS: while a port hands out SYN cookies, a SYN gets one and leaves the
 // listening socket alone; the client that returns the cookie takes the socket.
 // A port without cookies and the kernel's own connections go the usual way.

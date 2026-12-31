@@ -24,6 +24,12 @@ impl InterfaceInner {
             return None;
         }
 
+        // WSOS: a segment to everyone neither opens a connection nor gets a
+        // reset (RFC 1122 section 4.2.3.10).
+        if dst_addr.is_multicast() || self.is_broadcast(&dst_addr) {
+            return None;
+        }
+
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
         // WSOS: the device has already verified this segment's checksum.
         let mut checksum_caps = self.caps.checksum.clone();
