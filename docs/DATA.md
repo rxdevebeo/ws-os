@@ -501,6 +501,29 @@ Create a new server, attach the data disk and
 with a TPM run `ssh HOST vault recover < spare.txt`. [Encrypted](SECRETS.md#encrypted-disks)
 disks open after the reboot that follows. Without the spare key their data is lost.
 
+### A disk does not mount: blocks cannot be read
+
+The log says `blocks 0 and 16384 of 4096 bytes cannot be read: both copies of one
+superblock` (or 1 and 16385). The server does not touch such a disk: the blocks may
+hold the newest state. It does not format an empty disk in its place either. The
+data is still there, and a copy of the disk mounts:
+
+1. Stop the server and attach the disk to a Linux machine, together with a new disk
+   that is not smaller. Do not mount them.
+2. Copy the disk. Check the names with `lsblk` first: the disk after `of=` is
+   overwritten.
+
+   ```bash
+   dd if=/dev/OLD of=/dev/NEW bs=4096 conv=noerror,sync,fsync iflag=fullblock
+   ```
+
+   Blocks that cannot be read become zeros in the copy.
+3. Attach the new disk to the server instead of the old one and start it. With a TPM
+   you may need `ssh HOST vault recover < spare.txt`.
+4. Check the data. If the lost superblock was the newest one, the copy shows the
+   state before the last commit, and the server cannot tell you that. Files whose
+   blocks were lost give a read error. Keep the old disk until you are sure.
+
 ### Everything is lost
 
 1. Create a server with empty disks and install the image with the same keys and

@@ -169,6 +169,16 @@ if [[ -n ${DATA_DISK:-} ]]; then
     if [[ -n ${DATA_DISCARD_ERROR:-} ]]; then
         data_drive=(-blockdev "driver=raw,node-name=data,discard=unmap,file.driver=blkdebug,file.discard=unmap,file.inject-error.0.event=none,file.inject-error.0.iotype=discard,file.image.driver=file,file.image.filename=$DATA_DISK")
     fi
+    # DATA_UNREAD="0 16384" — эти блоки по 4 КиБ диск не читает
+    # (tools/test-volume-damaged.sh).
+    if [[ -n ${DATA_UNREAD:-} ]]; then
+        data_drive=(-blockdev "driver=raw,node-name=data,discard=unmap,file.driver=blkdebug,file.discard=unmap,file.image.driver=file,file.image.filename=$DATA_DISK")
+        n=0
+        for block in $DATA_UNREAD; do
+            data_drive[1]+=",file.inject-error.$n.event=none,file.inject-error.$n.iotype=read,file.inject-error.$n.sector=$((block * 8))"
+            n=$((n + 1))
+        done
+    fi
     # DATA_HOTPLUG=1 — диск можно отцепить на ходу (QMP device_del datadev;
     # обратно — device_add): -blockdev остаётся без устройства, -drive — нет.
     if [[ -n ${DATA_HOTPLUG:-} ]]; then

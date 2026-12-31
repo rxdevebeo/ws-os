@@ -531,12 +531,12 @@ impl Store {
         let mut rest = Rest::Zero;
         let mut b = [0u8; BLOCK];
         for (slot, places) in SUPERS.into_iter().enumerate() {
-            let (mut known, mut unread) = (false, None);
+            let (mut known, mut unread) = (false, false);
             for at in places {
                 match disk.read(at, &mut b) {
                     Ok(()) => {}
                     Err(Error::Io) => {
-                        unread = Some(Error::Io);
+                        unread = true;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -557,8 +557,8 @@ impl Store {
                     (Found::Zero, Rest::Zero) => Rest::Zero,
                 };
             }
-            if let Some(e) = unread.filter(|_| !known) {
-                return Err(e);
+            if unread && !known {
+                return Err(Error::Unread(places));
             }
         }
         supers.sort_by_key(|(_, s)| core::cmp::Reverse(s.generation));

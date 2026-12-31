@@ -10,6 +10,9 @@
 #     добавленный в него ключ входа не действует;
 #   - на месте каталога `.wsos` — обычный файл: ядро заменяет его каталогом, и
 #     файлы программ и самого ядра записываются как обычно;
+#   - не читаются обе копии одного суперблока: ядро называет блоки, диск не
+#     трогает и пустой рядом не размечает; копия диска с нулями вместо них
+#     монтируется;
 #   - испорчены все суперблоки, рядом пустой диск: ядро его не размечает, а
 #     уходит в режим восстановления.
 #   DATA_BUS — как в tools/test-volume.sh
@@ -174,6 +177,30 @@ boot sysdir "$ready"
 console second version </dev/null >/dev/null || fail "служебный файл, записанный вместо файла .wsos, пропал"
 stop
 echo "ok   файл на месте каталога .wsos заменён каталогом, том записывается"
+
+original=$data
+for pair in "0 16384" "1 16385"; do
+    export DATA_UNREAD=$pair
+    before=$(sha256sum <"$data")
+    boot "unread-${pair%% *}" "recovery mode" "$work/wsos.img" "$blank"
+    marker "blocks ${pair% *} and ${pair#* } of 4096 bytes cannot be read"
+    log_lacks "blank disk formatted" || fail "пустой диск размечен"
+    stop
+    unset DATA_UNREAD
+    [[ $(sha256sum <"$data") == "$before" ]] || fail "на диск с нечитаемыми блоками что-то записано"
+    # То же, что `dd conv=noerror,sync` из docs/DATA.md.
+    data=$work/copy.img
+    cp "$original" "$data"
+    for block in $pair; do
+        dd if=/dev/zero of="$data" bs=4096 count=1 seek="$block" conv=notrunc status=none
+    done
+    boot "copy-${pair%% *}" "$ready"
+    [[ $(get "/read?name=good.txt") == good-v[13] ]] || fail "копия диска: good.txt не читается"
+    [[ $(get "/file?name=good.txt&data=good-v4") == ok ]] || fail "копия диска: запись"
+    stop
+    data=$original
+done
+echo "ok   обе копии суперблока не читаются: блоки названы, диск не тронут, его копия работает"
 
 # Все суперблоки: метка цела, сумма — нет.
 python3 -I - "$data" <<'EOF'

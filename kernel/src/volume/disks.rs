@@ -131,7 +131,7 @@ impl Disks {
                         m.whole = store.as_ref().is_some_and(|s| !s.rolled_back());
                         stores[i] = store;
                     }
-                    Err(e) => log!("volume", "mirror member {i}: damaged store ({e:?})"),
+                    Err(e) => log!("volume", "mirror member {i}: damaged store ({})", storage::unread(e)),
                 }
             }
             probes[i] = probe.ok();

@@ -1254,7 +1254,7 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    log!("volume", "{name}: damaged volume ({e:?}): left alone");
+                    log!("volume", "{name}: damaged volume ({}): left alone", storage::unread(e));
                     broken = Some(name.clone());
                 }
             },
@@ -1297,7 +1297,7 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
                 mib(MIN_BLOCKS)
             ),
             Err(e) => {
-                log!("volume", "{name}: cannot read ({e:?}): left alone");
+                log!("volume", "{name}: cannot read ({}): left alone", storage::unread(e));
                 broken = Some(name.clone());
             }
         }

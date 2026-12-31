@@ -75,6 +75,7 @@ pub fn explain(error: Error) -> String {
         Error::NoSpace => String::from("no free space on the volume"),
         Error::NoMemory => String::from("out of memory"),
         Error::Io => String::from("disk error"),
+        Error::Unread(_) => crate::storage::unread(error),
         Error::Busy => String::from("the volume is busy, try again"),
         Error::Shared => String::from(
             "both the present files and another snapshot continue from this one: drop the other first (volume restore left it as before-...)",

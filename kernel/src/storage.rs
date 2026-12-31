@@ -90,6 +90,17 @@ static REFUSALS: IrqMutex<Vec<String>> = IrqMutex::new("disk refusals", Vec::new
 /// Смонтированные диски: где и шифрован ли.
 static MOUNTS: IrqMutex<Vec<(&str, bool)>> = IrqMutex::new("encrypted mounts", Vec::new());
 
+/// Почему хранилище не смонтировано. Чинить нечитаемый суперблок ядру нельзя,
+/// поэтому называются его блоки: дальше — копия диска.
+pub fn unread(e: Error) -> String {
+    match e {
+        Error::Unread([a, b]) => alloc::format!(
+            "blocks {a} and {b} of {BLOCK} bytes cannot be read: both copies of one superblock; copy the disk"
+        ),
+        e => alloc::format!("{e:?}"),
+    }
+}
+
 pub fn refuse(subsystem: &'static str, why: String) {
     log!(subsystem, "ERROR: {why}");
     REFUSALS.lock().push(why);

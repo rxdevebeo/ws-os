@@ -631,7 +631,7 @@ pub fn init(nvme: crate::nvme::Selection) {
                     );
                     broken = Some(d.name.clone());
                 } else if !foreign.contains(&e) {
-                    log!("db", "{}: damaged store ({e:?}): left alone", d.name);
+                    log!("db", "{}: damaged store ({}): left alone", d.name, storage::unread(e));
                     broken = Some(d.name.clone());
                 }
                 rest.push(d);

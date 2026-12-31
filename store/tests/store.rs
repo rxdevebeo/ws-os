@@ -283,15 +283,31 @@ fn one_unread_superblock_does_not_stop_the_mount() {
     }
     d.unread = [a0, b1].into();
     assert_eq!(mount(&mut d).generation(), s.generation());
+    let mut copied = Vec::new();
     for pair in [[a0, a1], [b0, b1]] {
         d.unread = pair.into();
-        assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
-        assert!(Store::probe(&mut d).is_err());
+        assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Unread(pair)));
+        assert_eq!(Store::probe(&mut d), Err(Error::Unread(pair)));
+        // Копия диска с нулями на их месте монтируется: новейшее состояние
+        // или, если пропало оно, прежнее.
+        let mut copy = Mem::new(MIN_BLOCKS);
+        copy.data.clone_from(&d.data);
+        for at in pair {
+            copy.data.remove(&at);
+        }
+        let m = mount(&mut copy);
+        let newest = m.generation() == s.generation();
+        assert!(newest || m.generation() + 1 == s.generation());
+        assert_eq!(m.resolve("/f2").is_ok(), newest);
+        assert!(m.resolve("/f1").is_ok());
+        copied.push(newest);
     }
+    copied.sort_unstable();
+    assert_eq!(copied, [false, true]);
     // Второе место испорчено или пусто — что было в нечитаемом, неизвестно.
     d.unread = [a0].into();
     d.data.get_mut(&a1).unwrap()[77] ^= 1;
-    assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
+    assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Unread([a0, a1])));
     let mut d = Mem::new(MIN_BLOCKS);
     d.unread = [b1].into();
     assert!(Store::blank(&mut d).is_err());

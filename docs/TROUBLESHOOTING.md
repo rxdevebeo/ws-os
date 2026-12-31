@@ -127,6 +127,7 @@ ssh HOST budgets
 | What you see | What to do |
 | --- | --- |
 | Recovery mode | `ssh HOST boot` names the reason. After fixing: `ssh HOST boot clear` |
+| `… cannot be read: both copies of one superblock` in the log | The disk is failing. The server does not mount or change it. [Copy the disk](DATA.md#a-disk-does-not-mount-blocks-cannot-be-read), the copy mounts |
 | No data volume | The disk is not attached, or is not empty and not of WS-OS. `ssh HOST boot clear --no-volume` starts without data |
 | `system files of the volume are lost` | The server has a TPM, and files with revoked keys, quarantine or login keys were damaged or changed past the kernel. Programs, or SSH, do not start. Restore the volume from a copy. If you accept the loss: `ssh HOST boot clear --lost` with a key of `role=admin`, then revoke the keys and set the quarantine again. If SSH is off, boot an image with your login keys and a new `rules_reset` |
 | It rebooted by itself | `ssh HOST boot crash` |

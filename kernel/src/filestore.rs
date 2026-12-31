@@ -267,7 +267,7 @@ pub fn init(nvme: crate::nvme::Selection) {
                 rest.push(d);
             }
             Err(e) => {
-                log!("files", "{}: damaged store ({e:?}): left alone", d.name);
+                log!("files", "{}: damaged store ({}): left alone", d.name, storage::unread(e));
                 broken = Some(d.name.clone());
                 rest.push(d);
             }

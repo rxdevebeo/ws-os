@@ -247,7 +247,7 @@ fn mount(held: &mut Held) -> Result<Store, String> {
         return match Store::mount_as(disk, DATA, storage::guard(DATA)) {
             Ok(Some(store)) => Ok(store),
             Ok(None) => Err(String::from("the volume is gone")),
-            Err(e) => Err(alloc::format!("damaged volume ({e:?}): left alone")),
+            Err(e) => Err(alloc::format!("damaged volume ({}): left alone", storage::unread(e))),
         };
     }
     // Ключ диска без копий ключа хранилища не открыть: они — раньше.

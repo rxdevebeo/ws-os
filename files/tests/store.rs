@@ -794,10 +794,22 @@ fn an_unread_superblock_has_a_copy() {
         d.unread = [at].into();
         assert_eq!(mount(&mut d).generation(), s.generation());
     }
+    let mut found = Vec::new();
     for slot in PLACES {
         d.unread = slot.into();
-        assert_eq!(open_disk(&mut d).err(), Some(Error::Io));
+        assert_eq!(open_disk(&mut d).err(), Some(Error::Unread(slot)));
+        // Копия диска с нулями на их месте монтируется.
+        let mut copy = Mem::new(MIN_BLOCKS);
+        copy.stable.clone_from(&d.stable);
+        for at in slot {
+            copy.stable.remove(&at);
+        }
+        let m = mount(&mut copy);
+        assert!(m.generation() == s.generation() || m.generation() + 1 == s.generation());
+        found.push(m.generation() == s.generation());
     }
+    found.sort_unstable();
+    assert_eq!(found, [false, true]);
 }
 
 /// Метка хранилища без целого суперблока — порча, о которой говорят, а не
