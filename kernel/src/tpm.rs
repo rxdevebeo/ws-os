@@ -162,6 +162,7 @@ const LOC_STATE: u64 = 0x00;
 const LOC_CTRL: u64 = 0x08;
 const CTRL_REQ: u64 = 0x40;
 const CTRL_STS: u64 = 0x44;
+const CTRL_CANCEL: u64 = 0x48;
 const CTRL_START: u64 = 0x4c;
 const CMD_SIZE: u64 = 0x58;
 const CMD_ADDR: u64 = 0x5c;
@@ -183,6 +184,15 @@ async fn crb_ready(regs: u64) -> Result<(), &'static str> {
 async fn crb_idle(regs: u64) -> Result<(), &'static str> {
     write(regs + CTRL_REQ, 2);
     wait("does not go idle", || read(regs + CTRL_REQ) & 2 == 0).await
+}
+
+/// Прерывает команду, которая ещё выполняется: до этого в буфере нельзя
+/// собирать следующую.
+async fn crb_cancel(regs: u64) -> Result<(), &'static str> {
+    write(regs + CTRL_CANCEL, 1);
+    let stopped = wait("does not cancel a command", || read(regs + CTRL_START) & 1 == 0).await;
+    write(regs + CTRL_CANCEL, 0);
+    stopped
 }
 
 impl Port {
@@ -258,13 +268,24 @@ impl Port {
                 if command.len() > command_len {
                     return Err("the command is too long");
                 }
+                // Прошлую команду прервать не удалось.
+                if read(regs + CTRL_START) & 1 != 0 {
+                    crb_cancel(regs).await?;
+                }
                 crb_ready(regs).await?;
                 for (at, b) in (to..).zip(command) {
                     write_byte(at, *b);
                 }
                 write(regs + CTRL_START, 1);
-                wait_for(limit_us, "no answer", || read(regs + CTRL_START) & 1 == 0).await?;
+                let done = wait_for(limit_us, "no answer", || read(regs + CTRL_START) & 1 == 0).await;
+                if let Err(e) = done {
+                    if crb_cancel(regs).await.is_ok() {
+                        let _ = crb_idle(regs).await;
+                    }
+                    return Err(e);
+                }
                 if read(regs + CTRL_STS) & 1 != 0 {
+                    let _ = crb_idle(regs).await;
                     return Err("fatal error");
                 }
                 let take = |len: usize| (0..len as u64).map(|i| read_byte(response + i)).collect::<Vec<u8>>();
