@@ -122,7 +122,8 @@ rebuild() {
     ready "$(address)" "$guest"
 }
 deploy() {
-    local mac fw
+    # Манифест замера — только на этот вызов: в `all` за ним идёт полный.
+    local mac fw app_manifest=$app_manifest
     pkgs
     ip=$(address)
     mac=$(pick wsos "['private_net'][0]['mac_address']")
