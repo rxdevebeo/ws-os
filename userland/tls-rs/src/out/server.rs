@@ -1666,12 +1666,17 @@ per_target_day = 5
     const FORM: &str = "application/x-www-form-urlencoded";
     const JSON: &str = "application/json";
 
+    /// Сколько тест ждёт ответа. Срок только спасает от зависания, поэтому с
+    /// запасом на занятую машину, но меньше [`IDLE_TIME`]: соединение, которое
+    /// закрылось лишь по молчанию, — ошибка.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         for s in [&client, &server] {
-            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
         }
         (client, server)
     }
@@ -1720,7 +1725,7 @@ per_target_day = 5
             for answer in answers {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(PATIENCE))
                     .unwrap();
                 let mut data = Vec::new();
                 let mut chunk = [0u8; 16384];
@@ -2181,9 +2186,6 @@ fields = ["q"]
         // Тело не помещается в буфер сокета: читать и писать надо разом.
         let send = |raw: String| {
             let (mut client, stream) = pair();
-            client
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
             let g = gate.clone();
             let served =
                 std::thread::spawn(move || serve(&g, &g.core.policy.apps[0], stream, &|| false));
@@ -2403,7 +2405,7 @@ fields = ["q"]
                 let listener = &listener;
                 let provider = scope.spawn(move || {
                     let (mut s, _) = listener.accept().unwrap();
-                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    s.set_read_timeout(Some(PATIENCE)).unwrap();
                     let mut head = Vec::new();
                     while !head.ends_with(b"\r\n\r\n") {
                         let mut b = [0];
@@ -2432,7 +2434,7 @@ fields = ["q"]
                     frames
                 });
                 let (mut app, stream) = pair();
-                app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                app.set_read_timeout(Some(PATIENCE)).unwrap();
                 let gate = &gate;
                 scope.spawn(move || serve(gate, &gate.core.policy.apps[0], stream, &|| false));
                 app.write_all(open.as_bytes()).unwrap();
@@ -3014,7 +3016,7 @@ fields = ["q"]
         // Поток поставщика кончается сам: запись в закрытое соединение.
         let started = Instant::now();
         while !provider.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < PATIENCE);
             let _ = send.send(PART);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -3049,9 +3051,6 @@ fields = ["q"]
         let app = &gate.core.policy.apps[0];
         let send = |path: &str| {
             let (mut client, server) = pair();
-            client
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
             client.write_all(post(path, JSON, "{}").as_bytes()).unwrap();
             serve(&gate, app, server, &|| false);
             let mut out = String::new();

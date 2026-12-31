@@ -122,7 +122,7 @@ fn alerts_and_messages_reach_the_receiver() {
     let line = out.next().unwrap().unwrap();
     assert_eq!(line, format!("wsos-out: shop: port {port}"));
     let mut app = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     for path in ["mail", "alerts"] {
         write!(
             app,
@@ -144,7 +144,7 @@ fn alerts_and_messages_reach_the_receiver() {
     while seen.len() < 2 {
         let (mut stream, _) = receiver.accept().unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut data = String::new();
         let mut chunk = [0u8; 4096];
@@ -183,7 +183,7 @@ fn free_port() -> u16 {
 /// Запрос программы на новом соединении; весь ответ.
 fn ask(port: u16, path: &str, body: &str) -> String {
     let mut app = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     write!(
         app,
         "POST {path} HTTP/1.1\r\nHost: out\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -266,7 +266,7 @@ fn the_log_and_the_decisions_of_the_owner_are_read() {
     let mut seen = std::collections::HashMap::new();
     while seen.len() < 2 {
         let (mut stream, _) = receiver.accept().unwrap();
-        let wait = Some(Duration::from_secs(10));
+        let wait = Some(Duration::from_secs(20));
         stream.set_read_timeout(wait).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let (mut head, mut length) = (String::new(), 0);
