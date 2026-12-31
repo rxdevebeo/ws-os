@@ -7,6 +7,7 @@
 //! Файл `…-shm` (память SQLite, общая для соединений) живёт только в памяти:
 //! его отображают, а после перезапуска SQLite собирает его заново из WAL.
 
+use super::budget::Charge;
 use super::files::{self, FileKind, O_APPEND, OpenFile, Slot};
 use super::stored::{self, DIR_MODE, FILE_MODE, Place};
 use super::{Thread, changes, pressure};
@@ -53,6 +54,8 @@ struct Shm {
     ino: u64,
     /// Чья она: область внутри хранилища.
     area: Arc<str>,
+    /// Имя — в счёте кучи программы, которая открыла его первой.
+    _name: Arc<Charge>,
 }
 
 /// Общая память SQLite: номер каталога, имя в нём. По пути её нашли бы и
@@ -120,25 +123,34 @@ async fn open_shm(t: &Thread, path: &str, flags: u64, slot: Slot) -> i64 {
         None if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 => return -ENOENT,
         None => {
             // Имя живёт в куче ядра, пока базу кто-нибудь держит, и бывает до 4 КиБ.
-            if !crate::memory::heap_allows(2 * path.len() as u64 + 512) {
+            let Some(charge) = t.proc.heap.charge(2 * path.len() as u64 + 512) else {
                 return -ENOMEM;
-            }
+            };
             let Some(area) = t.proc.policy.db.clone() else { return -ENOENT };
             let file = match MemFile::new_tmp(t.proc.tmp.clone()) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
-            let mut all = SHM.lock();
-            // Предел — на область: одна программа не закрывает базы другим.
-            let own = all.values().flat_map(|dir| dir.values()).filter(|s| s.area == area);
-            if own.count() >= SHM_MAX {
-                return -ENOSPC;
-            }
             let ino = SHM_INO | NEXT.fetch_add(1, Ordering::Relaxed);
             file.names.add(FILE_MODE, ino);
-            let new = Shm { file, ino, area };
-            all.entry(dir).or_default().insert(name.into(), new.clone());
-            new
+            // Лишнее освобождается после замка: возврат кучи будит ждущих.
+            let new = Shm { file, ino, area, _name: Arc::new(charge) };
+            let mut all = SHM.lock();
+            // Другое ядро могло успеть раньше, а память у базы одна на всех.
+            let old = all.get(&dir).and_then(|names| names.get(name)).cloned();
+            match old {
+                Some(_) if flags & O_EXCL != 0 => return -EEXIST,
+                Some(s) => s,
+                None => {
+                    // Предел — на область: одна программа не закрывает базы другим.
+                    let own = all.values().flat_map(|dir| dir.values()).filter(|s| s.area == new.area);
+                    if own.count() >= SHM_MAX {
+                        return -ENOSPC;
+                    }
+                    all.entry(dir).or_default().insert(name.into(), new.clone());
+                    new.clone()
+                }
+            }
         }
     };
     if flags & O_TRUNC != 0

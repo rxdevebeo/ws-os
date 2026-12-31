@@ -691,7 +691,7 @@ fn hooks() {
         window_shift: 6,
     });
     let _ = tcp::set_tx_buffer_hooks(tcp::TxBufferHooks {
-        alloc: |n| Some(vec![0; n]),
+        alloc: |n, _| Some(vec![0; n]),
         free: drop,
         alloc_rx: |n, _| Some(vec![0; n]),
         free_rx: |_, _| (),
