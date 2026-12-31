@@ -944,7 +944,15 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         }
         Op::Generation => {
             let live = crate::apps::live();
-            let generation = pipe::pick_generation(a as u16, live).unwrap_or(live);
+            let port = a as u16;
+            // Первый экземпляр мог упасть, а отвечают остальные. Порт назвал
+            // процесс: за 65535 экземпляров не считать.
+            let ports = match port {
+                u16::MAX => port..port,
+                _ => crate::apps::instance_ports(port),
+            };
+            let of = |port| pipe::pick_generation(port, live);
+            let generation = of(port).or_else(|| ports.clone().find_map(of)).unwrap_or(live);
             return (generation.into(), 0);
         }
         Op::Local => return (local(proc, a as u16), 0),
