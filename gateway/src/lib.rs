@@ -63,6 +63,8 @@ pub trait Upstream {
     fn write(&self, data: &[u8]) -> impl Future<Output = Result<usize, ()>>;
     /// Сколько байт программа уже забрала из соединения (за всё время).
     fn untouched(&self) -> bool;
+    /// Выпуск программы, к которому ведёт соединение.
+    fn generation(&self) -> u32;
     /// Сбросить (RST): программа узнаёт сразу.
     fn reset(&self);
 }
@@ -119,7 +121,15 @@ pub trait Instance {
 pub trait Fill {
     type Capture: Capture;
     /// Ответ годится для кэша — начать запись.
-    fn capture(&mut self, response: &Response, head: &[u8], traced: bool) -> Option<Self::Capture>;
+    /// `generation` — чей это ответ ([`Upstream::generation`]): с поиска в кэше
+    /// выпуск мог смениться.
+    fn capture(
+        &mut self,
+        response: &Response,
+        head: &[u8],
+        traced: bool,
+        generation: u32,
+    ) -> Option<Self::Capture>;
     fn store(self, capture: Self::Capture);
 }
 
@@ -2407,7 +2417,11 @@ async fn exchange<E: Env, R: Read, W: Write>(
     // Ведущий промах кэша: ответ сохраняется по мере пересылки клиенту.
     let mut capture = cache
         .as_mut()
-        .and_then(|f| f.capture(&response, &ubuf[..end], trace.is_some()));
+        .and_then(|f| f.capture(&response, &ubuf[..end], trace.is_some(), up.generation()));
+    // Сохранять нечего: ждущие этот ответ идут сами, не дожидаясь конца тела.
+    if capture.is_none() {
+        cache = None;
+    }
     out.clear();
     if unchunk {
         response.write_client_unchunked(&ubuf[..end], &mut out);
@@ -2432,7 +2446,12 @@ async fn exchange<E: Env, R: Read, W: Write>(
         return Ok((keep, response.status));
     }
     ubuf.drain(..end);
+    // Ведущий промах, чей клиент читает медленно, отпускает заполнение: ждущие
+    // того же адреса идут к программе сами. Тело пришло целиком — оно сейчас и
+    // сохранится.
+    let slow = |started: u64| env.now_us() - started > cfg.cache_slow_leader_ms * 1000;
     // Дальше ответ начат: при ошибке соединение только закрывается.
+    let mut started = env.now_us();
     write_all(wr, &out).await?;
 
     let progress = || {
@@ -2460,6 +2479,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
             }
             write_all(wr, &ubuf[..take]).await?;
             left -= take as u64;
+            if left > 0 && slow(started) {
+                cache = None;
+                capture = None;
+            }
             // Куском кадра протокола: в процессе HTTP каждый кусок — круг
             // к посреднику, 4 КиБ давали 256 кругов на мегабайт.
             let mut chunk = ubuf;
@@ -2486,12 +2509,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
                 if let Some(c) = &mut capture {
                     c.push(&chunk[..n]);
                 }
-                let started = env.now_us();
+                started = env.now_us();
                 write_all(wr, &chunk[..n]).await?;
                 left -= n as u64;
-                // Ведущий промах, чей клиент читает медленно, отпускает
-                // заполнение: ждущие того же адреса идут к программе сами.
-                if cache.is_some() && env.now_us() - started > cfg.cache_slow_leader_ms * 1000 {
+                if left > 0 && slow(started) {
                     cache = None;
                     capture = None;
                 }
@@ -2530,6 +2551,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
                     excess = end < got;
                     break;
                 }
+                if slow(started) {
+                    cache = None;
+                    capture = None;
+                }
                 if pending.len() < STREAM_CHUNK {
                     pending.resize(STREAM_CHUNK, 0);
                 } else if long.is_some() && got < STREAM_CHUNK && pending.len() > STREAM_CHUNK {
@@ -2539,6 +2564,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
                     grow_chunk(&mut pending, got);
                 }
                 got = read_body(env, up, &mut pending, progress(), long).await?;
+                started = env.now_us();
                 if got == 0 || !alive() {
                     return Err(Stop::Close);
                 }

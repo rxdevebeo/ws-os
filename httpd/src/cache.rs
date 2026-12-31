@@ -65,6 +65,23 @@ fn pages(key: &Key, head: usize, body: usize) -> Option<usize> {
     Some(body.checked_add(own)?.div_ceil(PAGE))
 }
 
+/// Есть ли место ещё под `more` страниц принимаемого ответа программы `owner`.
+///
+/// Память берётся до вставки, где бюджет проверяется (FAILURES С14): много
+/// одновременных заполнений взяли бы её сверх бюджета. Сверх бюджета — только
+/// четверть запасом: прежний ответ по адресу держит своё место, пока новый не
+/// принят. Запас программы делят: недочитанные ответы одного сайта не закрывают
+/// кэш остальным.
+fn fits(owner: u16, more: usize) -> bool {
+    let known = with(|c| ((c.cache.config(), c.cache.owned(owner).1), Vec::new()));
+    let Some((config, stored)) = known else {
+        return false;
+    };
+    let over = (*IN_USE.get() + more).saturating_sub(config.frames);
+    let moving = hold(owner, |held| held).saturating_sub(stored);
+    over == 0 || wsos_gateway::seats::spares(config.frames / 4, config.owners, over, moving)
+}
+
 /// Ответ: заголовок и тело кусками.
 pub struct Stored {
     head: Vec<u8>,
@@ -223,6 +240,8 @@ fn wake_all() {
 /// Адрес запроса и набор сжатий клиента (`directives::accepted`).
 pub struct Ask {
     address: Key,
+    /// Выпуск программы, который в ключе.
+    generation: u64,
     accepted: u8,
     /// Сколько секунд ответ годится вместо ошибки по воле владельца
     /// (`stale_on_error`); 0 — как разрешила программа.
@@ -283,6 +302,7 @@ pub fn key(
     host.extend_from_slice(request.header(head, b"host").unwrap_or(b""));
     Some(Ask {
         address: Key::new(seed, upstream, &host, request.target(head)),
+        generation,
         accepted: accepted?,
         spare,
     })
@@ -324,6 +344,7 @@ fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
 pub struct FillGuard {
     fill: Option<Fill>,
     key: Key,
+    generation: u64,
     accepted: u8,
     spare: u32,
 }
@@ -366,7 +387,18 @@ impl wsos_gateway::Fill for FillGuard {
 
     /// Начинает сохранение ответа `response` (заголовок — `head`), если его
     /// можно хранить. Иначе адрес на время идёт мимо кэша.
-    fn capture(&mut self, response: &Response, head: &[u8], traced: bool) -> Option<Capture> {
+    fn capture(
+        &mut self,
+        response: &Response,
+        head: &[u8],
+        traced: bool,
+        generation: u32,
+    ) -> Option<Capture> {
+        // Пока запрос ждал допуска, выпуск сменился: по ключу прежнего ответ
+        // нового вышел бы к клиентам после отката.
+        if self.generation != generation.into() {
+            return None;
+        }
         // 304 — ответ на условный запрос клиента (If-None-Match): адрес сам
         // по себе может быть кэшируемым, просто этот ответ не хранится.
         if response.status == 304 {
@@ -434,21 +466,14 @@ impl wsos_gateway::Fill for FillGuard {
         let mut stored_head = Vec::new();
         response.write_stored_traced(head, traced, &mut stored_head);
         let owner = self.key.owner();
-        let (config, stored) = with(|c| ((c.cache.config(), c.cache.owned(owner).1), Vec::new()))?;
+        let config = with(|c| (c.cache.config(), Vec::new()))?;
         let body = usize::try_from(length.unwrap_or(0)).ok()?;
         let pages = pages(&self.key, stored_head.len(), body)?;
         if pages > config.max_object_frames {
             self.pass();
             return None;
         }
-        // Память берётся до вставки, где бюджет проверяется (FAILURES С14):
-        // много одновременных заполнений взяли бы её сверх бюджета. Сверх
-        // бюджета с четвертью запасом — этот ответ мимо кэша, адрес остаётся
-        // кэшируемым. Запас программы делят: недочитанные ответы одного сайта
-        // не закрывают кэш остальным.
-        let over = (*IN_USE.get() + pages).saturating_sub(config.frames);
-        let moving = hold(owner, |held| held).saturating_sub(stored);
-        if over > 0 && !wsos_gateway::seats::spares(config.frames / 4, config.owners, over, moving) {
+        if !fits(owner, pages) {
             count(Metric::CacheRejected);
             return None;
         }
@@ -508,8 +533,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Место ещё под один кусок тела неизвестной длины: в пределах наибольшего
-    /// ответа и бюджета, без запаса сверх него.
+    /// Место ещё под один кусок тела неизвестной длины.
     fn extend(&mut self) -> bool {
         const MORE: usize = PIECE / 4;
         if !self.grow(MORE / PAGE) {
@@ -524,7 +548,7 @@ impl Capture {
         let Some(config) = with(|c| (c.cache.config(), Vec::new())) else {
             return false;
         };
-        if self.stored.pages + more > config.max_object_frames || *IN_USE.get() + more > config.frames {
+        if self.stored.pages + more > config.max_object_frames || !fits(self.stored.owner, more) {
             count(Metric::CacheRejected);
             return false;
         }
@@ -717,6 +741,7 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
         let guard = |fill| FillGuard {
             fill: Some(fill),
             key: key.clone(),
+            generation: ask.generation,
             accepted: ask.accepted,
             spare: ask.spare,
         };
@@ -905,4 +930,245 @@ pub fn publish() {
     }
     let len = p.len();
     sys::call(Op::Cache, 0, 0, &mut buf[..len]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::GENERATION;
+    use core::pin::pin;
+    use core::task::Context;
+    use std::sync::{Mutex, MutexGuard};
+    use wsos_gateway::{Capture as _, Fill as _};
+
+    const S: u64 = 1_000_000;
+
+    /// Кэш и часы — одни на процесс, а тесты идут в разных потоках.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    /// Пустой кэш в 1 МиБ на одну программу, часы — с нуля.
+    fn start() -> MutexGuard<'static, ()> {
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        drop(CACHE.get().take());
+        *clock::NOW_US.get() = 0;
+        *GENERATION.get() = 0;
+        let settings = Settings {
+            cache_memory: 1024 * 1024,
+            cache_object: 256 * 1024,
+            cache_max_stale_s: 600,
+            cache_pass_ms: 5000,
+            ..Settings::default()
+        };
+        configure(&settings, alloc::vec![3000]);
+        alone
+    }
+
+    /// Запрос к `path` с полями `fields`; эпоха меняется вместе с выпуском.
+    fn ask(path: &str, fields: &str, stale_on_error: u32) -> Ask {
+        let head = format!("GET {path} HTTP/1.1\r\nHost: a.test\r\n{fields}\r\n");
+        let request = wsos_http1::parse_request(head.as_bytes()).unwrap();
+        let epoch = *GENERATION.get();
+        key(&request, head.as_bytes(), b"http", 3000, epoch, stale_on_error).unwrap()
+    }
+
+    fn found(ask: &Ask) -> Found {
+        let refresh = |guard| drop::<FillGuard>(guard);
+        let found = pin!(lookup(ask, u64::MAX, refresh));
+        match found.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(found) => found,
+            Poll::Pending => panic!("waits for another request"),
+        }
+    }
+
+    fn leader(ask: &Ask) -> FillGuard {
+        match found(ask) {
+            Found::Fetch { fill: Some(fill), .. } => fill,
+            _ => panic!("no right to store"),
+        }
+    }
+
+    /// Заголовок ответа с полями `fields` от выпуска `generation`.
+    fn begin(fill: &mut FillGuard, fields: &str, generation: u32) -> Option<Capture> {
+        let head = format!("HTTP/1.1 200 OK\r\n{fields}\r\n");
+        let response = wsos_http1::parse_response(head.as_bytes(), Method::Get).unwrap();
+        fill.capture(&response, head.as_bytes(), false, generation)
+    }
+
+    fn sized(body: &[u8], fields: &str) -> String {
+        format!("Content-Length: {}\r\n{fields}", body.len())
+    }
+
+    /// Программа отвечает на `ask` телом `body`, и ответ сохраняется.
+    fn answer(ask: &Ask, fields: &str, body: &[u8]) {
+        let mut fill = leader(ask);
+        let mut capture = begin(&mut fill, fields, *GENERATION.get()).expect("refused");
+        capture.push(body);
+        fill.store(capture);
+    }
+
+    fn body(hit: &Hit) -> Vec<u8> {
+        hit.body().collect::<Vec<_>>().concat()
+    }
+
+    /// Свежий ответ из кэша.
+    fn hit(ask: &Ask) -> Option<Vec<u8>> {
+        match found(ask) {
+            Found::Hit(hit) => Some(body(&hit)),
+            Found::Fetch { .. } => None,
+        }
+    }
+
+    /// Ответ вместо ошибки программы: возраст и тело.
+    fn rescued(ask: &Ask) -> Option<(u32, Vec<u8>)> {
+        let Found::Fetch { fallback: Some(mut hit), .. } = found(ask) else {
+            return None;
+        };
+        hit.renew().then(|| (hit.age_s, body(&hit)))
+    }
+
+    /// Занимает кэш, пока свободных страниц не останется `left`.
+    fn occupy(left: usize) {
+        for i in 0.. {
+            let free = 256 - *IN_USE.get();
+            if free <= left {
+                return;
+            }
+            let pages = (free - left).min(60);
+            let body = alloc::vec![b'x'; (pages - 1) * PAGE];
+            answer(&ask(&format!("/other/{i}"), "", 0), &sized(&body, "Cache-Control: s-maxage=600\r\n"), &body);
+        }
+    }
+
+    /// В полном кэше копия на случай ошибки обновляется и ответом без длины.
+    #[test]
+    fn a_full_cache_renews_a_copy_of_unknown_length() {
+        let chunked = "Transfer-Encoding: chunked\r\n";
+        for unknown in [false, true] {
+            let _alone = start();
+            let ask = ask("/page", "", 600);
+            for version in [b'1', b'2'] {
+                let page = alloc::vec![version; 4 * PAGE - 512];
+                let fields = if unknown { chunked.into() } else { sized(&page, "") };
+                answer(&ask, &fields, &page);
+                occupy(0);
+                assert_eq!(*IN_USE.get(), 256);
+                let now = clock::now_us() + 6 * S;
+                *clock::NOW_US.get() = now;
+            }
+            let (_, page) = rescued(&ask).unwrap();
+            assert_eq!(page[0] as char, '2', "unknown length: {unknown}");
+        }
+    }
+
+    /// Запас сверх бюджета — предел и для ответов без длины.
+    #[test]
+    fn answers_of_unknown_length_stay_within_the_reserve() {
+        let _alone = start();
+        occupy(0);
+        let mut going = Vec::new();
+        for i in 0..8 {
+            let mut fill = leader(&ask(&format!("/{i}"), "", 600));
+            if let Some(mut capture) = begin(&mut fill, "Transfer-Encoding: chunked\r\n", 0) {
+                capture.push(&alloc::vec![b'x'; 40 * PAGE]);
+                assert!(*IN_USE.get() <= 256 + 64);
+                going.push((fill, capture));
+            }
+        }
+        assert!(*IN_USE.get() > 256);
+        drop(going);
+        assert_eq!(*IN_USE.get(), 256);
+    }
+
+    /// Возраст копии на случай ошибки — вместе с тем, с которым она пришла.
+    #[test]
+    fn a_spare_copy_keeps_its_age() {
+        for (age, shown) in [("", 12), ("Age: 0\r\n", 12), ("Age: 120\r\n", 132), ("Age: x\r\n", 12)] {
+            for length in ["Content-Length: 2\r\n", "Transfer-Encoding: chunked\r\n"] {
+                let _alone = start();
+                let ask = ask("/page", "", 600);
+                let mut fill = leader(&ask);
+                let mut capture = begin(&mut fill, &format!("{length}{age}"), 0).unwrap();
+                // Тело шло четыре секунды.
+                *clock::NOW_US.get() = 4 * S;
+                capture.push(b"ok");
+                fill.store(capture);
+                *clock::NOW_US.get() = 12 * S;
+                assert_eq!(rescued(&ask), Some((shown, b"ok".to_vec())), "{length}{age}");
+            }
+        }
+    }
+
+    /// Временно нет памяти: адрес остаётся кэшируемым для следующего запроса.
+    #[test]
+    fn a_shortage_of_memory_does_not_mark_the_address() {
+        let _alone = start();
+        occupy(0);
+        let fresh = "Cache-Control: s-maxage=60\r\n";
+        let mut other = leader(&ask("/big", "", 0));
+        let big = alloc::vec![b'x'; 63 * PAGE];
+        let held = begin(&mut other, &sized(&big, fresh), 0);
+        assert!(held.is_some());
+        let ask = ask("/page", "", 0);
+        let mut fill = leader(&ask);
+        assert!(begin(&mut fill, &sized(b"ok", fresh), 0).is_none());
+        drop((held, fill));
+        let mut fill = leader(&ask);
+        assert!(begin(&mut fill, &sized(b"ok", fresh), 0).is_some());
+    }
+
+    /// Выпуск сменился между поиском в кэше и ответом: после отката ответа
+    /// отменённого выпуска в кэше нет. То же с обновлением в фоне.
+    #[test]
+    fn an_answer_of_another_release_is_not_stored() {
+        let _alone = start();
+        let fields = sized(b"B", "Cache-Control: s-maxage=3600\r\n");
+        let old = ask("/page", "", 0);
+        let mut fill = leader(&old);
+        *GENERATION.get() = 1;
+        if let Some(mut capture) = begin(&mut fill, &fields, 1) {
+            capture.push(b"B");
+            fill.store(capture);
+        } else {
+            drop(fill);
+        }
+        *GENERATION.get() = 0;
+        assert_eq!(hit(&old), None);
+
+        answer(&old, &sized(b"A", "Cache-Control: s-maxage=1, stale-while-revalidate=60\r\n"), b"A");
+        *clock::NOW_US.get() = 2 * S;
+        let mut taken = None;
+        let refresh = |guard| taken = Some(guard);
+        let stale = pin!(lookup(&old, u64::MAX, refresh)).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(stale, Poll::Ready(Found::Hit(hit)) if body(&hit) == b"A"));
+        let mut fill = taken.expect("a refresh");
+        if let Some(mut capture) = begin(&mut fill, &fields, 1) {
+            capture.push(b"B");
+            fill.store(capture);
+        } else {
+            drop(fill);
+        }
+        assert_eq!(hit(&old).as_deref(), Some(&b"A"[..]));
+
+        // Новый выпуск сохраняет под своим ключом.
+        *GENERATION.get() = 1;
+        let new = ask("/page", "", 0);
+        answer(&new, &fields, b"B");
+        assert_eq!(hit(&new).as_deref(), Some(&b"B"[..]));
+    }
+
+    /// Программа перестала сжимать ответ: он снова один на всех.
+    #[test]
+    fn an_answer_without_vary_serves_every_client() {
+        let _alone = start();
+        let gzip = ask("/page", "Accept-Encoding: gzip\r\n", 0);
+        let varies = "Vary: Accept-Encoding\r\nCache-Control: s-maxage=1\r\n";
+        answer(&gzip, &sized(b"1", varies), b"1");
+        *clock::NOW_US.get() = 2 * S;
+        answer(&gzip, &sized(b"2", "Cache-Control: s-maxage=600\r\n"), b"2");
+        for fields in ["Accept-Encoding: gzip\r\n", "Accept-Encoding: br\r\n", ""] {
+            let got = hit(&ask("/page", fields, 0));
+            assert_eq!(got.as_deref(), Some(&b"2"[..]), "{fields:?}");
+        }
+        assert_eq!(CACHE.get().as_ref().unwrap().cache.entries(), 1);
+    }
 }

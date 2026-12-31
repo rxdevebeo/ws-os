@@ -103,7 +103,7 @@ pub fn understood<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, accept
 /// свежая — её отдают только вместо ошибки. Запрос был без cookie и
 /// `Authorization` (проверяет входная точка), а ответ, который сам называет себя
 /// личным или запрещает отдавать себя устаревшим (`must-revalidate`), не
-/// хранится.
+/// хранится. Непонятный `Age` копию не отменяет: без неё клиент получил бы ошибку.
 pub fn spare<'a>(
     status: u16,
     fields: impl Iterator<Item = (&'a [u8], &'a [u8])>,
@@ -114,6 +114,7 @@ pub fn spare<'a>(
     }
     let mut d = Parsed::default();
     let mut varies = false;
+    let mut age_s = 0;
     for (name, value) in fields {
         let is = |n: &[u8]| name.eq_ignore_ascii_case(n);
         // Поток событий не кончается.
@@ -133,9 +134,12 @@ pub fn spare<'a>(
         if is(b"cache-control") {
             d.feed(value)?;
         }
+        if is(b"age") {
+            age_s = age_s.max(seconds(value).unwrap_or(0));
+        }
     }
     (!d.no_store && !d.private && !d.must_revalidate).then_some(Freshness {
-        age_s: 0,
+        age_s,
         ttl_s: 0,
         swr_s: 0,
         sie_s: stale_s,

@@ -192,6 +192,18 @@ struct World {
     test_response: RefCell<Option<Vec<u8>>>,
     #[cfg(test)]
     test_response_close: bool,
+    /// Продолжение `test_response`: через сколько мкс после запроса и что.
+    #[cfg(test)]
+    test_rest: Vec<(u64, &'static [u8])>,
+    /// Запись клиенту с этими байтами идёт столько мкс.
+    #[cfg(test)]
+    slow_write: Option<(&'static [u8], u64)>,
+    /// Годится ли ответ для кэша, какой бы он ни был.
+    #[cfg(test)]
+    capture_override: Option<bool>,
+    /// Когда отпущено право заполнить кэш.
+    #[cfg(test)]
+    released: RefCell<Vec<u64>>,
     /// Программа отвечает, получив столько байт, и больше не читает: закрыла
     /// соединение (`true`) или молчит.
     #[cfg(test)]
@@ -571,6 +583,21 @@ impl Write for ClientWr<'_> {
             1 => (usize::from(w.byte()) + 1).min(data.len()),
             _ => data.len(),
         };
+        #[cfg(test)]
+        if let Some((bytes, takes)) = w.slow_write
+            && data.windows(bytes.len()).any(|d| d == bytes)
+        {
+            let until = w.now.get() + takes;
+            poll_fn(|_| {
+                if w.now.get() >= until {
+                    Poll::Ready(())
+                } else {
+                    w.wait(until);
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
         w.client_out.borrow_mut().extend_from_slice(&data[..n]);
         Ok(n)
     }
@@ -652,6 +679,9 @@ impl UpState {
         if let Some(raw) = w.test_response.borrow().clone() {
             if !raw.is_empty() {
                 self.out.push_back((w.now.get(), raw));
+            }
+            for (after, part) in &w.test_rest {
+                self.out.push_back((w.now.get() + after, part.to_vec()));
             }
             self.close_after = w.test_response_close;
             self.awaiting = None;
@@ -938,6 +968,10 @@ impl Upstream for SimUp {
         s.taken == s.before
     }
 
+    fn generation(&self) -> u32 {
+        0
+    }
+
     fn reset(&self) {
         self.st.borrow_mut().reset = true;
     }
@@ -1012,7 +1046,24 @@ impl Capture for SimCapture {
 
 impl Fill for SimFill<'_> {
     type Capture = SimCapture;
-    fn capture(&mut self, response: &Response, _head: &[u8], _traced: bool) -> Option<SimCapture> {
+    fn capture(
+        &mut self,
+        response: &Response,
+        _head: &[u8],
+        _traced: bool,
+        _generation: u32,
+    ) -> Option<SimCapture> {
+        #[cfg(test)]
+        if let Some(taken) = self.w.capture_override {
+            return taken.then(|| SimCapture {
+                target: self.target.clone(),
+                data: Vec::new(),
+                want: match response.body {
+                    Body::Length(n) => n,
+                    _ => 8,
+                },
+            });
+        }
         match response.body {
             Body::Length(n) if self.w.below(4) != 1 => Some(SimCapture {
                 target: self.target.clone(),
@@ -1038,6 +1089,8 @@ impl Fill for SimFill<'_> {
 
 impl Drop for SimFill<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.w.released.borrow_mut().push(self.w.now.get());
         self.w.open.borrow_mut().fills -= 1;
     }
 }
@@ -1947,6 +2000,14 @@ fn world(data: &[u8]) -> World {
         test_response: RefCell::new(None),
         #[cfg(test)]
         test_response_close: false,
+        #[cfg(test)]
+        test_rest: Vec::new(),
+        #[cfg(test)]
+        slow_write: None,
+        #[cfg(test)]
+        capture_override: None,
+        #[cfg(test)]
+        released: RefCell::new(Vec::new()),
         #[cfg(test)]
         early_answer: RefCell::new(None),
         #[cfg(test)]
@@ -2997,6 +3058,55 @@ fn cache_hit_conditional_fill_and_retry() {
         assert_eq!(stored, [b"/1".to_vec(), b"/2".to_vec()], "fail {fail}");
         assert_eq!(model.open.borrow().fills, 0, "fail {fail}");
     }
+}
+
+/// Ведущий промах, ответ которого не сохранится, никого не держит до конца
+/// тела: отказ в сохранении и медленный клиент отпускают право сразу, где бы ни
+/// кончалось первое чтение ответа.
+#[test]
+fn a_leader_that_stores_nothing_frees_the_waiters() {
+    const S: u64 = 1_000_000;
+    let get = b"GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let sized = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 8\r\n\r\n";
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let run = |raw: String, rest: Vec<(u64, &'static [u8])>, setup: fn(&mut World)| {
+        let (model, status) = driven(get, peer_conn(false), |m| {
+            m.cache = true;
+            m.cache_mode_override = Some(2);
+            m.capture_override = Some(true);
+            m.test_response = RefCell::new(Some(raw.into_bytes()));
+            m.test_rest = rest;
+            m.test_response_close = true;
+            setup(m);
+        });
+        assert_eq!(status, None);
+        let out = client_bytes(&model);
+        assert!(out.ends_with(b"BBBB") || out.ends_with(b"0\r\n\r\n"), "{}", out.escape_ascii());
+        assert_eq!(model.open.borrow().fills, 0);
+        let (released, stored) = (model.released.borrow()[0], model.stored.borrow().len());
+        (released, stored)
+    };
+    let slow: fn(&mut World) = |m| m.slow_write = Some((b"AAAA", 1_200_000));
+    let refused: fn(&mut World) = |m| m.capture_override = Some(false);
+    let end = || vec![(5 * S, &b"BBBB"[..])];
+
+    assert_eq!(run(format!("{sized}AAAA"), end(), |_| {}), (5 * S, 1));
+    assert_eq!(run(format!("{sized}AAAA"), end(), refused), (0, 0));
+
+    let apart = vec![(1, &b"AAAA"[..]), (5 * S, b"BBBB")];
+    assert_eq!(run(sized.into(), apart, slow), (1_200_001, 0));
+    assert_eq!(run(format!("{sized}AAAA"), end(), slow), (1_200_000, 0));
+    let header: fn(&mut World) = |m| m.slow_write = Some((b"200 OK", 1_200_000));
+    assert_eq!(run(format!("{sized}AAAA"), end(), header), (1_200_000, 0));
+    let end = vec![(5 * S, &b"4\r\nBBBB\r\n0\r\n\r\n"[..])];
+    let half = || format!("{chunked}4\r\nAAAA\r\n");
+    assert_eq!(run(half(), end.clone(), |_| {}), (5 * S, 1));
+    assert_eq!(run(half(), end, slow), (1_200_000, 0));
+
+    // Тело уже пришло целиком: ждущим его и отдать.
+    assert_eq!(run(format!("{sized}AAAABBBB"), Vec::new(), slow), (1_200_000, 1));
+    let apart = vec![(1, &b"AAAABBBB"[..])];
+    assert_eq!(run(sized.into(), apart, slow), (1_200_001, 1));
 }
 
 #[test]
