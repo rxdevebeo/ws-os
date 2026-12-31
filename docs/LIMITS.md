@@ -41,6 +41,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Threads of a process | 256 |
 | Open files of a process | 4096 |
 | Ports a program holds with `bind` alone, before `listen` or `connect` | 128 for all its processes, then `EADDRINUSE`. Ports from its manifest do not count |
+| File locks of a program | 1024 for all its instances, then `ENOLCK`. All programs together have 4096, but the first 64 of each always fit |
 | Memory areas of a process | 16,384. After the first 1024, every new mapping of a file in `/data` or `/tmp` takes 512 bytes of `kernel_heap_kib` |
 | `/data` and `/tmp` together | A quarter of memory |
 | Snapshots of `/data` | 16 |
@@ -68,6 +69,8 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
   15 ms: group writes into transactions.
 - A program at its CPU quota waits. `ssh HOST pressure` tells this from a lack of
   processors.
+- On a disk slower than 10 MiB/s, the first large write of a program after a pause can hold
+  up the `fsync` of another one: about half a second at 5 MiB/s, most of it the disk itself.
 
 ## Hardware
 
