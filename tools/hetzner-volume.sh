@@ -25,8 +25,10 @@ MB=${MB:-400} # размер удаляемого файла
 mib=256       # блоков в МиБ
 
 action() { # action ПУТЬ [JSON] — запустить и дождаться
-    local id status
-    id=$(hapi POST "$1" "${2:-{\}}" | field "d['action']['id']")
+    local out id status
+    out=$(hapi POST "$1" "${2:-{\}}" 2>&1) ||
+        die "$1: $(sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' <<<"$out" | head -1)"
+    id=$(field "d['action']['id']" <<<"$out")
     for _ in $(seq 120); do
         status=$(hapi GET "/actions/$id" | field "d['action']['status']")
         [[ $status != success ]] || return 0

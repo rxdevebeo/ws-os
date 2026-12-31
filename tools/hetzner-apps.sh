@@ -47,9 +47,11 @@ on() { # on КОМАНДА: сервер со службами
     ssh -F /dev/null -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/hosts" -o LogLevel=ERROR -o BatchMode=yes \
         -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ControlMaster=auto -o ControlPath="$HOME/.ssh/wsos-apps-%C" -o ControlPersist=60 -i "$SSH_KEY" "root@${db:=$(address db)}" "$@"
 }
+message() { sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' <<<"$1" | head -1; } # причина отказа API
 action() { # action ПУТЬ JSON — запустить и дождаться
-    local id status
-    id=$(hapi POST "$1" "$2" | field "d['action']['id']") || die "$1"
+    local out id status
+    out=$(hapi POST "$1" "$2" 2>&1) || die "$1: $(message "$out")"
+    id=$(field "d['action']['id']" <<<"$out") || die "$1"
     for _ in $(seq 180); do
         status=$(hapi GET "/actions/$id" | field "d['action']['status']")
         [[ $status != success ]] || return 0
@@ -67,7 +69,7 @@ create() { # create ИМЯ ТИПЫ АДРЕС
             attach_net "$id" "$net" "$3"
             return 0
         fi
-        echo "$t — $(sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' <<<"$out" | head -1)" >&2
+        echo "$t — $(message "$out")" >&2
     done
     die "$1 не создан"
 }
@@ -208,8 +210,9 @@ linux() { # файлы выпусков сервер служб раздаёт �
     on "echo '$pub' >>/root/.ssh/authorized_keys
         export DEBIAN_FRONTEND=noninteractive; apt-get -qq update && apt-get -qq install -y nginx bubblewrap rsync nftables >/dev/null
         rm -f /etc/nginx/sites-enabled/default
-        printf 'table inet stand { chain input { type filter hook input priority 0; policy drop; ct state established,related accept; iifname lo accept; meta l4proto { icmp, ipv6-icmp } accept; udp sport 67 udp dport 68 accept; ip saddr 10.78.0.0/16 accept; tcp dport 22 accept; } }\n' >/etc/nftables.conf
-        systemctl enable -q --now nftables; mkdir -p /srv/apps /srv/stand"
+        printf 'table inet stand { chain input { type filter hook input priority 0; policy drop; ct state established,related accept; iifname lo accept; meta l4proto { icmp, ipv6-icmp } accept; udp sport 67 udp dport 68 accept; ip saddr 10.78.0.0/16 accept; tcp dport 22 accept; }; }\n' >/etc/nftables.conf
+        mkdir -p /srv/apps /srv/stand
+        systemctl enable --now nftables && nft list table inet stand >/dev/null" || die "файрвол машины сравнения не поднялся"
     db=$(address db)
     on "sync='rsync -aH -e \"ssh -i /root/.ssh/linux -o StrictHostKeyChecking=accept-new\"'
         eval \"\$sync /srv/repo root@10.78.1.11:/srv/\" && eval \"\$sync /srv/stand/.env /srv/stand/tls root@10.78.1.11:/srv/stand/\" && eval \"\$sync /srv/apps/base root@10.78.1.11:/srv/apps/\""
