@@ -113,6 +113,11 @@ pub struct Chain {
     seen: HashSet<Key>,
     /// Эпоха, с которой началась последняя загрузка с этим ключом.
     starts: BTreeMap<String, u64>,
+    /// Идентификатор начального ключа нынешней цепочки.
+    current: String,
+    /// Ключи, которые сменила `audit rekey`: они остались в образе, и цепочка
+    /// от такого — подделка или сервер, потерявший том.
+    retired: HashSet<String>,
     boot: u64,
     key: Option<Key>,
     epoch: u64,
@@ -131,6 +136,8 @@ impl Chain {
             stale: false,
             seen: HashSet::new(),
             starts: BTreeMap::new(),
+            current: String::new(),
+            retired: HashSet::new(),
             boot: 0,
             key: None,
             epoch: 0,
@@ -315,6 +322,8 @@ impl Chain {
                     return;
                 };
                 after = (next, 0);
+                self.retired.insert(std::mem::replace(&mut self.current, id.into()));
+                self.retired.remove(id);
                 self.emit("audit_rekey", offset, vec![boot, seq_field, ("key_id", Val::Str(id.into()))]);
             }
             "heartbeat" => {
@@ -348,6 +357,10 @@ impl Chain {
             self.fail("boot_hmac_mismatch", offset, vec![]);
             return;
         };
+        if self.retired.contains(&id) {
+            self.fail("retired_key", offset, vec![("key_id", Val::Str(id))]);
+            return;
+        }
         // Эпохи ключа от загрузки к загрузке не убывают: меньшая —
         // копия старого журнала или ключ, взятый со старого диска.
         let last = self.starts.insert(id.clone(), epoch).unwrap_or(0);
@@ -357,6 +370,7 @@ impl Chain {
             return;
         }
         self.boot += 1;
+        self.current.clone_from(&id);
         (self.key, self.epoch) = (Some(key), epoch);
         (self.previous, self.expected, self.broken) = (tag, 1, false);
         if let Some([boot_id, image]) = pairs(text, ["boot_id", "image_id"])
@@ -526,6 +540,22 @@ mod tests {
         assert_eq!(kinds(&read(&mut c, &boot(8)))[0], "audit_integrity_error");
         let far = [&b"[  1] audit: 0 1 9000000 boot - "[..], &[b'0'; 64], b"\n"].concat();
         assert_eq!(kinds(&read(&mut chain(), &far))[0], "audit_integrity_error");
+    }
+
+    /// Прежний ключ остался в образе: после смены цепочка от него — тревога.
+    #[test]
+    fn the_replaced_key_starts_nothing() {
+        let mut log = Log::new();
+        log.add("boot", "a").add("audit-rekey", &format!("next key {}", key_id(&NEXT)));
+        let mut c = chain();
+        assert_eq!(kinds(&read(&mut c, &log.text)), ["audit_boot", "audit_rekey"]);
+        let mut old = Log::new();
+        let found = read(&mut c, &old.add("boot", "b").add("heartbeat", "-").text);
+        assert_eq!(kinds(&found), ["audit_integrity_error"]);
+        assert_eq!(field(&found[0], "reason"), Some(&Val::Str("retired_key".into())));
+        let mut new = Log::new();
+        (new.key, new.epoch) = (evolve(&NEXT), 1);
+        assert_eq!(kinds(&read(&mut c, &new.add("boot", "c").text)), ["audit_boot"]);
     }
 
     #[test]

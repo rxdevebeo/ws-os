@@ -69,6 +69,10 @@ def load_keys(paths):
     return keys
 
 
+# Each epoch costs one SHA-256 per key.
+MAX_BOOT_EPOCH = 1_000_000
+
+
 class AuditMonitor:
     def __init__(self, keys, emit, heartbeat_timeout):
         self.keys = keys
@@ -77,6 +81,10 @@ class AuditMonitor:
         self.deadline = time.monotonic() + heartbeat_timeout
         self.stale = False
         self.boot_tags = set()
+        # Epoch of the last boot with each key, the key of this chain, keys replaced by a rekey.
+        self.starts = {}
+        self.current = None
+        self.retired = set()
         self.boot = 0
         self.key = None
         self.epoch = 0
@@ -103,19 +111,28 @@ class AuditMonitor:
         self.had_failure = True
 
     def start_boot(self, tag, body, epoch, message, timing):
-        if epoch > 1:
+        # After `audit rekey` a boot goes on with the epochs of the key on the volume.
+        if epoch > MAX_BOOT_EPOCH:
             self.fail_chain("invalid_boot_epoch", timing["offset"], epoch=epoch)
             return
         for ident, initial in self.keys.items():
-            key = evolve(initial) if epoch else initial
+            key = initial
+            for _ in range(epoch):
+                key = evolve(key)
             if hmac.compare_digest(record_tag(key, ZERO_TAG, body), tag):
                 break
         else:
             self.fail_chain("boot_hmac_mismatch", timing["offset"])
             return
-        if tag in self.boot_tags:
+        if ident in self.retired:
+            self.fail_chain("retired_key", timing["offset"], key_id=ident)
+            return
+        # Epochs of a key never go back: an earlier one is an old journal or a key from an old disk.
+        if tag in self.boot_tags or epoch < self.starts.get(ident, 0):
             self.fail_chain("replayed_boot", timing["offset"])
             return
+        self.starts[ident] = epoch
+        self.current = ident
         self.boot_tags.add(tag)
         self.boot += 1
         self.key = key
@@ -193,6 +210,9 @@ class AuditMonitor:
                 self.fail_chain("unknown_rekey", offset, seq=seq, key_id=ident)
                 return
             key, epoch = self.keys[ident], 0
+            self.retired.add(self.current)
+            self.retired.discard(ident)
+            self.current = ident
             self.emit("audit_rekey", boot=self.boot, seq=seq, key_id=ident, offset=offset)
         if kind == b"heartbeat":
             fields = PULSE.fullmatch(message)

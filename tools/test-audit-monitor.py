@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,20 @@ class MonitorCLI(unittest.TestCase):
         self.assertEqual(events[1]["offset"], len(ordinary))
         self.assertEqual(events[2]["lines"], 42)
         self.assertEqual(events[-1]["verified_boots"], 2)
+
+        # Boots after a rekey go on with the epochs; the replaced key starts nothing.
+        later = NEW_KEY
+        for _ in range(7):
+            later = hashlib.sha256(b"wsos-audit-evolve" + later).digest()
+        _, third = record(bytes(32), 0, "boot", tick=3, epoch=7, key=later)
+        _, back = record(bytes(32), 0, "boot", tick=4, key=NEW_KEY)
+        _, forged = record(bytes(32), 0, "boot", tick=5)
+        for tail, reason in ((back, "replayed_boot"), (forged, "retired_key")):
+            shutil.rmtree(self.output)
+            events = self.verify_capture(self.boot + rekey + heartbeat + reboot + third + tail, 1,
+                                         "--key-file", str(new_key_file))
+            self.assertEqual([event["reason"] for event in events if event["kind"] == "audit_integrity_error"], [reason])
+            self.assertEqual(events[-1]["verified_boots"], 3)
 
     def test_gap_and_recovery_at_authenticated_reboot(self):
         _, gap = record(self.boot_tag, 3, "heartbeat")

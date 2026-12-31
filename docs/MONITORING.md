@@ -270,8 +270,9 @@ python3 -I tools/audit-verify.py @journal.hex saved.log
 ```
 
 Keep a copy outside: send the log out, or use `wsos watchdog`, which reads the serial
-port of a virtual machine from its host, checks the signatures and raises alerts. See
-[Operations](technical/OPERATIONS.md#look).
+port of a virtual machine from its host, checks the signatures and raises alerts. After
+`audit rekey` a boot that starts from the replaced key is an alert too: it is a forgery or
+a server that lost its volume. See [Operations](technical/OPERATIONS.md#look).
 
 ## Known vulnerabilities
 
