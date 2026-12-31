@@ -51,13 +51,14 @@ pub(super) fn contents() -> Vec<(String, Vec<u8>)> {
 }
 
 fn bytes(files: &Files) -> Vec<(String, Vec<u8>)> {
-    let read = |m: &MemFile| {
-        let mut data = alloc::vec![0; m.len() as usize];
+    let read = |name: &str, m: &MemFile| {
+        let len = if super::too_long(name, m.len()) { 0 } else { m.len() };
+        let mut data = alloc::vec![0; len as usize];
         let n = m.read_at(0, &mut data);
         data.truncate(n);
         data
     };
-    files.iter().map(|(name, m)| (name.clone(), read(m))).collect()
+    files.iter().map(|(name, m)| (name.clone(), read(name, m))).collect()
 }
 
 /// Служебные файлы — в открытой области.

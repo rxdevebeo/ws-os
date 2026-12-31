@@ -14,7 +14,7 @@
 
 use super::slices;
 use super::{
-    Contents, Entry, KERNEL_DIR, MOUNT, Reply, Request, ask, mib, post, sync,
+    Contents, Entry, KERNEL_DIR, MOUNT, Reply, Request, ask, mib, post, sync, too_long,
 };
 use crate::filestore::archive::Damaged;
 use crate::fs::{self, MemFile};
@@ -687,6 +687,11 @@ impl Staged {
             if !matches!(entry.kind, tar::Kind::File(_)) || name.contains('/') || !valid_path(name)
             {
                 return Err(format!("bad system file {}", path.escape_debug()));
+            }
+            if let tar::Kind::File(len) = entry.kind
+                && too_long(name, len)
+            {
+                return Err(format!("system file {} is too long: {len} bytes", path.escape_debug()));
             }
             if self.system.len() >= MAX_SYSTEM_FILES {
                 return Err(format!(

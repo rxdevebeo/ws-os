@@ -8,6 +8,8 @@
 #     они остаются как есть, остальное возвращается;
 #   - служебный файл, подписанный другим `vault/key`, не принимается:
 #     добавленный в него ключ входа не действует;
+#   - длина служебного файла, названная диском, больше кучи ядра: файл не
+#     читается, остальное работает;
 #   - на месте каталога `.wsos` — обычный файл: ядро заменяет его каталогом, и
 #     файлы программ и самого ядра записываются как обычно;
 #   - не читаются обе копии одного суперблока: ядро называет блоки, диск не
@@ -164,7 +166,16 @@ log_lacks "answers EIO" || fail "файл всё ещё испорчен"
 stop
 echo "ok   файл, записанный заново, снова цел"
 
-cargo run -q -p wsos-store --example system_file --target-dir "$WSOS_TARGET_DIR/host" -- "$data" ||
+system_file() { cargo run -q -p wsos-store --example system_file --target-dir "$WSOS_TARGET_DIR/host" -- "$data" "$@"; }
+system_file configs $((512 << 20)) || fail "длинный служебный файл не создан"
+boot long "$ready"
+marker "ERROR: file .wsos/configs: longer than a file of the kernel may be"
+[[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt рядом с длинным служебным файлом"
+console second version </dev/null >/dev/null || fail "остальные служебные файлы не приняты"
+stop
+echo "ok   служебный файл длиннее кучи ядра: он не прочитан, том и вход работают"
+
+system_file ||
     fail "каталог .wsos не заменён файлом"
 boot sysfile "$ready"
 [[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt рядом с файлом .wsos"

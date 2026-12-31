@@ -1,5 +1,7 @@
-//! Ставит в образе диска `/data` на место каталога `.wsos` обычный файл:
-//! такой том ядро обязано принять и починить (`tools/test-volume-damaged.sh`).
+//! Портит в образе диска `/data` служебный каталог `.wsos`: такой том ядро
+//! обязано принять (`tools/test-volume-damaged.sh`).
+//!   system_file ОБРАЗ             на месте каталога — обычный файл
+//!   system_file ОБРАЗ ИМЯ ДЛИНА   в каталоге — пустой файл такой длины
 
 use std::error::Error;
 use std::fs::{File, OpenOptions};
@@ -36,12 +38,19 @@ impl Disk for Image {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let path = std::env::args().nth(1).ok_or("usage: system_file DISK_IMAGE")?;
+    let path = std::env::args().nth(1).ok_or("usage: system_file DISK_IMAGE [NAME LENGTH]")?;
     let mut disk = Image(OpenOptions::new().read(true).write(true).open(path)?);
     let guard = |id: u8, _: &[u8]| -> Option<Box<dyn Guard + Send>> { (id == Sum.id()).then(|| Box::new(Sum) as _) };
     let failed = |e: StoreError| format!("{e:?}");
     let mut store = Store::mount_as(&mut disk, DATA, guard).map_err(failed)?.ok_or("no store")?;
     let dir = store.resolve(DIR).map_err(failed)?;
+    if let (Some(name), Some(len)) = (std::env::args().nth(2), std::env::args().nth(3)) {
+        let id = store.create(dir, &name, Kind::File, 0o600).map_err(failed)?;
+        store.set_len(&mut disk, id, len.parse()?).map_err(failed)?;
+        store.commit(&mut disk, true).map_err(failed)?;
+        println!("{DIR}/{name}: an empty file of {len} bytes");
+        return Ok(());
+    }
     let names: Vec<String> = store.list(dir).map_err(failed)?.map(|(n, _)| n.to_owned()).collect();
     for name in &names {
         store.remove(dir, name).map_err(failed)?;

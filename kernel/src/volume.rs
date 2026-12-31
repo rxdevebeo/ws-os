@@ -106,6 +106,17 @@ fn mib(blocks: u64) -> u64 {
 /// под `/data/.wsos` на диск не попадают.
 const KERNEL_DIR: &str = ".wsos/";
 
+/// Служебный файл не бывает длиннее (настройки программ — до 512 КиБ). Длину
+/// называет диск или архив, а читается такой файл в кучу ядра целиком: без
+/// предела строка каталога роняла бы ядро при каждой загрузке.
+const KERNEL_FILE_MAX: u64 = 4 << 20;
+
+/// Не слишком ли длинен служебный файл `name` из `len` байт. Журналы целиком
+/// в кучу не читаются.
+fn too_long(name: &str, len: u64) -> bool {
+    len > KERNEL_FILE_MAX && !open::logged(name)
+}
+
 /// Служебные файлы ядра: имя (без `.wsos/`) и содержимое.
 static KERNEL_FILES: IrqMutex<Vec<(String, Arc<MemFile>)>> =
     IrqMutex::new("volume kernel files", Vec::new());
@@ -129,6 +140,9 @@ pub fn kernel_handle(name: &str) -> Option<Arc<MemFile>> {
 /// прочёлся с диска.
 pub fn kernel_raw(name: &str) -> Option<Option<Vec<u8>>> {
     let m = kernel_handle(name)?;
+    if too_long(name, m.len()) {
+        return Some(None);
+    }
     let mut out = alloc::vec![0u8; m.len() as usize];
     let n = m.read_at(0, &mut out);
     out.truncate(n);
@@ -1438,8 +1452,12 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
         // Разреженный файл с машины побольше: один он не должен оставить без
         // тома все программы.
         let unread = r.kind == Kind::File && r.len > fs::mem_limit();
+        let long_own = r.kind == Kind::File
+            && path.strip_prefix(KERNEL_DIR).is_some_and(|name| too_long(name, r.len));
         let read = if long {
             Err(Error::Corrupt("link length"))
+        } else if long_own {
+            Err(Error::Corrupt("longer than a file of the kernel may be"))
         } else if unread {
             Err(Error::Corrupt("longer than files may be with the memory of this machine"))
         } else if let Some(pages) = ahead.remove(id) {
@@ -1473,7 +1491,7 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
             links.insert(*id, if broken.is_some() { String::from(DAMAGED_LINK) } else { text });
             continue;
         }
-        if unread {
+        if unread || long_own {
             m.set_unread(r.len);
         } else {
             m.extend(r.len).map_err(|_| NO_MEMORY)?;
