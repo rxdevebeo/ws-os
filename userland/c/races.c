@@ -65,6 +65,11 @@ static int running(void) {
     return !atomic_load(&stop);
 }
 
+/* Для сторожа: мьютекс PI и где стоит каждый его соперник — 1 захват со сроком,
+ * 2 захват, 3 владеет, 4 отпускает, 5 отпустил, 6 закончил. */
+static pthread_mutex_t handed;
+static atomic_int present, where[THREADS];
+
 static void *watchdog(void *arg) {
     (void)arg;
     for (;;) {
@@ -75,7 +80,9 @@ static void *watchdog(void *arg) {
                 break;
         }
         if (atomic_load(&beat) == was)
-            FAIL("a thread never woke up");
+            FAIL("a thread never woke up (pi-mutex: word %x, present %d, at %d %d %d %d)",
+                 (unsigned)handed.__data.__lock, atomic_load(&present), atomic_load(&where[0]),
+                 atomic_load(&where[1]), atomic_load(&where[2]), atomic_load(&where[3]));
     }
 }
 
@@ -373,9 +380,8 @@ static void futex_turns(void) {
 /* Мьютекс с наследованием приоритета передаёт ядро: владелец всегда один, а
  * сигнал без SA_RESTART и вышедший срок не дают ни второго владельца, ни
  * вечного сна. */
-static pthread_mutex_t handed;
 static pthread_t rivals[THREADS];
-static atomic_int holders, present;
+static atomic_int holders;
 
 static void on_poke(int sig) { (void)sig; }
 
@@ -392,16 +398,19 @@ static void *pi_side(void *arg) {
             at.tv_nsec += 20000;
             if (at.tv_nsec >= 1000000000)
                 at.tv_nsec -= 1000000000, at.tv_sec++;
+            atomic_store(&where[mine], 1);
             int r = pthread_mutex_timedlock(&handed, &at);
             if (r == ETIMEDOUT)
                 continue;
             if (r)
                 FAIL("timedlock: %s", strerror(r));
         } else {
+            atomic_store(&where[mine], 2);
             int r = pthread_mutex_lock(&handed);
             if (r)
                 FAIL("lock: %s", strerror(r));
         }
+        atomic_store(&where[mine], 3);
         if (atomic_fetch_add(&holders, 1))
             FAIL("two owners of one mutex");
         turn++;
@@ -410,11 +419,14 @@ static void *pi_side(void *arg) {
         atomic_fetch_sub(&holders, 1);
         atomic_fetch_add(&done, 1);
         atomic_fetch_add(&beat, 1);
+        atomic_store(&where[mine], 4);
         int r = pthread_mutex_unlock(&handed);
+        atomic_store(&where[mine], 5);
         if (r)
             FAIL("unlock: %s", strerror(r));
     }
     /* Сигнал ушедшему потоку — ошибка самой проверки: уходят вместе. */
+    atomic_store(&where[mine], 6);
     atomic_fetch_sub(&present, 1);
     while (atomic_load(&present) > 0)
         sched_yield();
