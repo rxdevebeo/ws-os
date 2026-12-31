@@ -541,10 +541,13 @@ pub async fn sync_store(t: &Thread, fd: u64) -> Option<i64> {
     Some(dbstore::sync_for(&area, Scope::All).await.err().unwrap_or(0))
 }
 
-/// `sync`: всё хранилище; об ошибке этот вызов не сообщает.
+/// `sync`: всё хранилище; об ошибке этот вызов не сообщает. Оплата та же, что
+/// у `fsync`: иначе массовая запись обходила бы её этим вызовом.
 pub async fn sync_all(t: &Thread) {
     let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-    let _ = dbstore::commit(Scope::All).await;
+    if let Some(area) = t.proc.policy.db.clone() {
+        let _ = dbstore::sync_for(&area, Scope::All).await;
+    }
 }
 
 /// Участвует ли `fd` как файл `/db` в передаче между дескрипторами (sendfile,

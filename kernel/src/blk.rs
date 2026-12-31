@@ -84,6 +84,33 @@ const fn busy_pause(n: u32) -> u64 {
     1000 << if n < 10 { n } else { 10 }
 }
 
+/// Срок ответа без остановок машины (пауза, снимок, живая миграция): диск в это
+/// время тоже стоял. Признак — запросов не проверяли дольше [`PAUSE_US`], а
+/// пока они есть, их проверяют много раз в секунду.
+#[derive(Default)]
+pub(crate) struct Pauses {
+    seen: u64,
+    resumed: u64,
+}
+
+const PAUSE_US: u64 = 5_000_000;
+
+impl Pauses {
+    /// Запросы проверяют сейчас, в `now`.
+    pub fn look(&mut self, now: u64) {
+        if now.saturating_sub(self.seen) > PAUSE_US {
+            self.resumed = now;
+        }
+        self.seen = now;
+    }
+
+    /// Сколько к `now` ждёт запрос, поставленный в `since`: после остановки
+    /// счёт начинается заново.
+    pub fn waited(&self, now: u64, since: u64) -> u64 {
+        now.saturating_sub(since.max(self.resumed))
+    }
+}
+
 /// Запрос ждёт ответа дольше [`SLOW_US`].
 pub(crate) fn report_slow(name: core::fmt::Arguments<'_>, waited_us: u64) {
     crate::metrics::BLK_SLOW.inc();

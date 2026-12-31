@@ -1093,7 +1093,8 @@ async fn exchange(
         return Ok(rtt_us);
     };
     let page = source::suspect(&response, &buf[..end]);
-    let mut shown = page && source::shown(&response, &buf[end..]) == Some(true);
+    let mut shown = source::named(&response, &buf[..end])
+        || page && source::shown(&response, &buf[end..]) == Some(true);
     let body = &buf[end..];
     capture.push(body);
     left = left.saturating_sub(body.len() as u64);
@@ -1104,8 +1105,8 @@ async fn exchange(
         let n = n.ok_or(())??;
         capture.push(&chunk[..n]);
         left -= n as u64;
-        if page && buf.len() - end < 5 {
-            buf.extend_from_slice(&chunk[..n.min(5)]);
+        if page && !shown && buf.len() - end < source::LOOK {
+            buf.extend_from_slice(&chunk[..n.min(source::LOOK)]);
             shown = source::shown(&response, &buf[end..]) == Some(true);
         }
     }

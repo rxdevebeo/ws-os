@@ -1550,6 +1550,8 @@ version = "0.1.0"
 dependencies = [
  "bootloader_api",
  "chacha20",
+ "embassy-futures",
+ "picoserve",
  "smoltcp",
  "virtio-drivers",
  "wsos-dhcp6",
@@ -1557,7 +1559,9 @@ dependencies = [
  "wsos-fat",
  "wsos-gve",
  "wsos-heap",
+ "wsos-hyperv",
  "wsos-manifest",
+ "wsos-runq",
  "wsos-store",
  "wsos-vault",
  "wsos-vmarea",

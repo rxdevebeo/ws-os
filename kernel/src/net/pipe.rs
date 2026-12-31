@@ -1199,6 +1199,26 @@ pub fn register_acceptor(port: u16, generation: u32, waker: &Waker) {
     }
 }
 
+/// Дописывает программе `early` — байты клиента, прочитанные до туннеля, — с
+/// места `told`, сколько войдёт: их бывает больше, чем свободно в канале.
+/// `Err` — программа ушла.
+fn push_early(up: &End, early: &[u8], told: &mut usize) -> Result<usize, ()> {
+    let from = *told;
+    while *told < early.len() {
+        let rest = &early[*told..];
+        let room = up.room_for(rest.len()).min(rest.len());
+        if room == 0 {
+            return if up.state().hangup { Err(()) } else { Ok(*told - from) };
+        }
+        if !matches!(up.write(&rest[..room]), Ok(n) if n == room) {
+            up.reset();
+            return Err(());
+        }
+        *told += room;
+    }
+    Ok(*told - from)
+}
+
 /// Туннель байтов между клиентом (TCP) и программой (WebSocket после `101`):
 /// до закрытия одной из сторон, `idle_us` без единого байта или вытеснения.
 /// `evicted(waker)` — туннель вытеснен (тогда — конец), иначе запомнить
@@ -1206,11 +1226,13 @@ pub fn register_acceptor(port: u16, generation: u32, waker: &Waker) {
 pub async fn tunnel(
     client: smoltcp::iface::SocketHandle,
     up: &End,
+    early: &[u8],
     idle_us: u64,
     evicted: impl Fn(&Waker) -> bool,
     moved_now: impl Fn(),
 ) -> u64 {
     use smoltcp::socket::tcp;
+    let mut told = 0;
     let mut moved = 0u64;
     let mut last = crate::time::uptime_us();
     loop {
@@ -1262,7 +1284,14 @@ pub async fn tunnel(
                     }
                 }
                 // Клиент → программа.
+                match push_early(up, early, &mut told) {
+                    Ok(n) => progress += n,
+                    Err(()) => done = true,
+                }
                 loop {
+                    if told < early.len() {
+                        break;
+                    }
                     let (avail, open) =
                         super::tcp::with_socket(client, |c| (c.recv_queue(), c.may_recv()));
                     let room = up.room_for(avail);
@@ -1381,8 +1410,10 @@ pub fn terminator_listening(port: u16) -> bool {
 }
 
 /// Канал терминатора к входной точке порта `port`: сторона терминатора
-/// (`PROGRAM`); `None` — порт каналы не принимает или очередь полна.
-pub fn connect_terminator(port: u16) -> Option<End> {
+/// (`PROGRAM`); `None` — порт каналы не принимает или очередь полна. `heap` —
+/// запись о буферах ([`TERMINATOR_HEAP`]): она у канала, а не у сокета, потому
+/// что терминатор закроется раньше, чем входная точка прочтёт запрос.
+pub fn connect_terminator(port: u16, heap: Charge) -> Option<End> {
     let local_port = {
         let mut p = NEXT_PEER_PORT.lock();
         let v = *p;
@@ -1390,7 +1421,11 @@ pub fn connect_terminator(port: u16) -> Option<End> {
         v
     };
     let pipe = Pipe::new(TERMINATOR_BUFFER, TERMINATOR_BUFFER, None);
-    pipe.inner.lock().grow = [TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER];
+    {
+        let mut s = pipe.inner.lock();
+        s.grow = [TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER];
+        s.charge = Some(heap);
+    }
     let wakers = {
         let mut q = TERMINATOR_QUEUES.lock();
         let entry = q.iter_mut().find(|x| x.port == port)?;
@@ -1451,10 +1486,12 @@ pub fn peer_gone_now(end: &End) -> bool {
 pub async fn tunnel_pipes(
     client: &End,
     up: &End,
+    early: &[u8],
     idle_us: u64,
     evicted: impl Fn(&Waker) -> bool,
     moved_now: impl Fn(),
 ) -> u64 {
+    let mut told = 0;
     let mut moved = 0u64;
     let mut last = crate::time::uptime_us();
     loop {
@@ -1470,8 +1507,15 @@ pub async fn tunnel_pipes(
             loop {
                 let mut progress = 0usize;
                 let mut done = false;
-                for (from, to) in [(up, client), (client, up)] {
+                match push_early(up, early, &mut told) {
+                    Ok(n) => progress += n,
+                    Err(()) => done = true,
+                }
+                for (from, to, ready) in [(up, client, true), (client, up, told == early.len())] {
                     loop {
+                        if !ready {
+                            break;
+                        }
                         let room = to.room_for(from.queued());
                         if room == 0 {
                             if to.state().hangup {
@@ -1523,5 +1567,81 @@ pub async fn tunnel_pipes(
             }
             embassy_futures::select::Either::Second(()) => return moved,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{setup, without_memory};
+    use crate::user::budget::HeapBudget;
+
+    const PORT: u16 = 3000;
+
+    #[test]
+    fn a_write_without_memory_fails_only_when_the_pipe_is_empty() {
+        let _guard = setup();
+        let (out, input) = pair(64 * 1024, None);
+        let mut buf = [0; 100];
+        // Пустой канал: разбудить пишущего было бы некому.
+        assert_eq!(without_memory(|| input.write(&[1; 100])), Err(PipeError::NoMemory));
+        assert_eq!(input.write(&[1; 100]), Ok(100));
+        // В канале что-то есть: читатель освободит место и разбудит.
+        assert_eq!(without_memory(|| input.write(&[2; 100])), Err(PipeError::WouldBlock));
+        assert_eq!(out.read(&mut buf[..60], false), Ok((60, false)));
+        // Входит столько, сколько есть места.
+        assert_eq!(without_memory(|| input.write(&[2; 100])), Ok(60));
+        assert_eq!(out.read(&mut buf, false), Ok((100, false)));
+        assert_eq!((buf[..40].iter().all(|b| *b == 1), buf[40..].iter().all(|b| *b == 2)), (true, true));
+    }
+
+    #[test]
+    fn an_unread_answer_stays_on_the_heap_of_the_program_that_left() {
+        let _guard = setup();
+        let budget = HeapBudget::new(1 << 20, false);
+        listen(PORT, 1, &budget);
+        // Ответ в исходной ёмкости канала и ответ, ради которого он вырос.
+        for answer in [10_000, 40_000] {
+            let gateway = connect(PORT, 1, 64 * 1024, 64 * 1024).unwrap();
+            let program = accept(PORT, 1).unwrap();
+            program.keep(budget.charge_conn(START_HEAP).unwrap());
+            assert_eq!(gateway.write(&[1; 5000]), Ok(5000));
+            assert_eq!(program.write(&vec![2; answer]), Ok(answer));
+            let open = budget.usage().0;
+            drop(program);
+            // Запрос никто не прочтёт, его место вернулось; ответ ещё в канале.
+            let left = budget.usage().0;
+            assert!((answer as u64..open).contains(&left), "{left} of {open}");
+            assert_eq!(gateway.read(&mut vec![0; answer], false), Ok((answer, true)));
+            drop(gateway);
+            assert_eq!(budget.usage().0, 0);
+        }
+        unlisten(PORT, 1);
+    }
+
+    #[test]
+    fn an_unread_request_stays_on_the_heap_of_the_tls_terminator() {
+        let _guard = setup();
+        let budget = HeapBudget::new(1 << 20, false);
+        listen_terminator(PORT);
+        let heap = budget.charge_conn(TERMINATOR_HEAP).unwrap();
+        let terminator = connect_terminator(PORT, heap).unwrap();
+        assert_eq!(terminator.write(&[1; 10_000]), Ok(10_000));
+        assert_eq!(budget.usage().0, TERMINATOR_HEAP);
+        // Терминатор закрылся раньше, чем входная точка взяла канал.
+        drop(terminator);
+        assert!((10_000..TERMINATOR_HEAP).contains(&budget.usage().0), "{}", budget.usage().0);
+        let mut accepted = core::pin::pin!(accept_terminator(PORT));
+        let Poll::Ready(gateway) = accepted.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the pipe is in the queue");
+        };
+        let mut buf = [0; 10_000];
+        assert_eq!(gateway.read(&mut buf, false), Ok((10_000, true)));
+        drop(gateway);
+        assert_eq!(budget.usage().0, 0);
+        // Отказ возвращает запись сразу.
+        let heap = budget.charge_conn(TERMINATOR_HEAP).unwrap();
+        assert!(connect_terminator(PORT + 1, heap).is_none());
+        assert_eq!(budget.usage().0, 0);
     }
 }

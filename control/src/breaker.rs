@@ -126,7 +126,8 @@ impl Breaker {
     }
 
     /// Итог запроса, пущенного в поколении `epoch`; итог прежнего поколения
-    /// не учитывается. `corroborated` — серия ошибок не от одного адреса.
+    /// не учитывается. `corroborated` — ошибки серии получили
+    /// достаточно разных адресов ([`crate::WITNESSES`]).
     pub fn record(&mut self, epoch: u64, now: u64, success: bool, corroborated: bool) {
         if epoch != self.epoch {
             return;

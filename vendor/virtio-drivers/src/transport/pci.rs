@@ -91,6 +91,9 @@ pub struct PciTransport {
     /// The start of the queue notification region within some BAR.
     notify_region: UniqueMmioPointer<'static, [WriteOnly<u16>]>,
     notify_off_multiplier: u32,
+    /// WSOS: [`Self::notify_index`] of the first queues, found by `max_queue_size`: asking the
+    /// device again on every notification costs two more exits to the hypervisor.
+    notify_known: [Option<usize>; 4],
     /// The ISR status register within some BAR.
     isr_status: UniqueMmioPointer<'static, ReadOnly<u8>>,
     /// The VirtIO device-specific configuration within some BAR.
@@ -214,6 +217,7 @@ impl PciTransport {
             common_cfg,
             notify_region,
             notify_off_multiplier,
+            notify_known: [None; 4],
             isr_status,
             config_space,
         })
@@ -225,7 +229,6 @@ impl PciTransport {
     /// device puts it outside of that region.
     fn notify_index(&mut self, queue: u16) -> Option<usize> {
         field!(self.common_cfg, queue_select).write(queue);
-        // TODO: Consider caching this somewhere (per queue).
         let queue_notify_off = field_shared!(self.common_cfg, queue_notify_off).read();
 
         let offset_bytes = usize::from(queue_notify_off) * self.notify_off_multiplier as usize;
@@ -257,7 +260,11 @@ impl Transport for PciTransport {
 
     /// WSOS: a queue the driver cannot notify is not available: size 0.
     fn max_queue_size(&mut self, queue: u16) -> u32 {
-        if self.notify_index(queue).is_none() {
+        let index = self.notify_index(queue);
+        if let Some(known) = self.notify_known.get_mut(usize::from(queue)) {
+            *known = index;
+        }
+        if index.is_none() {
             return 0;
         }
         field_shared!(self.common_cfg, queue_size).read().into()
@@ -267,7 +274,8 @@ impl Transport for PciTransport {
         // WSOS: the offset comes from the device and may have changed since `max_queue_size`. The
         // original panicked; a device that is not notified does not answer, and its driver resets
         // it.
-        if let Some(index) = self.notify_index(queue)
+        let known = self.notify_known.get(usize::from(queue)).copied().flatten();
+        if let Some(index) = known.or_else(|| self.notify_index(queue))
             && let Some(mut register) = self.notify_region.get(index)
         {
             register.write(queue);
@@ -565,6 +573,7 @@ mod tests {
                     NonNull::new(core::ptr::slice_from_raw_parts_mut(notify_at.cast(), 4)).unwrap(),
                 ),
                 notify_off_multiplier: 2,
+                notify_known: [None; 4],
                 isr_status: UniqueMmioPointer::new(NonNull::new(&raw mut *isr).unwrap().cast()),
                 config_space: None,
             }
@@ -580,6 +589,12 @@ mod tests {
         transport.notify(7);
         // SAFETY: the leaked memory is still there.
         assert_eq!(unsafe { notify_at.add(3).read_volatile() }, 7);
+        // A queue that is known is notified without a question to the device.
+        assert_eq!(transport.max_queue_size(1), 16);
+        set(notify_off, 0);
+        transport.notify(1);
+        // SAFETY: the same memory.
+        assert_eq!(unsafe { notify_at.add(3).read_volatile() }, 1);
         for off in [4, u16::MAX] {
             set(notify_off, off);
             assert_eq!(transport.max_queue_size(7), 0);

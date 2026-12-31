@@ -378,12 +378,14 @@ impl Console {
 
     /// Ждать консоль после перезагрузки и показать, что загрузилось.
     pub fn wait_up(&self) -> Result<(), String> {
-        self.wait_up_or(None).map(|_| ())
+        self.wait_up_or(None, None).map(|_| ())
     }
 
     /// То же, а отвечать машина может и как `other`: порт SSH у прежнего и
     /// нового выпуска разный. Возвращает ответившую.
-    fn wait_up_or<'a>(&'a self, other: Option<&'a Console>) -> Result<&'a Console, String> {
+    /// `before` — загрузка, которая должна кончиться: пока программы
+    /// останавливаются, отвечает ещё она.
+    fn wait_up_or<'a>(&'a self, other: Option<&'a Console>, before: Option<&str>) -> Result<&'a Console, String> {
         let limit = env("WSOS_BOOT_TIMEOUT")
             .and_then(|v| v.parse().ok())
             .unwrap_or(300u64);
@@ -391,10 +393,13 @@ impl Console {
         std::thread::sleep(Duration::from_secs(5));
         let up = loop {
             let mut all = [Some(self), other].into_iter().flatten();
-            if let Some(c) = all.find(|c| c.probe().is_ok()) {
+            if let Some(c) = all.find(|c| c.probe().is_ok() && c.rebooted(before)) {
                 break c;
             }
             if Instant::now() >= deadline {
+                if before.is_some() && self.probe().is_ok() {
+                    return Err(format!("the server did not reboot within {limit} s"));
+                }
                 return Err(format!(
                     "the console did not answer within {limit} s (does this release have another ssh_port? then set WSOS_SSH_PORT)"
                 ));
@@ -408,11 +413,26 @@ impl Console {
         Ok(up)
     }
 
+    /// Номер нынешней загрузки; `None` — его не говорят (ключ без права на
+    /// `status`, старое ядро).
+    fn boot_id(&self) -> Result<Option<String>, Refusal> {
+        Ok(self.ask(&["status"])?.get("boot_id").str().map(String::from))
+    }
+
+    /// Отвечает уже не загрузка `before`.
+    fn rebooted(&self, before: Option<&str>) -> bool {
+        match before {
+            None => true,
+            Some(old) => self.boot_id().is_ok_and(|now| now.as_deref() != Some(old)),
+        }
+    }
+
     fn reboot_into_or<'a>(&'a self, other: Option<&'a Console>) -> Result<&'a Console, String> {
+        let before = self.boot_id().unwrap_or_default();
         self.output(&["reboot"])
             .map_err(|e| format!("reboot failed: {e}"))?;
         note!("rebooting...");
-        self.wait_up_or(other)
+        self.wait_up_or(other, before.as_deref())
     }
 
     /// Перезагрузка в прежний выпуск после отмены пробы — если он ещё не

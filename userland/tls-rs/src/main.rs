@@ -1494,17 +1494,19 @@ fn main() {
                     let _ = sock.set_nodelay(true);
                     let ip = addr.ip().to_canonical();
                     let net = client_net(ip);
-                    let per_ip_hs = conns
-                        .values()
-                        .filter(|c| c.handshaking && client_net(c.ip) == net)
-                        .count() as u64;
-                    let per_ip = conns.values().filter(|c| client_net(c.ip) == net).count() as u64;
                     // Сети /64 одного клиента вместе: четверть рукопожатий и
                     // половина соединений.
                     let wide = wide_net(ip);
-                    let same = |c: &&Conn| wide_net(c.ip) == wide;
-                    let wide_hs = conns.values().filter(same).filter(|c| c.handshaking).count() as u64;
-                    let wide_all = conns.values().filter(same).count() as u64;
+                    // Один проход, и без копии мест: при потоке соединений его
+                    // цена ложится на каждое.
+                    let (mut per_ip_hs, mut per_ip, mut wide_hs, mut wide_all) = (0u64, 0u64, 0u64, 0u64);
+                    for c in conns.values().filter(|c| wide_net(c.ip) == wide) {
+                        let hs = u64::from(c.handshaking);
+                        (wide_hs, wide_all) = (wide_hs + hs, wide_all + 1);
+                        if client_net(c.ip) == net {
+                            (per_ip_hs, per_ip) = (per_ip_hs + hs, per_ip + 1);
+                        }
+                    }
                     if per_ip_hs >= cfg.max_handshakes_per_ip
                         || per_ip >= cfg.max_conns_per_ip
                         || wide_hs >= (cfg.max_handshakes / 4).max(cfg.max_handshakes_per_ip)

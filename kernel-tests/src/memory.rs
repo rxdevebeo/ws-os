@@ -50,6 +50,18 @@ pub fn heap_allows_service(bytes: u64) -> bool {
     ALLOWS.load(Ordering::Relaxed) && bytes <= heap_size().saturating_sub(heap_headroom() / 2)
 }
 
+/// Как в ядре: до доли начальной кучи — как есть, дальше — пока есть запас.
+pub fn heap_share_allows(out: usize, len: usize, share: u64) -> bool {
+    let want = (out + len) as u64;
+    want <= heap_base() / share
+        || want <= heap_limit() / share && heap_allows(len as u64 + heap_base() / 2)
+}
+
+/// В ядре ответу доступен и запас; здесь — только отказ в памяти.
+pub fn zeroed_answer(len: usize) -> Option<Vec<u8>> {
+    try_zeroed(len)
+}
+
 pub fn try_zeroed(len: usize) -> Option<Vec<u8>> {
     ALLOWS.load(Ordering::Relaxed).then(|| alloc::vec![0; len])
 }

@@ -9,6 +9,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
 use sha2::{Digest as _, Sha256};
 use wsos_gateway::{Stop, accel};
 use wsos_gateway::files::{Accepted, ENCODINGS};
@@ -155,6 +157,19 @@ type Key = (u32, String, Option<&'static str>);
 /// Теги файлов. Записей не больше, чем файлов в выпуске.
 static TAGS: Local<BTreeMap<Key, [u8; 16]>> = Local::new(BTreeMap::new());
 
+/// Чьи теги считаются сейчас и кто их ждёт.
+static COUNTING: Local<Vec<(Key, Vec<Waker>)>> = Local::new(Vec::new());
+
+/// Право считать тег файла; уходит — ждущие смотрят в таблицу снова.
+struct Turn(Key);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let done: Vec<_> = COUNTING.get().extract_if(.., |c| c.0 == self.0).collect();
+        done.into_iter().flat_map(|c| c.1).for_each(Waker::wake);
+    }
+}
+
 impl Asset {
     /// Сильный тег: начало SHA-256 содержимого. Считается при первом запросе
     /// файла; у того же файла в следующем выпуске тег прежний, и копия у
@@ -164,11 +179,7 @@ impl Asset {
         let known = TAGS.get().get(&key).copied();
         let hash = match known {
             Some(hash) => hash,
-            None => {
-                let hash = self.hash().await?;
-                TAGS.get().insert(key, hash);
-                hash
-            }
+            None => self.counted(key).await?,
         };
         let mut out = String::with_capacity(34);
         out.push('"');
@@ -177,6 +188,32 @@ impl Asset {
         }
         out.push('"');
         Some(out)
+    }
+
+    /// Считает тег один на всех, кто спросил файл разом: чтение и хеш большого
+    /// файла идут на том же ядре, что и запросы. Ушёл считавший — считает
+    /// следующий.
+    async fn counted(&self, key: Key) -> Option<[u8; 16]> {
+        let _turn = poll_fn(|cx| {
+            let mut counting = COUNTING.get();
+            if let Some((_, waiting)) = counting.iter_mut().find(|c| c.0 == key) {
+                if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                    waiting.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            counting.push((key.clone(), Vec::new()));
+            Poll::Ready(Turn(key.clone()))
+        })
+        .await;
+        // Пока ждали, тег мог появиться.
+        let known = TAGS.get().get(&key).copied();
+        if known.is_some() {
+            return known;
+        }
+        let hash = self.hash().await?;
+        TAGS.get().insert(key, hash);
+        Some(hash)
     }
 
     async fn hash(&self) -> Option<[u8; 16]> {

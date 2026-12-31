@@ -17,7 +17,7 @@ use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, Transport};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
 
-use super::{BUSY_RETRIES, Device, Found, Frame, ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US, busy_pause};
+use super::{BUSY_RETRIES, Device, Found, Frame, ON_THE_SPOT_US, Op, PATIENCE_US, Pauses, SLOW_US, SPIN_US, busy_pause};
 use crate::sync::IrqMutex;
 
 pub mod scsi;
@@ -207,6 +207,7 @@ pub struct Queue {
     dead: bool,
     /// Диск молчит дольше [`SLOW_US`], предупреждение уже было.
     slow: bool,
+    pauses: Pauses,
     lengths: Lengths,
     /// Проверка: следующий ответ — будто данных не передано.
     #[cfg(feature = "disk-cancel-test")]
@@ -267,6 +268,7 @@ impl Queue {
             next_id: 0,
             dead: false,
             slow: false,
+            pauses: Pauses::default(),
             lengths: Lengths::default(),
             #[cfg(feature = "disk-cancel-test")]
             shorten_next: false,
@@ -444,6 +446,7 @@ impl Queue {
         if self.dead {
             return;
         }
+        self.pauses.look(crate::time::uptime_us());
         self.resend(scsi);
         while let Some(token) = self.queue.peek_used() {
             let Some(i) = self.pending.iter().position(|f| f.token == token) else {
@@ -517,7 +520,7 @@ impl Queue {
     /// Сколько ждёт самый старый запрос в полёте.
     fn oldest_us(&self) -> u64 {
         let since = self.pending.iter().map(|f| f.since).min();
-        since.map_or(0, |since| crate::time::uptime_us().saturating_sub(since))
+        since.map_or(0, |since| self.pauses.waited(crate::time::uptime_us(), since))
     }
 
     /// Сбрасывает устройство, чьего ответа ждали дольше `limit_us`: после
@@ -899,8 +902,10 @@ impl VirtioDevice {
     /// у задачи. Считается само ожидание, а не возраст чужих запросов в той же
     /// очереди: им положен [`PATIENCE_US`].
     fn wait_on_the_spot(&self, since_us: u64) {
-        let waited = crate::time::uptime_us().saturating_sub(since_us);
-        self.queue.borrow_mut().expire(waited, ON_THE_SPOT_US);
+        let mut queue = self.queue.borrow_mut();
+        let waited = queue.pauses.waited(crate::time::uptime_us(), since_us);
+        queue.expire(waited, ON_THE_SPOT_US);
+        drop(queue);
         core::hint::spin_loop();
     }
 

@@ -1145,6 +1145,9 @@ impl EnaNic {
                 metrics::ENA_RECOVERED.inc();
                 self.down_since = None;
                 self.live = Some(live);
+                // Как при открытии: событие о связи могло пропасть в сбросе, а
+                // о лежащей карта сообщит снова.
+                self.link = true;
                 self.retry_us = RETRY_MIN_US;
                 self.last_keep_alive = time::uptime_us();
                 self.last_tx_progress = self.last_keep_alive;
@@ -1349,6 +1352,11 @@ impl EnaNic {
             live.rx_cq_told = live.rx.cq_head();
             self.regs.write(live.rx_cq_db, live.rx_cq_told);
         }
+    }
+
+    /// Буферов приёма в полном кольце.
+    pub(super) fn rx_most(&self) -> usize {
+        usize::from(IO_DEPTH) - 1
     }
 
     pub(super) fn mac(&self) -> [u8; 6] {

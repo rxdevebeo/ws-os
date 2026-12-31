@@ -1,6 +1,6 @@
 //! Порция массовой записи (`wsos_store::pace`) на модели диска.
 
-use wsos_store::pace::{Pace, SMALL, STEP_MAX, STEP_MIN, TARGET_US, paid_until};
+use wsos_store::pace::{Pace, SMALL, STEP_MAX, STEP_MIN, Spent, TARGET_US, paid_until};
 
 /// Длительность фиксации: сброс кэша и запись со скоростью `mib_s`.
 fn disk(bytes: u64, flush_us: u64, mib_s: u64) -> u64 {
@@ -145,4 +145,17 @@ fn writers_share_the_portion() {
         assert!(share * writers <= whole && share >= STEP_MIN);
     }
     assert_eq!(p.step(true, 1000, 0), STEP_MIN);
+}
+
+/// Возврат места удалённых файлов — до записи данных и после неё — пишущим не
+/// достаётся.
+#[test]
+fn returning_the_space_of_deleted_files_is_not_paid_by_writers() {
+    let mut spent = Spent::new(1_000);
+    assert_eq!(spent.own(5_000), 4_000);
+    spent.for_others(2_000, 902_000);
+    spent.for_others(903_000, 953_000);
+    assert_eq!(spent.own(955_000), 4_000);
+    // Часы не идут назад, но и тогда счёт не переполняется.
+    assert_eq!(spent.own(0), 0);
 }

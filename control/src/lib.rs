@@ -179,6 +179,11 @@ impl<A> Load<A> {
 /// обычного начального — около полутора секунд, меньше срока в очереди.
 const STALL_US: u64 = 100_000;
 
+/// Сколько разных адресов должны получить ошибки, чтобы автомат закрыл
+/// программу для всех: у тихой программы двоим хватило бы одного медленного
+/// адреса страницы.
+pub const WITNESSES: usize = 3;
+
 /// Столько после паузы автомата пробу ждут от адреса с недавним успехом.
 /// Иначе её каждый раз забирал бы тот, чьи запросы и вызывают ошибки, и два
 /// таких адреса держали бы программу закрытой для всех.
@@ -209,9 +214,8 @@ pub struct Controller<A> {
     /// Загрузок в работе.
     uploads: u32,
     next: u64,
-    /// Адрес ошибок текущей серии и были ли в ней другие адреса (С9).
-    fail_from: Option<A>,
-    fail_multi: bool,
+    /// Разные адреса ошибок текущей серии, до [`WITNESSES`] (С9).
+    fail_from: Vec<A>,
     /// Кому программа недавно ответила, последний — в конце; ошибка убирает.
     trusted: Vec<A>,
     /// Билеты, чьё состояние изменилось (пущены, сняты): их задачи надо
@@ -238,8 +242,7 @@ impl<A: Copy + Eq> Controller<A> {
             loads: Vec::new(),
             uploads: 0,
             next: 1,
-            fail_from: None,
-            fail_multi: false,
+            fail_from: Vec::new(),
             trusted: Vec::new(),
             woken: Vec::new(),
             refused: Vec::new(),
@@ -730,8 +733,7 @@ impl<A: Copy + Eq> Controller<A> {
                     }
                     self.limit.on_sample(rtt_us, inflight, now);
                     if current {
-                        self.fail_from = None;
-                        self.fail_multi = false;
+                        self.fail_from.clear();
                         self.breaker.record(r.epoch, now, true, true);
                     }
                 }
@@ -740,15 +742,13 @@ impl<A: Copy + Eq> Controller<A> {
                     self.trusted.retain(|a| *a != r.addr);
                     self.limit.on_drop();
                     if current {
-                        match self.fail_from {
-                            None => self.fail_from = Some(r.addr),
-                            Some(a) if a != r.addr => self.fail_multi = true,
-                            Some(_) => {}
+                        if self.fail_from.len() < WITNESSES && !self.fail_from.contains(&r.addr) {
+                            self.fail_from.push(r.addr);
                         }
-                        self.breaker.record(r.epoch, now, false, self.fail_multi);
+                        let corroborated = self.fail_from.len() >= WITNESSES;
+                        self.breaker.record(r.epoch, now, false, corroborated);
                         if matches!(self.breaker.state(), BreakerState::Open { .. }) {
-                            self.fail_from = None;
-                            self.fail_multi = false;
+                            self.fail_from.clear();
                             self.refuse_queued();
                         }
                     }

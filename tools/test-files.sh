@@ -174,7 +174,11 @@ for ((i = 0; i < count; i++)); do
     put "$work/big$i" "big$i?way=${big_ways[$((i % ${#big_ways[@]}))]}" >"$work/put" 2>&1 || fail "загрузка big$i: $(cat "$work/put") $(grep -a 'app\[\|files:' "$log" | tail -3)"
 done
 echo "     $total МиБ за $((SECONDS - started)) с"
+reads=$(metric files_reads) billed=$(metric user_cpu_disk_us)
 for ((i = 0; i < count; i++)); do same "big$i" "$work/big$i" || fail "big$i: не то, что загружено"; done
+reads=$(($(metric files_reads) - reads)) billed=$(($(metric user_cpu_disk_us) - billed))
+# Сумма каждой порции в 64 КиБ — на счёт программы: быстрее микросекунды её не проверить.
+((reads > 0 && billed > reads)) || fail "на счёт программы за $reads порций /files с диска — $billed мкс"
 (($(metric files_errors) == 0)) || fail "files_errors $(metric files_errors)"
 echo "ok   $FILES_BUS: $total МиБ загружены при MEMORY=$MEMORY и прочитаны, суммы те же"
 

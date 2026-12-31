@@ -85,8 +85,8 @@ pub enum Found {
 /// Окончания исходников, настроек, баз и ключей. `.js` и `.map` — обычные файлы
 /// сайта.
 pub const SOURCES: &[&str] = &[
-    ".php", ".phtml", ".phar", ".inc", ".py", ".rb", ".env", ".sql", ".sqlite", ".sqlite3",
-    ".log", ".pem", ".key", ".p12", ".pfx",
+    ".php", ".php5", ".phtml", ".phar", ".inc", ".py", ".rb", ".env", ".ini", ".conf", ".toml",
+    ".yml", ".yaml", ".sql", ".sqlite", ".sqlite3", ".log", ".pem", ".key", ".p12", ".pfx",
 ];
 /// Окончания копий: `db.php.bak` и `dump.sql.gz` — те же исходники.
 const COPIES: &[&str] = &[

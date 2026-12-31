@@ -10,8 +10,12 @@ pub mod isn;
 pub mod names;
 #[path = "../../../kernel/src/net/resolve.rs"]
 pub mod resolve;
+#[path = "../../../kernel/src/net/pipe.rs"]
+pub mod pipe;
 #[path = "../../../kernel/src/net/ring.rs"]
 pub mod ring;
+#[path = "../../../kernel/src/net/txbuf.rs"]
+pub mod txbuf;
 
 pub mod own {
     use super::*;
@@ -76,6 +80,14 @@ pub mod tcp {
         _port: u16,
     ) -> bool {
         false
+    }
+
+    /// Сокетов здесь нет: туннель к клиенту по TCP тесты не зовут.
+    pub fn with_socket<R>(
+        _handle: smoltcp::iface::SocketHandle,
+        _f: impl FnOnce(&mut smoltcp::socket::tcp::Socket) -> R,
+    ) -> R {
+        unimplemented!("no sockets on the host")
     }
 
     pub fn state_changed(_handle: smoltcp::iface::SocketHandle) {}

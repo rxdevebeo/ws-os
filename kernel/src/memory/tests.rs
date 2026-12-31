@@ -94,6 +94,7 @@ fn machine() -> (MutexGuard<'static, ()>, Machine) {
     });
     *FRAMES.lock() = Frames { ranges: [(0, 0); MAX_RANGES], len: 0, index: 0, next: 0 };
     *FREE.lock() = FreeList { head: 0, len: 0, buddy: Buddy::new() };
+    FREE.lock().publish();
     GROWN.with(|_, len| *len = 0);
     ALLOCATOR.heap.with(|h| *h = wsos_heap::Heap::new());
     for class in &ALLOCATOR.classes {

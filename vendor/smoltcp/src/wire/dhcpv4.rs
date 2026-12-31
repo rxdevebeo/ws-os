@@ -1314,6 +1314,9 @@ mod test {
         for (data, router) in [
             (&[10, 0, 0, 1, 10, 0, 0, 2][..], Some(first)),
             (&[10, 0, 0, 1, 10, 0, 0, 2, 10, 0, 0, 3], Some(first)),
+            // Not a whole number of addresses: the first one still counts.
+            (&[10, 0, 0, 1, 10], Some(first)),
+            (&[10, 0, 0, 1, 10, 0, 0], Some(first)),
             (&[10, 0, 0], None),
             (&[], None),
         ] {

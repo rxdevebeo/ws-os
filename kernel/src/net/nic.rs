@@ -196,6 +196,14 @@ impl Nic {
         match self {
             #[cfg(feature = "drv-gve")]
             Nic::Gve(n) => n.rx_count(),
+            #[cfg(feature = "drv-ena")]
+            Nic::Ena(n) => {
+                // Отправители издалека присылают свои окна целиком одной пачкой,
+                // а карта теряет то, чему нет буфера. Но не больше 1/256
+                // памяти: при кадрах в 9 КиБ полное кольцо — это 9 МиБ.
+                let share = crate::memory::usage().0 / 256 / (n.mtu() as u64 + 256);
+                (share as usize).min(n.rx_most()).max(super::QUEUE_SIZE)
+            }
             #[allow(unreachable_patterns)]
             _ => super::QUEUE_SIZE,
         }

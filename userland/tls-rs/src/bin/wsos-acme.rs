@@ -434,7 +434,13 @@ fn save_private(path: &str, data: &[u8]) -> std::io::Result<()> {
         .open(&part)?;
     f.write_all(data)?;
     f.sync_all()?;
-    std::fs::rename(&part, path)
+    std::fs::rename(&part, path)?;
+    // Без этого после сбоя питания новое имя пропадает, а с ним — ключ
+    // учётной записи.
+    match std::path::Path::new(path).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => std::fs::File::open(dir)?.sync_all(),
+        _ => Ok(()),
+    }
 }
 
 /// Учётная запись: ключ P-256 и её адрес (`kid`) после newAccount.

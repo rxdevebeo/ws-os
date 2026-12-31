@@ -20,7 +20,7 @@ use core::task::{Poll, Waker};
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 use wsos_store::{BlockBuf, Error};
 
-use crate::blk::{ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US};
+use crate::blk::{ON_THE_SPOT_US, Op, PATIENCE_US, Pauses, SLOW_US, SPIN_US};
 use crate::sync::IrqMutex;
 use crate::{memory, pci, time};
 
@@ -465,6 +465,7 @@ struct IoQueue {
     latency: u64,
     /// Кому-то не хватило гнезда: освободивший его разбудит ждущих.
     starved: bool,
+    pauses: Pauses,
 }
 
 impl IoQueue {
@@ -479,6 +480,7 @@ impl IoQueue {
             check_at: 0,
             latency: 0,
             starved: false,
+            pauses: Pauses::default(),
         })
     }
 
@@ -524,6 +526,7 @@ impl IoQueue {
     /// сбросить.
     fn drain(&mut self, regs: Registers) -> Result<()> {
         let now = time::uptime_us();
+        self.pauses.look(now);
         let mut seen = false;
         while let Some((sq, cid, status)) = self.queue.next() {
             seen = true;
@@ -562,12 +565,14 @@ impl IoQueue {
             }
         }
         for slot in &mut self.slots {
-            if slot.state == SlotState::Busy && !slot.slow && now > slot.submitted + SLOW_US {
+            let waited = self.pauses.waited(now, slot.submitted);
+            if slot.state == SlotState::Busy && !slot.slow && waited > SLOW_US {
                 slot.slow = true;
-                let waited = now - slot.submitted;
                 crate::blk::report_slow(format_args!("NVMe queue {}", self.queue.id), waited);
             }
-            if slot.state == SlotState::Busy && now >= slot.deadline {
+            // Срок бывает и короче `timeout` (проверки): тогда он — от постановки.
+            let limit = slot.deadline.saturating_sub(slot.submitted);
+            if slot.state == SlotState::Busy && waited >= limit {
                 #[cfg(feature = "nvme-timeout-test")]
                 if slot.test_timeout {
                     return Err("command timeout (test injection)");

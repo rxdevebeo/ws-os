@@ -18,6 +18,8 @@
 #   - unrestricted в выпуске при образе без него — слот не загружен;
 #   - выпуск без тома (volume = false) под отозванным ключом, отзыв которого
 #     есть только на томе: слот не загружен;
+#   - список отзывов на диске выпусков полон, а тома нет: ключ не отозван, но
+#     проба отменена, и ответ говорит о том и другом;
 #   - откат в слот, подписанный отозванным ключом: слот отброшен при
 #     загрузке, работает выпуск запасного.
 set -euo pipefail
@@ -381,6 +383,44 @@ wait_log "release: ERROR: .*runs without the volume and is signed by the key" 30
 runs factory || fail "вместо выпуска под отозванным ключом не работает образ"
 grep -aq "user: novol\[" "$log" && fail "запущена программа выпуска под отозванным ключом"
 echo "ok   выпуск без тома под отозванным ключом не загружается, хотя диск выпусков отзыв потерял"
+
+# Полный список: чужие ключи записаны на диск выпусков мимо сервера.
+log_settled
+sed 's/^volume = true/volume = false/' "$work/factory.toml" >"$work/bare.toml"
+# Один пустой диск без тома сервер под выпуски не берёт: первый раз их два.
+truncate -s 160M "$work/releases4.img" "$work/blank.img"
+export RELEASE_DISK=$work/releases4.img DATA_DISK=$work/blank.img MANIFEST=$work/bare.toml
+boot
+store novol release || fail "release set novol без тома: $out"
+log_settled
+kill $qemu
+wait $qemu 2>/dev/null || true
+python3 -I - "$RELEASE_DISK" <<'PY'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    size = f.seek(0, 2)
+    for at in (0, (size // 4096 - 1) * 4096):  # Header в manifest/src/release.rs
+        f.seek(at)
+        b = bytearray(f.read(512))
+        assert b[:8] == b"WSOSREL1", "заголовка нет"
+        b[360:488] = b"".join(bytes([n]) * 32 for n in range(1, 5))
+        h = 0xCBF29CE484222325
+        for c in b[:504]:
+            h = (h ^ c) * 0x100000001B3 % 2**64
+        b[504:] = h.to_bytes(8, "little")
+        f.seek(at)
+        f.write(b)
+PY
+export DATA_DISK=
+boot
+wait_log "release: slot .: release .*trial boot 1 of 2" 30 || fail "novol без тома не пробуется: $(grep -a 'release' "$log")"
+runs novol || fail "программа пробного выпуска без тома не запущена"
+out=$(console release key revoke "$work_fp" </dev/null) && fail "отзыв, который некуда записать, принят: $out"
+grep -q "nothing revoked, but the trial release is cancelled" <<<"$out" || fail "отзыв при полном списке: $out"
+out=$(console release key </dev/null) || fail "release key: $out"
+grep -q "working: $work_fp$" <<<"$out" || fail "ключ отозван вопреки ответу: $out"
+out=$(console release confirm </dev/null) && fail "отменённая проба подтверждена: $out"
+echo "ok   список отзывов полон и тома нет: ключ не отозван, проба отменена, ответ говорит об этом"
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"

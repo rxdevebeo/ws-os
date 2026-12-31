@@ -253,6 +253,11 @@ fn check_request(head: &[u8], req: &Request) {
         ("x-original-url", 0),
         ("x-request-id", 0),
         ("proxy", 0),
+        ("client-ip", 0),
+        ("true-client-ip", 0),
+        ("cf-connecting-ip", 0),
+        ("x-client-ip", 0),
+        ("x-host", 0),
     ] {
         assert_eq!(count_alike(&out, name), n, "forged {name}: {out:?}");
     }

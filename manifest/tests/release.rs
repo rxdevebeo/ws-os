@@ -287,6 +287,21 @@ fn base_sits_at_the_end_of_the_slot_and_the_header_remembers_it() {
     assert_eq!(Header::decode(&old.encode()).unwrap().bases, [None, None]);
 }
 
+/// Номер записи у края: следующая запись обнулила бы его, и новее стала бы
+/// прежняя копия заголовка.
+#[test]
+fn header_number_near_the_end_is_damage() {
+    use wsos_manifest::release::SEQ_MAX;
+    let mut h = Header::default();
+    h.stored(0, 10, "x", [3; 32]);
+    h.seq = SEQ_MAX;
+    assert_eq!(Header::decode(&h.encode()), Some(h.clone()));
+    for seq in [SEQ_MAX + 1, u32::MAX] {
+        h.seq = seq;
+        assert_eq!(Header::decode(&h.encode()), None, "{seq}");
+    }
+}
+
 /// Выпуск в слоте определяет SHA-256 контейнера, а не `id` издателя
 /// (аудит 9 декабря 2026, А6): одинаковый `id` у разных выпусков — разные
 /// слоты в заголовке. Заголовок диска до хеша (нули) читается без хеша.

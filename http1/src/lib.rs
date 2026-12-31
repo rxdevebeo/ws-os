@@ -466,7 +466,24 @@ fn is_client_claim(name: &[u8]) -> bool {
         b"x-reproxy-",
         b"x-real-",
     ];
-    same_name(name, b"x-sendfile") || same_name(name, b"proxy") || has_prefix(name, PREFIXES)
+    // Адрес клиента и имя узла под именами чужих прокси и CDN. Входная точка их
+    // не ставит, а балансировщик перед машиной обычно пропускает от клиента как
+    // есть: верить им нельзя и за ним. Настоящий адрес — в `X-Forwarded-For`.
+    const NAMES: &[&[u8]] = &[
+        b"x-sendfile",
+        b"proxy",
+        b"client-ip",
+        b"true-client-ip",
+        b"cf-connecting-ip",
+        b"cf-connecting-ipv6",
+        b"fastly-client-ip",
+        b"x-client-ip",
+        b"x-cluster-client-ip",
+        b"x-remote-ip",
+        b"x-remote-addr",
+        b"x-host",
+    ];
+    NAMES.iter().any(|n| same_name(name, n)) || has_prefix(name, PREFIXES)
 }
 
 /// Общее для запроса и ответа: длина тела и токены `Connection`.
