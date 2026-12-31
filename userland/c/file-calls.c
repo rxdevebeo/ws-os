@@ -103,7 +103,14 @@ static void moved_directory(void) {
     CHECK(fd >= 0 && close(fd) == 0 && access("done/made", F_OK) == 0);
     CHECK(unlink("done/made") == 0 && rmdir("done") == 0);
     CHECK(listed(dir, "new") == -ENOENT);
+    CHECK(fstat(dir, &held) == 0 && held.st_mtime != 0);
     CHECK(fchmod(dir, 0750) == 0 && fstat(dir, &held) == 0 && (held.st_mode & 07777) == 0750);
+    struct timespec set[2] = {{.tv_sec = 5}, {.tv_sec = 1234567890, .tv_nsec = 7000}};
+    CHECK(futimens(dir, set) == 0 && fstat(dir, &held) == 0);
+    CHECK(held.st_mtim.tv_sec == 1234567890 && held.st_mtim.tv_nsec == 7000 && held.st_ctime != 1234567890);
+    set[1].tv_nsec = UTIME_OMIT;
+    CHECK(futimens(dir, set) == 0 && fstat(dir, &held) == 0 && held.st_mtime == 1234567890);
+    CHECK(utimensat(dir, "new", NULL, 0) == -1 && errno == ENOENT);
     CHECK(openat(dir, "new", O_RDONLY) == -1 && errno == ENOENT);
     CHECK(close(dir) == 0 && unlink("work/new") == 0 && rmdir("work") == 0);
 }

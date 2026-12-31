@@ -240,7 +240,11 @@ fn open_stat(proc: &Process, fd: u64) -> Option<[u8; 144]> {
                 FileKind::Data(d) => d.bytes().len() as u64,
                 _ => 4096,
             };
-            (size, now.map(|n| n.1).unwrap_or_default(), now.map(|n| n.0))
+            let times = match &f.kind {
+                FileKind::Dir(seen) => seen.times(now.map(|n| n.1)),
+                _ => now.map(|n| n.1).unwrap_or_default(),
+            };
+            (size, times, now.map(|n| n.0))
         }
         _ => return None,
     };
@@ -304,7 +308,7 @@ pub(super) fn open(proc: &Process, mem: &Mem, dirfd: i64, path: u64, flags: u64)
     let follow = flags & O_NOFOLLOW == 0 || fs::wants_dir(path);
     let found = find(proc, dirfd, path, follow, |canon, n| {
         let kind = match &n.kind {
-            Kind::Dir => FileKind::Dir(files::Seen::found()),
+            Kind::Dir => FileKind::Dir(files::Seen::found(n.times)),
             _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
             Kind::Symlink(_) => return Err(-fs::ELOOP),
             Kind::File(data) => FileKind::Data(Data::Static(data)),
