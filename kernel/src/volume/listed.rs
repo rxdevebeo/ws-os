@@ -167,18 +167,21 @@ pub fn without(text: &[u8]) -> Vec<u8> {
 }
 
 /// Последний ли это том: `counter` — счётчик TPM (`None` — его нет или он ни
-/// разу не увеличен), `hash` — хеш годного файла. Ошибка — почему нет.
+/// разу не увеличен), `starting` — TPM помнит, что счётчик ещё
+/// заводится, `hash` — хеш годного файла. Ошибка — почему нет.
 /// Испорченный и пропавший файл — забота [`lost`].
 pub fn fresh(
     listed: Option<&Listed>,
     counter: Option<u64>,
+    starting: bool,
     hash: impl Fn(&str) -> Option<Hash>,
 ) -> Result<(), String> {
     let number = listed.and_then(|l| l.number);
     let (listed, number) = match (listed, number, counter) {
-        (_, None, None) | (_, Some(Number::Pending), _) => return Ok(()),
+        (_, None | Some(Number::Pending), None) => return Ok(()),
+        (_, Some(Number::Pending), Some(_)) if starting => return Ok(()),
         (Some(l), Some(Number::At(n)), Some(_)) => (l, n),
-        (_, None, Some(_)) => {
+        (_, None | Some(Number::Pending), Some(_)) => {
             return Err("the TPM remembers a newer state of the volume".into());
         }
         (_, Some(Number::At(_)), None) => {
@@ -297,26 +300,32 @@ mod tests {
         let mut l = listed(&["keys"], "");
         l.number = Some(Number::At(7));
         l.mark(now);
-        assert_eq!(fresh(Some(&l), Some(7), now), Ok(()));
-        assert_eq!(fresh(Some(&l), Some(6), now), Ok(()));
+        assert_eq!(fresh(Some(&l), Some(7), false, now), Ok(()));
+        assert_eq!(fresh(Some(&l), Some(6), false, now), Ok(()));
         for counter in [None, Some(5), Some(8), Some(u64::MAX)] {
-            assert!(fresh(Some(&l), counter, now).is_err(), "{counter:?}");
+            assert!(fresh(Some(&l), counter, false, now).is_err(), "{counter:?}");
         }
         // Подменён один файл; подложен файл, которого не было.
-        assert!(fresh(Some(&l), Some(7), old).is_err());
+        assert!(fresh(Some(&l), Some(7), false, old).is_err());
         let extra = |n: &str| (n == "ssh-first" || n == "keys").then_some([2; 32]);
-        assert!(fresh(Some(&l), Some(7), extra).is_err());
+        assert!(fresh(Some(&l), Some(7), false, extra).is_err());
         // Пропавший — дело `lost`.
-        assert_eq!(fresh(Some(&l), Some(7), |_| None), Ok(()));
+        assert_eq!(fresh(Some(&l), Some(7), false, |_| None), Ok(()));
         // Списка нет или он без номера, а счётчик есть.
-        assert!(fresh(None, Some(7), now).is_err());
-        assert!(fresh(Some(&listed(&["keys"], "")), Some(7), now).is_err());
-        assert_eq!(fresh(None, None, now), Ok(()));
+        assert!(fresh(None, Some(7), false, now).is_err());
+        assert!(fresh(Some(&listed(&["keys"], "")), Some(7), false, now).is_err());
+        assert_eq!(fresh(None, None, false, now), Ok(()));
         // Счётчик заводится: обрыв в любом месте годен.
         l.number = Some(Number::Pending);
-        for counter in [None, Some(7)] {
-            assert_eq!(fresh(Some(&l), counter, now), Ok(()));
+        for (counter, starting) in [(None, false), (None, true), (Some(7), true)] {
+            assert_eq!(fresh(Some(&l), counter, starting, now), Ok(()));
         }
+        // Заведён: том без номера — прежняя копия.
+        assert!(fresh(Some(&l), Some(7), false, now).is_err());
+        // Отметка номера не заменяет.
+        assert!(fresh(None, Some(7), true, now).is_err());
+        l.number = Some(Number::At(5));
+        assert!(fresh(Some(&l), Some(7), true, now).is_err());
     }
 
     /// Новая метка `rules_reset` отбрасывает ключи входа и без порчи, но не

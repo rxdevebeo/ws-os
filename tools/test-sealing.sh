@@ -503,18 +503,36 @@ if part rollback; then
     del_key() {
         out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") || fail "key del $1: $out"
     }
-    counted() { grep -q "the TPM remembers state" <<<"$(console vault)"; }
+    counted_now() { grep -aq "the TPM remembers the state of the system files from now on" "$log"; }
     boot
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     out=$(run_ssh secret set app token <<<"first-value") || fail "secret set: $out"
     spare=$(console vault spare | head -1)
     del_key other-tpm
-    out=$(console boot confirm) || fail "boot confirm: $out"
-    retry 30 counted || fail "счётчик не заведён: $(console vault)"
+    # Команда отвечает после паузы: ждать её — пропустить место обрыва.
+    console boot confirm >/dev/null 2>&1 &
+    confirm=$!
+    cut_at "the counter has a value, the volume does not know it"
+    kill "$confirm" 2>/dev/null || true
+    wait "$confirm" 2>/dev/null || true
+    cp --sparse=always "$DATA_DISK" "$work/pending.img"
+    boot
+    opened
+    out=$(console boot confirm) || fail "boot confirm после обрыва: $out"
+    retry 30 counted_now || fail "счётчик не заведён: $(console vault)"
     reboot
     opened
+    echo "ok   обрыв посреди заведения счётчика TPM машину не запирает"
     off
     cp --sparse=always "$DATA_DISK" "$work/old.img"
+    cp --sparse=always "$work/pending.img" "$DATA_DISK"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    wait_log "the TPM remembers a newer state of the volume" 5 || fail "том без номера принят: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
+    echo "ok   копия тома, снятая до первого номера: машина заперта"
+    off
+    cp --sparse=always "$work/old.img" "$DATA_DISK"
     boot
     opened
     del_key revoked

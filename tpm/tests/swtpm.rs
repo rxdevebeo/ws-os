@@ -13,7 +13,7 @@ use std::process::{Child, Command};
 use std::task::{Context, Poll, Waker};
 use wsos_tpm::{
     Count, OLD_PCRS, PCRS, RECORD_LEN, Transport, advance, count, make_counter, old_policy, policy,
-    record, release_pcr, seal, set_record, unseal,
+    record, release_pcr, seal, set_record, start, started, starting, unseal,
 };
 
 struct Tpm {
@@ -158,6 +158,30 @@ fn the_counter_never_goes_back() {
     assert_eq!(wait(count(&tpm)), Ok(Count::Absent));
     wait(make_counter(&tpm)).unwrap();
     assert!(wait(advance(&tpm)).unwrap() > first + 1);
+    drop(tpm);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Отметка переживает перезагрузку, повтор её не портит, а удалённой нет.
+#[test]
+fn the_start_mark_comes_and_goes() {
+    let Some(swtpm) = swtpm() else { return };
+    let base = std::env::temp_dir().join(format!("wsos-tpm-start-{}", std::process::id()));
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(starting(&tpm)), Ok(false));
+    wait(started(&tpm)).unwrap();
+    for _ in 0..2 {
+        wait(start(&tpm)).unwrap();
+        assert_eq!(wait(starting(&tpm)), Ok(true));
+    }
+    wait(make_counter(&tpm)).unwrap();
+    let first = wait(advance(&tpm)).unwrap();
+    drop(tpm);
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(starting(&tpm)), Ok(true));
+    wait(started(&tpm)).unwrap();
+    assert_eq!(wait(starting(&tpm)), Ok(false));
+    assert_eq!(wait(count(&tpm)), Ok(Count::At(first)));
     drop(tpm);
     let _ = std::fs::remove_dir_all(&base);
 }

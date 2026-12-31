@@ -318,7 +318,11 @@ pub fn read_count() -> Result<Option<u64>, String> {
 pub fn check_fresh() -> Result<(), String> {
     let count = read_count()?;
     let listed = kernel_file(listed::FILE).and_then(|t| listed::Listed::parse(&t));
-    listed::fresh(listed.as_ref(), count, |n| kernel_file(n).map(|t| hash(&t)))
+    let starting = match count {
+        Some(_) => crate::tpm::block_on(crate::tpm::starting())?,
+        None => false,
+    };
+    listed::fresh(listed.as_ref(), count, starting, |n| kernel_file(n).map(|t| hash(&t)))
 }
 
 /// Заводит счётчик состояний или догоняет его; `accept` — владелец принял
@@ -343,24 +347,37 @@ async fn number_held(accept: bool) -> Result<(), String> {
         if n != count {
             advance_to(n).await;
         }
-        return Ok(());
+        return remembered().await;
     }
     let count = match crate::tpm::count().await? {
         wsos_tpm::Count::At(n) => n,
         _ => {
             // Том должен знать о счётчике раньше, чем у того появится
-            // значение: иначе обрыв между ними запер бы машину.
+            // значение: иначе обрыв между ними запер бы машину. А TPM — о
+            // начале: без отметки такой том годился бы и потом.
+            crate::tpm::start().await?;
             let mut list = LISTED.lock().clone().unwrap_or_default();
             list.number = Some(listed::Number::Pending);
             put_with(Vec::new(), Some(list)).await.map_err(written)?;
-            crate::tpm::advance().await?
+            let count = crate::tpm::advance().await?;
+            crate::vaultkey::cut("the counter has a value, the volume does not know it").await;
+            count
         }
     };
     *COUNT.lock() = Some(count);
     let list = listing(&[], true).ok_or("no list")?;
     put_with(Vec::new(), Some(list)).await.map_err(written)?;
     advance_to(count + 1).await;
-    log!("volume", "the TPM remembers the state of the system files from now on");
+    remembered().await
+}
+
+/// Номер на томе есть: счётчик больше не заводится. После обрыва питания его мог
+/// поставить уже и обычный служебный файл.
+async fn remembered() -> Result<(), String> {
+    if crate::tpm::starting().await? {
+        crate::tpm::started().await?;
+        log!("volume", "the TPM remembers the state of the system files from now on");
+    }
     Ok(())
 }
 

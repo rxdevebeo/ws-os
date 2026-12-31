@@ -85,6 +85,7 @@ const CC_UNSEAL: u32 = 0x15e;
 const CC_FLUSH: u32 = 0x165;
 const CC_START_SESSION: u32 = 0x176;
 const CC_POLICY_PCR: u32 = 0x17f;
+const CC_NV_UNDEFINE: u32 = 0x122;
 const CC_NV_DEFINE: u32 = 0x12a;
 const CC_NV_INCREMENT: u32 = 0x134;
 const CC_NV_WRITE: u32 = 0x137;
@@ -127,6 +128,8 @@ const COUNTER_ATTRIBUTES: u32 = 0x0204_0014;
 /// пишется только целиком.
 const RECORD: u32 = 0x0180_5754;
 const RECORD_ATTRIBUTES: u32 = 0x0204_1004;
+/// Отметка «счётчик заводится»: значит только то, что место есть.
+const STARTING: u32 = 0x0180_5755;
 /// Длина записи.
 pub const RECORD_LEN: usize = 96;
 /// Признак `written`: счётчик хоть раз увеличен, запись хоть раз сделана.
@@ -725,6 +728,27 @@ pub async fn advance(t: &impl Transport) -> Result<u64, String> {
         Count::At(value) => Ok(value),
         _ => Err("the counter of the TPM has no value".into()),
     }
+}
+
+/// Заводится ли счётчик: [`start`] был, а [`started`] — ещё нет.
+pub async fn starting(t: &impl Transport) -> Result<bool, String> {
+    Ok(written(t, STARTING, RECORD_ATTRIBUTES).await?.is_some())
+}
+
+/// Счётчик начинают заводить: до [`started`] его значение ничего не доказывает.
+pub async fn start(t: &impl Transport) -> Result<(), String> {
+    if starting(t).await? {
+        return Ok(());
+    }
+    define(t, STARTING, RECORD_ATTRIBUTES, 1).await
+}
+
+pub async fn started(t: &impl Transport) -> Result<(), String> {
+    if !starting(t).await? {
+        return Ok(());
+    }
+    let body = no_password(Out::new().u32(RH_OWNER).u32(STARTING)).0;
+    call(t, SESSIONS, CC_NV_UNDEFINE, &body).await.map(|_| ())
 }
 
 /// Запись в TPM; `None` — её ещё не делали.

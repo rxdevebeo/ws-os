@@ -401,6 +401,19 @@ pub async fn advance() -> Result<u64, String> {
     wsos_tpm::advance(&bus).await
 }
 
+/// Отметка «счётчик заводится» ([`wsos_tpm::starting`]).
+pub async fn starting() -> Result<bool, String> {
+    wsos_tpm::starting(&bus().await?).await
+}
+
+pub async fn start() -> Result<(), String> {
+    wsos_tpm::start(&bus().await?).await
+}
+
+pub async fn started() -> Result<(), String> {
+    wsos_tpm::started(&bus().await?).await
+}
+
 /// Короткая запись в TPM ([`wsos_tpm::record`]).
 pub async fn record() -> Result<Option<[u8; wsos_tpm::RECORD_LEN]>, String> {
     wsos_tpm::record(&bus().await?).await

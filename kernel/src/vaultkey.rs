@@ -513,7 +513,7 @@ pub async fn prepare(kernel: Option<[u8; 32]>) -> Result<Prepared, Refusal> {
 const CUT_MS: u64 = 6_000;
 
 /// Место, где тест обрывает питание (tools/test-sealing.sh).
-async fn cut(at: &str) {
+pub async fn cut(at: &str) {
     if cfg!(feature = "seal-cut-test") {
         log!("vault", "test: {at}");
         crate::timer::sleep_ms(CUT_MS).await;
