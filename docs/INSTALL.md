@@ -328,8 +328,8 @@ volume.
 1. Copy the settings of the machine from `install.toml` to the top of `wsos.toml`: the new
    manifest replaces the old one as a whole. `wsos init` writes `volume` and `audit`, and
    `ssh_allow` as a comment, because it does not know your network. Fill it in, and add
-   `tpm`, `encrypt`, `ssh_keys`, the addresses and `[network.NAME]` if `install.toml` has
-   them. If you forget one, the deployment stops before signing and prints the lines to
+   `tpm`, `encrypt`, `ssh_keys`, `ssh_port`, the addresses and `[network.NAME]` if
+   `install.toml` has them. If you forget one, the deployment stops before signing and prints the lines to
    copy. `--drop-settings` deploys without them; without `ssh_allow` the console opens to
    every address.
 2. From the project, through a reboot, because sites and TLS appear for the first

@@ -2463,10 +2463,20 @@ esac
         "{stderr}"
     );
     assert!(!upload.exists());
+    // И с ключом, которого этот wsos не знает: права не сравнить, настройки — да.
+    fs::write(&running, "future_key = 1\nssh_port = 2222\n").unwrap();
+    let out = wsos_env(dir, &deploy_args, &envs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && stderr.contains("\nssh_port = 2222\n"), "{stderr}");
+    assert!(!upload.exists());
     let agreed = [deploy_args.as_slice(), &["--drop-settings"]].concat();
     let out = wsos_env(dir, &agreed, &envs);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     fs::remove_file(&running).unwrap();
+    // Сервер манифеста не показал: сравнить не с чем, и об этом сказано.
+    let out = wsos_env(dir, &deploy_args, &envs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("loses settings of the machine"), "{stderr}");
 
     fs::write(
         dir.join("bad.toml"),
