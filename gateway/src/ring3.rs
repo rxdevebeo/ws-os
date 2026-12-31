@@ -358,6 +358,7 @@ settings! {
     us_per_tick,
     /// Unix-время начала отсчёта, мс.
     unix_ms,
+    first_byte_ms,
     header_timeout_ms,
     header_pressure_ms,
     keepalive_ms,

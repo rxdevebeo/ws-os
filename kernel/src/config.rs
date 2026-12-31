@@ -40,6 +40,10 @@ pub const HTTP_BUFFER: usize = 2 * 1024;
 pub const BUFFERS_PER_CONNECTION: usize = TCP_RX_BUFFER + TCP_TX_BUFFER + HTTP_BUFFER;
 
 pub const HEADER_TIMEOUT_MS: u64 = 5_000;
+/// Входная точка: сколько ждать первого байта в новом соединении
+/// (`wsos_gateway::Config::first_byte_ms`). Молчащие вытесняются, когда мест не
+/// хватает (`EVICT_IDLE_MS`).
+pub const FIRST_BYTE_MS: u64 = 15_000;
 /// Простой keep-alive клиента между запросами до первого байта следующего
 /// (RESILIENCE Т2): больше простоя балансировщиков и CDN (AWS ALB — 60 с,
 /// nginx `keepalive_timeout` — 75 с), иначе запрос в соединение, которое
@@ -156,8 +160,12 @@ fn in_net(addr: IpAddr, net: &str) -> Option<bool> {
     Some(prefix(a) == prefix(b))
 }
 
-/// Сколько ждать завершения рукопожатия (ACK клиента на SYN-ACK).
+/// Сколько ждать завершения рукопожатия (ACK клиента на SYN-ACK), когда
+/// полуоткрытых в пуле много (не меньше восьмой части).
 pub const SYN_TIMEOUT_MS: u64 = 3_000;
+/// То же, пока их мало: на пути с потерями клиент повторяет SYN через 1, 3 и
+/// 7 с (Linux — через 1, 2, 3, 4, 5 и 7).
+pub const SYN_TIMEOUT_CALM_MS: u64 = 20_000;
 
 /// Запросов в секунду с одного IP и допустимый всплеск; сверх — `429`.
 pub const REQUESTS_PER_SEC: u64 = 20;
@@ -193,7 +201,8 @@ pub const TCP_UNACKED_S: u64 = match option_env!("WSOS_TCP_UNACKED_S") {
     Some(s) => crate::smp::parse_u64(s),
     None => 924,
 };
-/// То же, но от клиента нет ни одного пакета, а мест хватает: оборвалась связь.
+/// То же, но от клиента нет ни одного пакета или окно у него открыто, а мест
+/// хватает: связь оборвалась или теряет пакеты.
 /// Повторы идут всё реже (после 6-й секунды — на 12-й и 25-й), и за 10 с обрыв
 /// в 7 с соединения не пережило бы, хотя связь давно вернулась.
 pub const SILENT_STALL_MS: u64 = 30_000;

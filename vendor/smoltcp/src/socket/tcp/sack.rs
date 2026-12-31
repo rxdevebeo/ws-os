@@ -11,6 +11,21 @@ use crate::wire::TcpSeqNumber;
 /// forgotten first: their data is at worst sent twice.
 const RANGES: usize = 32;
 
+/// Resent pieces remembered; the loss of an older one shows by the timer.
+const AGAIN: usize = 16;
+
+/// A piece that went out again in this recovery.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct Again {
+    start: TcpSeqNumber,
+    end: TcpSeqNumber,
+    /// When, ms.
+    at: u32,
+    /// It got lost once more.
+    lost: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(super) struct Scoreboard {
@@ -19,6 +34,9 @@ pub(super) struct Scoreboard {
     len: usize,
     /// Holes below it were already resent in this recovery.
     resent: Option<TcpSeqNumber>,
+    /// The last pieces resent, in the order of sending.
+    again: [Again; AGAIN],
+    again_len: usize,
     /// After a timeout everything not received below it is lost.
     lost: Option<TcpSeqNumber>,
     /// The cumulative ACK at the last timeout.
@@ -34,6 +52,8 @@ impl Scoreboard {
             ranges: [Default::default(); RANGES],
             len: 0,
             resent: None,
+            again: [Again::default(); AGAIN],
+            again_len: 0,
             lost: None,
             timeout_at: None,
             tolerance: 0,
@@ -58,6 +78,7 @@ impl Scoreboard {
         if let Some(first) = self.ranges[..self.len].first_mut() {
             first.0 = first.0.max(una);
         }
+        self.keep_again(|a| a.end > una);
         self.lost = self.lost.filter(|&to| to > una);
         self.timeout_at = self.timeout_at.filter(|&at| at == una);
     }
@@ -160,9 +181,51 @@ impl Scoreboard {
         }
     }
 
+    fn keep_again(&mut self, keep: impl Fn(&Again) -> bool) {
+        let mut len = 0;
+        for i in 0..self.again_len {
+            if keep(&self.again[i]) {
+                self.again[len] = self.again[i];
+                len += 1;
+            }
+        }
+        self.again_len = len;
+    }
+
+    /// Something arrived at `now`: a piece resent `wait` ms ago or earlier
+    /// and still missing was lost once more, for what arrives now was sent
+    /// after it (RACK, RFC 8985 section 6.2). Without this only the timer
+    /// told of it, and on a path that loses every tenth packet each download
+    /// waited for it, some with the window down to one segment.
+    pub(super) fn arrived(&mut self, now: u32, wait: u32) {
+        for i in 0..self.again_len {
+            if now.wrapping_sub(self.again[i].at) >= wait {
+                self.again[i].lost = true;
+            }
+        }
+    }
+
+    /// The holes of the pieces lost once more.
+    fn holes_again(&self, una: TcpSeqNumber, mut f: impl FnMut(TcpSeqNumber, TcpSeqNumber)) {
+        for a in self.again[..self.again_len].iter().filter(|a| a.lost && a.end > una) {
+            self.holes(a.start.max(una), a.end, |from, to| {
+                f(from, to);
+                true
+            });
+        }
+    }
+
     /// Lost data to resend next.
     pub(super) fn hole(&self, una: TcpSeqNumber, mss: usize) -> Option<(TcpSeqNumber, TcpSeqNumber)> {
-        let mut first = None;
+        let mut first: Option<(TcpSeqNumber, TcpSeqNumber)> = None;
+        self.holes_again(una, |a, b| {
+            if first.is_none_or(|f| a < f.0) {
+                first = Some((a, b));
+            }
+        });
+        if first.is_some() {
+            return first;
+        }
         self.holes(self.resent_to(una), self.lost_end(mss)?, |a, b| {
             first = Some((a, b));
             false
@@ -174,6 +237,7 @@ impl Scoreboard {
     /// nor lost, or lost and resent.
     pub(super) fn in_network(&self, una: TcpSeqNumber, next: TcpSeqNumber, mss: usize) -> usize {
         let mut gone = self.received();
+        self.holes_again(una, |a, b| gone += b - a);
         if let Some(end) = self.lost_end(mss) {
             self.holes(self.resent_to(una), end, |a, b| {
                 gone += b - a;
@@ -186,16 +250,36 @@ impl Scoreboard {
     /// Recovery begins: no hole was resent yet.
     pub(super) fn start(&mut self, una: TcpSeqNumber) {
         self.resent = Some(una);
+        self.again_len = 0;
     }
 
-    /// Everything below `to` went out again.
-    pub(super) fn resent(&mut self, to: TcpSeqNumber) {
+    /// `from..to` went out again at `now`, ms; the holes below it, before.
+    pub(super) fn resent(&mut self, from: TcpSeqNumber, to: TcpSeqNumber, now: u32) {
         self.resent = Some(self.resent_to(to));
+        for a in self.again[..self.again_len].iter_mut() {
+            // Holes are resent from the first one on.
+            if a.lost && a.start < to && a.end > from {
+                a.start = to;
+            }
+        }
+        self.keep_again(|a| a.start < a.end);
+        if self.again_len == AGAIN {
+            self.again.copy_within(1.., 0);
+            self.again_len -= 1;
+        }
+        self.again[self.again_len] = Again {
+            start: from,
+            end: to,
+            at: now,
+            lost: false,
+        };
+        self.again_len += 1;
     }
 
     /// Recovery is over.
     pub(super) fn finish(&mut self) {
         self.resent = None;
+        self.again_len = 0;
         self.lost = None;
     }
 
@@ -291,6 +375,46 @@ mod test {
         (*state >> 20) as usize
     }
 
+    /// A resent piece is lost once more when something arrives long after it.
+    #[test]
+    fn a_resent_piece_is_lost_again() {
+        let at = |n: usize| TcpSeqNumber(-6) + n;
+        let mut board = Scoreboard::new();
+        // Lost: 0..4 and 8..12 of 40.
+        board.insert(at(4), at(8), at(0), at(40));
+        board.insert(at(12), at(40), at(0), at(40));
+        board.start(at(0));
+        assert_eq!(board.hole(at(0), MSS), Some((at(0), at(4))));
+        board.resent(at(0), at(4), 100);
+        assert_eq!(board.hole(at(0), MSS), Some((at(8), at(12))));
+        board.resent(at(8), at(12), 110);
+        assert_eq!(board.hole(at(0), MSS), None);
+        assert_eq!(board.in_network(at(0), at(40), MSS), 8);
+        board.arrived(124, 25);
+        assert_eq!(board.hole(at(0), MSS), None);
+        // The first is late, the second may still be on its way.
+        board.arrived(125, 25);
+        assert_eq!(board.hole(at(0), MSS), Some((at(0), at(4))));
+        assert_eq!(board.in_network(at(0), at(40), MSS), 4);
+        // Part of it goes out, then the rest.
+        board.resent(at(0), at(2), 126);
+        assert_eq!(board.hole(at(0), MSS), Some((at(2), at(4))));
+        board.resent(at(2), at(4), 126);
+        assert_eq!(board.hole(at(0), MSS), None);
+        assert_eq!(board.in_network(at(0), at(40), MSS), 8);
+        // The second arrived: it is no hole, however old.
+        board.insert(at(8), at(12), at(0), at(40));
+        board.arrived(151, 25);
+        assert_eq!(board.hole(at(0), MSS), Some((at(0), at(2))));
+        board.ack(at(2));
+        assert_eq!(board.hole(at(2), MSS), Some((at(2), at(4))));
+        // Many pieces: the oldest are forgotten.
+        for i in 0..3 * AGAIN as u32 {
+            board.resent(at(2), at(4), 200 + i);
+        }
+        assert_eq!(board.again_len, AGAIN);
+    }
+
     /// Against an array of bytes, across the wrap of the sequence numbers.
     #[test]
     fn matches_bytes() {
@@ -315,7 +439,7 @@ mod test {
                         // Resend the next hole, or part of it.
                         if let Some((a, b)) = board.hole(base + una, MSS) {
                             let to = (a - base) + 1 + random(&mut state) % (b - a);
-                            board.resent(base + to);
+                            board.resent(a, base + to, 0);
                             resent = to;
                         }
                     }
