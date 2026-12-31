@@ -16,6 +16,8 @@
  * кэше: запрещённый туда не попадает, разрешённый проверяется один раз. */
 #include "php.h"
 #include "ext/standard/info.h"
+#include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 static zend_op_array *(*next_compile)(zend_file_handle *file, int type);
@@ -69,10 +71,20 @@ static bool inside(const char *path)
     return false;
 }
 
+/* Путь спрашивается у ядра, мимо кэша realpath: он помнит ответ
+ * realpath_cache_ttl секунд, и ссылка на файл выпуска, подменённая файлом,
+ * оставалась бы «выпуском». */
 static bool file_allowed(const char *name)
 {
-    char real[MAXPATHLEN];
-    return VCWD_REALPATH(name, real) && inside(real);
+    char full[MAXPATHLEN], real[PATH_MAX];
+    if (*name != '/') {
+        char cwd[MAXPATHLEN];
+        if (!VCWD_GETCWD(cwd, sizeof cwd) || (size_t)snprintf(full, sizeof full, "%s/%s", cwd, name) >= sizeof full) {
+            return false;
+        }
+        name = full;
+    }
+    return realpath(name, real) && inside(real);
 }
 
 /* phar:///app/x.phar/a.php: решает сам архив — первая часть пути, которая файл. */
