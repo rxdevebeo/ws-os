@@ -561,18 +561,34 @@ fn parse(rsdp: u64) -> Result<Info, &'static str> {
     }
     if let Some((b"DSDT", t)) = dsdt.and_then(table) {
         info.s5 = crate::aml::s5(t).or(info.s5);
+        let mut generation = vmware_generation(t);
         #[cfg(feature = "vmbus")]
         {
             let block = crate::aml::hyperv_block(t)
                 .and_then(|phys| bytes(phys, crate::aml::BLOCK)?.try_into().ok());
-            crate::vmgenid::dsdt(t, block.and_then(crate::aml::generation));
+            generation = generation.or(block.and_then(crate::aml::generation));
             #[cfg(feature = "drv-netvsc")]
             {
                 info.free_memory = block.and_then(|block| crate::aml::gaps(block)[1]);
             }
         }
+        crate::vmgenid::dsdt(t, generation);
     }
     Ok(info)
+}
+
+/// Физический адрес поколения машины VMware.
+fn vmware_generation(dsdt: &[u8]) -> Option<u64> {
+    let at = crate::aml::vmware(dsdt)?;
+    let start = u64::from(u32_at(bytes(at.base, 4)?, 0)) + at.register;
+    if start % 8 != 0 || start < 1 << 20 {
+        return None;
+    }
+    let registers = memory::map_mmio(start, 8) as *const u32;
+    // SAFETY: регистры названы прошивкой, отображены только что и выровнены;
+    // чтение их не меняет.
+    let [low, high] = [0, 1].map(|n| unsafe { registers.add(n).read_volatile() });
+    crate::aml::vmware_generation(low, high)
 }
 
 fn madt(t: &[u8], info: &mut Info) {

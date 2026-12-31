@@ -237,8 +237,8 @@ Each procedure is recorded in the signed journal.
   a migration; per-program data comes back from volume snapshots.
 - On QEMU, KVM, Hyper-V and Azure, a machine that was cloned or restored from a snapshot
   with memory notices it (ACPI VMGENID), reseeds its random number generator, closes the
-  network and reboots. The kernel does not understand the VMGENID device of other
-  hypervisors, such as VMware.
+  network and reboots. Support for VMware follows the tables of its firmware and has
+  not been tried on a running machine; other hypervisors are not understood.
 
 ### Secrets and keys
 

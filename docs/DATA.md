@@ -580,5 +580,6 @@ A snapshot of the disk is like a power cut at that moment: safe. A server with a
 notices that its volume is an older copy and asks for the
 [spare vault key](SECRETS.md#tpm). A machine
 returned from a snapshot **with memory** notices it where the hypervisor tells it
-(VMGENID, understood on QEMU, KVM, Hyper-V and Azure), changes its random numbers and reboots. Never run two clones with one
-address and one disk.
+(VMGENID, understood on QEMU, KVM, Hyper-V and Azure; on VMware not tried yet),
+changes its random numbers and reboots. The log of the start says `VM generation …`
+where the device was found. Never run two clones with one address and one disk.
