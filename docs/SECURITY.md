@@ -25,6 +25,7 @@ needs a TPM; a changed block then gives a read error, but an older copy of a who
 | Add a login key on the volume, undo `key del` | No: SSH does not start, or the server locks its secrets | Yes |
 | Start a release of a stolen [code-only key](DEPLOY.md#keys-of-releases) that the server did not accept | No | Yes, if they write both the data and the release disk |
 | Put back an older copy of the volume | The server notices and locks its secrets | Not noticed |
+| Erase the saved log or the saved copies of the vault key | Yes: without the copies the server locks its secrets. Keep a copy of the log [outside](MONITORING.md#alerts) | Yes |
 | Log in to the console | Possible: with a changed image, or with a revoked key of the image while the server is locked. The secrets stay closed | Possible |
 
 Whoever can also boot another system on this very server, for example the rescue system of
@@ -43,7 +44,9 @@ if the image allows it. Give CI only the [code-only key](DEPLOY.md#keys-of-relea
 
 **Not protected:** what the program may do anyway. A captured shop reads the data of its
 customers and calls its permitted channels within their limits. Mistakes in your
-application remain yours. Programs of owners who do not trust each other belong on
+application remain yours. One process parses the HTTP of all programs: captured, it sees
+their requests and answers and can speak to them as any visitor. The TLS keys are in
+another process. Programs of owners who do not trust each other belong on
 different machines.
 
 ## A narrow manifest
