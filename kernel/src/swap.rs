@@ -1282,6 +1282,7 @@ async fn stop(generation: u32, gentle: bool, kept: &[String]) -> Stopped {
     if !gentle {
         // Экземпляры, задания `before` и всё прочее поколения.
         user::kill_generation(generation, kept);
+        crate::readiness::forget(|g, _, name| g == generation && !kept.iter().any(|k| k == name));
         return Vec::new();
     }
     loop {
@@ -1318,6 +1319,9 @@ async fn stop(generation: u32, gentle: bool, kept: &[String]) -> Stopped {
         }
         crate::timer::sleep_ms(POLL_MS).await;
     }
+    crate::readiness::forget(|g, at, _| {
+        procs.iter().any(|(p, port, _)| p.policy.generation == g && *port == Some(at))
+    });
     procs.into_iter().map(|(p, _, _)| p).collect()
 }
 

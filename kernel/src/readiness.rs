@@ -76,8 +76,20 @@ fn update(port: u16, generation: u32, kind: Kind, change: impl FnOnce(&mut Check
     {
         change(c);
     }
-    let out = c.iter().filter(|c| !c.ready).count();
+    count(&c);
+}
+
+fn count(checks: &[Check]) {
+    let out = checks.iter().filter(|c| !c.ready).count();
     crate::metrics::USER_NOT_READY.set(out as u64);
+}
+
+/// Экземпляры остановлены подменой: отметки тех, для кого `gone(поколение,
+/// порт, программа)`, больше ни к кому не относятся.
+pub fn forget(gone: impl Fn(u32, u16, &str) -> bool) {
+    let mut c = CHECKS.lock();
+    c.retain(|c| !gone(c.generation, c.port, &c.program));
+    count(&c);
 }
 
 /// Начат новый запуск экземпляра: прежние отметки к нему не относятся.

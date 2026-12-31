@@ -197,6 +197,7 @@ echo "ok   завис $hung: заменён только он ($first→ $now), 
 out=$(deploy broken) && fail "выпуск с 404 на /ready подменён: $out"
 grep -q 'not ready: app: ready /ready: HTTP 404' <<<"$out" || fail "причина отказа: $out"
 [[ $(get /) == v1* && $(pids) == "$now" ]] || fail "после отказа: $(get /), $(pids)"
+[[ $(value user_not_ready) == 0 ]] || fail "отклонённый выпуск остался в счёте: user_not_ready $(value user_not_ready)"
 echo "ok   выпуск с 404 на пути готовности: подмена отменена, прежний работает"
 health=$(value user_health_restarts)
 swaps() { grep -ac 'swap: release .* as generation [0-9]*: .* files' "$log" || true; }
