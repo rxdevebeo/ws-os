@@ -45,7 +45,7 @@ cd "$(dirname "$0")/.."
 
 cmd=${1:-}
 host=${2:-}
-[[ -n $cmd && -n $host ]] || { sed -n '2,40p' "$0"; exit 2; }
+[[ -n $cmd && -n $host ]] || { sed -n '1d;/^#/!q;p' "$0"; exit 2; }
 [[ $host =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "адрес: имя или IP" >&2; exit 2; }
 
 user=${SSH_USER:-root}
@@ -272,5 +272,5 @@ check)
     exec tools/hetzner.sh check "$host"
     ;;
 *)
-    sed -n '2,40p' "$0"; exit 2 ;;
+    sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

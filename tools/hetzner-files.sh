@@ -324,5 +324,5 @@ all)
     stand_up
     swap
     ;;
-*) sed -n '2,30p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

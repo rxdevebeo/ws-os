@@ -301,5 +301,5 @@ case ${1:-run} in
 run) run ;;
 price) price ;;
 down) down ;;
-*) sed -n '2,37p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

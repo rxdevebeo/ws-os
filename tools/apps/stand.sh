@@ -195,5 +195,5 @@ name)
     systemctl reload dnsmasq
     ;;
 status) dc ps -a --format 'table {{.Service}}\t{{.Status}}'; docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'; free -m; df -h / ;;
-*) sed -n '2,26p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac

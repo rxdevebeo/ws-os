@@ -27,6 +27,9 @@ const RX_BUFFERS: usize = match option_env!("WSOS_GVE_RX") {
     None => 960,
 };
 const _: () = assert!(RX_BUFFERS >= BUFFERS);
+/// `gve-reset-test` built with `WSOS_GVE_FAULT_TEST=dead`: after the first
+/// forced reset the card never comes back, and the machine has to reboot.
+const STAYS_DEAD: bool = cfg!(feature = "gve-reset-test") && option_env!("WSOS_GVE_FAULT_TEST").is_some();
 const GAP: usize = 4;
 const TIMEOUT: u64 = 2_000_000;
 /// So many frames of a queue may stay without a completion while the card
@@ -807,7 +810,7 @@ impl GveNic {
                 Poll::Pending
             }
             Recovery::Resetting { deadline } => {
-                if !self.regs.is_reset() {
+                if !self.regs.is_reset() || STAYS_DEAD {
                     if now < deadline {
                         return Poll::Pending;
                     }
