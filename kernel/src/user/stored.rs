@@ -446,7 +446,7 @@ pub async fn hold(
     // сигналы потокам при каждой сборке мусора. Дальше вызов может ждать
     // сокет — уже прерываемо.
     t.sig.shield(true);
-    let held = r.hold(at, len.min(MAX_CALL)).await;
+    let held = r.hold(at, len.min(MAX_CALL), Some(&t.proc.cpu)).await;
     t.sig.shield(false);
     if let Ok(h) = &held {
         t.proc.io.fetched(h.fetched);

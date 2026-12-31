@@ -548,7 +548,7 @@ async fn receive(
                     let Some((path, h, at, _)) = &mut current else {
                         continue;
                     };
-                    let n = h.write(*at, data).await.map_err(|e| explain(path, e))?;
+                    let n = h.write(*at, data, None).await.map_err(|e| explain(path, e))?;
                     if n != data.len() {
                         return Err(explain(path, ENOSPC));
                     }

@@ -1750,7 +1750,7 @@ fn load(client: &Arc<Client>, file: &Arc<files::OpenFile>, start: u64, end: u64)
                 client.state.lock().loading = None;
                 return;
             };
-            let held = reader.hold(range.start, range.end - range.start).await.ok();
+            let held = reader.hold(range.start, range.end - range.start, None).await.ok();
             let (old, wanted) = {
                 let mut state = client.state.lock();
                 let same = |w: &Wanted| Arc::ptr_eq(&w.0, &file) && w.1 == range;

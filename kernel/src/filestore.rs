@@ -19,6 +19,7 @@ use crate::blk::{self, Device, Frame, Op};
 use crate::metrics;
 use crate::storage;
 use crate::sync::{AsyncLock, IrqMutex};
+use crate::user::cpu::{CpuBudget, billed};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -1169,6 +1170,8 @@ struct Run<'a> {
     file: &'a Arc<File>,
     first: u64,
     waiting: Vec<Arc<Pending>>,
+    /// Кто платит за процессор ([`billed`]).
+    by: Option<&'a Arc<CpuBudget>>,
 }
 
 impl Run<'_> {
@@ -1177,7 +1180,8 @@ impl Run<'_> {
         let (first, waiting) = (self.first, core::mem::take(&mut self.waiting));
         self.first = next;
         if !waiting.is_empty() {
-            crate::executor::spawn(load(self.file.clone(), first, waiting));
+            let work = load(self.file.clone(), first, waiting);
+            crate::executor::spawn(billed(self.by.cloned(), work));
         }
     }
 }
@@ -1185,13 +1189,20 @@ impl Run<'_> {
 /// Порции `first..end` файла: готовые — из кэша, остальные читают задачи.
 /// `count` — их ждёт читатель, а не упреждающее чтение. Второе — сколько
 /// порций пошли читать с диска.
-fn request(file: &Arc<File>, first: u64, end: u64, count: bool) -> (Vec<Want>, u64) {
+fn request(
+    file: &Arc<File>,
+    first: u64,
+    end: u64,
+    count: bool,
+    by: Option<&Arc<CpuBudget>>,
+) -> (Vec<Want>, u64) {
     let mut out = Vec::new();
     let mut missed = 0;
     let mut run = Run {
         file,
         first,
         waiting: Vec::new(),
+        by,
     };
     let mut cache = CACHE.lock();
     for i in first..end {
@@ -1407,8 +1418,14 @@ impl Reader {
         }
     }
 
-    /// Ждёт данных `at..at + len` (до конца файла).
-    pub async fn hold(&self, at: u64, len: u64) -> Result<Held, i64> {
+    /// Ждёт данных `at..at + len` (до конца файла). `by` — программа, на счёт
+    /// которой идёт процессор за чтение с диска.
+    pub async fn hold(
+        &self,
+        at: u64,
+        len: u64,
+        by: Option<&Arc<CpuBudget>>,
+    ) -> Result<Held, i64> {
         let end = at.saturating_add(len).min(self.file.size);
         let first = at / CHUNK as u64;
         if at >= end {
@@ -1420,8 +1437,8 @@ impl Reader {
             });
         }
         let last = end.div_ceil(CHUNK as u64);
-        let (wants, missed) = request(&self.file, first, last, true);
-        let fetched = (missed + self.ahead(at, end, last)) * CHUNK as u64;
+        let (wants, missed) = request(&self.file, first, last, true, by);
+        let fetched = (missed + self.ahead(at, end, last, by)) * CHUNK as u64;
         let mut chunks = Vec::with_capacity(wants.len());
         for w in wants {
             chunks.push(match w {
@@ -1439,7 +1456,7 @@ impl Reader {
 
     /// Чтение подряд — просит следующие порции заранее; сколько их взяли с
     /// диска.
-    fn ahead(&self, at: u64, end: u64, last: u64) -> u64 {
+    fn ahead(&self, at: u64, end: u64, last: u64, by: Option<&Arc<CpuBudget>>) -> u64 {
         let o = Ordering::Relaxed;
         if self.next.swap(end, o) != at {
             self.window.store(0, o);
@@ -1457,7 +1474,7 @@ impl Reader {
             return 0;
         }
         self.asked.store(to, o);
-        request(&self.file, from, to, false).1
+        request(&self.file, from, to, false, by).1
     }
 }
 

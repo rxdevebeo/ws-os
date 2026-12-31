@@ -28,7 +28,9 @@
 //! На счёт идёт время в программе и в ядре по её просьбе: системные вызовы
 //! и страницы по обращению на CPU 0 (`run_thread`), а на других ядрах — всё
 //! время задания, кроме ожидания на месте (`futex`, `epoll`): программа и
-//! её «быстрые» вызовы (`smp::run_job`). Другие ядра только вычитают из
+//! её «быстрые» вызовы (`smp::run_job`). Чтение с диска ведёт отдельная задача
+//! ядра, и её время платит программа, которой понадобились данные
+//! ([`billed`]). Другие ядра только вычитают из
 //! атомарного счёта: ни блокировок, ни памяти.
 
 use super::poll::Waiters;
@@ -140,9 +142,11 @@ pub enum Source {
     Fault = 2,
     /// Задание другого ядра (программа и «быстрые» вызовы).
     Ap = 3,
+    /// Чтение `/files` и `/db` с диска ([`billed`]).
+    Disk = 4,
 }
 
-const SOURCES: [&str; 4] = ["user", "syscall", "fault", "ap"];
+const SOURCES: [&str; 5] = ["user", "syscall", "fault", "ap", "disk"];
 
 static BUDGETS: IrqMutex<Vec<Arc<CpuBudget>>> = IrqMutex::new("cpu budgets", Vec::new());
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -436,6 +440,25 @@ impl CpuBudget {
         self.throttled_us.fetch_add(us, Ordering::Relaxed);
         crate::metrics::USER_CPU_THROTTLED_US.add(us);
     }
+}
+
+/// Выполняет `work` на счёт программы `by`: суммы и расшифровка прочитанного с
+/// диска иначе шли бы мимо её квоты. Время ожидания диска не считается.
+/// `None` — читает само ядро. Только CPU 0.
+pub async fn billed(by: Option<Arc<CpuBudget>>, work: impl Future<Output = ()>) {
+    let Some(budget) = by else {
+        return work.await;
+    };
+    let mut work = core::pin::pin!(work);
+    core::future::poll_fn(|cx| {
+        let start = crate::time::uptime_us();
+        let done = work.as_mut().poll(cx);
+        let us = crate::time::uptime_us().saturating_sub(start);
+        budget.charge(us, Source::Disk);
+        crate::metrics::USER_CPU_DISK_US.add(us);
+        done
+    })
+    .await;
 }
 
 /// Поток ждёт пополнения; сколько таких всего — [`WAITING`].

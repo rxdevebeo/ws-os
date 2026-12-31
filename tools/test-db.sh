@@ -265,7 +265,7 @@ part_sqlite() {
 disk_mib() { echo $(($(get /io | sed -n "s/^$1_bytes: //p") >> 20)); }
 
 part_big() {
-    local wrote read
+    local wrote read billed
     wrote=$(disk_mib write)
     out=$(get "/big?op=fill&mib=$big" 1200) || fail "большой файл: $out"
     wrote=$(($(disk_mib write) - wrote))
@@ -278,9 +278,11 @@ part_big() {
         changes=$((changes + 4000))
         echo "     4000 правок вразброс с fsync на каждые 500 — ${out#ok } с"
     done
-    read=$(disk_mib read)
+    read=$(disk_mib read) billed=$(metric user_cpu_disk_us)
     out=$(get "/big?op=check&mib=$big" 1200) || fail "чтение: $out"
-    read=$(($(disk_mib read) - read))
+    read=$(($(disk_mib read) - read)) billed=$(($(metric user_cpu_disk_us) - billed))
+    # Суммы каждой страницы — на счёт программы: МиБ быстрее 10 мкс не проверить.
+    ((billed > 10 * read)) || fail "на счёт программы за $read МиБ с диска — $billed мкс"
     # Сколько-то лежало в кэше, но не больше памяти машины.
     ((read <= big && read >= big - ${MEMORY%M})) || fail "/proc/self/io: с диска $read МиБ из $big"
     [[ $out == "ok $changes "* ]] || fail "большой файл: $out, правок $changes"

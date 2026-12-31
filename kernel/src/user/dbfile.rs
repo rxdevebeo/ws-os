@@ -98,6 +98,10 @@ async fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
                 Some(Err(e)) => return e,
                 _ => return -ENOTDIR,
             }
+            // Имя живёт в куче ядра, пока базу кто-нибудь держит, и бывает до 4 КиБ.
+            if !crate::memory::heap_allows(2 * path.len() as u64 + 256) {
+                return -ENOMEM;
+            }
             let f = match MemFile::new_tmp(t.proc.tmp.clone()) {
                 Ok(f) => f,
                 Err(e) => return e,
@@ -247,7 +251,7 @@ async fn read_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result<
     while done < len {
         let step = async {
             let n = (len - done).min(STEP);
-            let held = h.read(at.saturating_add(done), n).await?;
+            let held = h.read(at.saturating_add(done), n, Some(&t.proc.cpu)).await?;
             t.proc.io.fetched(held.fetched);
             let mut to = buf.checked_add(done).ok_or(-EFAULT)?;
             let mut space = t.proc.space.lock();
@@ -282,7 +286,7 @@ async fn write_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result
             let copied = t.proc.space.lock().read(from, &mut data);
             copied.map_err(|_| -EFAULT)?;
             let at = at.checked_add(done).ok_or(-EINVAL)?;
-            Ok::<_, i64>((h.write(at, &data).await? as u64, n as u64))
+            Ok::<_, i64>((h.write(at, &data, Some(&t.proc.cpu)).await? as u64, n as u64))
         };
         match step.await {
             Ok((put, n)) => {
@@ -469,7 +473,7 @@ pub async fn portion(t: &mut Thread, f: &OpenFile, ptr: u64, len: u64) -> Result
     };
     let at = named.unwrap_or_else(|| *f.pos.lock());
     let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-    let held = handle(f)?.read(at, len.min(STEP)).await?;
+    let held = handle(f)?.read(at, len.min(STEP), Some(&t.proc.cpu)).await?;
     t.proc.io.fetched(held.fetched);
     Ok(Portion { held, named })
 }

@@ -207,7 +207,7 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
             while at < size {
                 let one = CHUNK as u64 - at % CHUNK as u64;
                 let step = if careful { one } else { chunks_per_read() };
-                match reader.hold(at, step).await {
+                match reader.hold(at, step, None).await {
                     Ok(held) => {
                         for part in held.parts(at) {
                             out.send(part).await.map_err(gone)?;
@@ -335,7 +335,7 @@ impl Incoming {
             }
             let mut from = 0;
             while from < at {
-                let held = old.hold(from, (at - from).min(CHUNK as u64)).await;
+                let held = old.hold(from, (at - from).min(CHUNK as u64), None).await;
                 let held = held.map_err(|e| explain(&self.path, e))?;
                 let start = from;
                 for part in held.parts(start) {
@@ -397,7 +397,7 @@ fn current(path: &str, file: &Arc<File>) -> bool {
 /// запишется заново.
 async fn equal(old: &Reader, mut at: u64, mut data: &[u8]) -> bool {
     while !data.is_empty() {
-        let Ok(held) = old.hold(at, data.len() as u64).await else {
+        let Ok(held) = old.hold(at, data.len() as u64, None).await else {
             return false;
         };
         let before = data.len();

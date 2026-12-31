@@ -26,6 +26,7 @@ use crate::blk::{self, Device, Frame, Op};
 use crate::metrics;
 use crate::storage::{self, Gate, empty_block, guard};
 use crate::sync::{AsyncLock, IrqMutex};
+use crate::user::cpu::{CpuBudget, billed};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -1774,9 +1775,17 @@ impl State {
     }
 }
 
+/// Чья квота процессора платит за чтение; `None` — читает само ядро.
+type Payer<'a> = Option<&'a Arc<CpuBudget>>;
+
 /// Страницы `first..end` файла и сколько страниц ради них взяли с диска, с
-/// чтением наперёд.
-async fn frames(ino: u64, first: u64, end: u64) -> Result<(Vec<Arc<Frame>>, u64), i64> {
+/// чтением наперёд. Процессор за чтение — на счёт программы `by`.
+async fn frames(
+    ino: u64,
+    first: u64,
+    end: u64,
+    by: Payer<'_>,
+) -> Result<(Vec<Arc<Frame>>, u64), i64> {
     let mut missed = 0;
     loop {
         let mut runs = Vec::new();
@@ -1787,7 +1796,7 @@ async fn frames(ino: u64, first: u64, end: u64) -> Result<(Vec<Arc<Frame>>, u64)
         })?;
         for r in runs {
             missed += r.waiting.len() as u64;
-            crate::executor::spawn(load(r));
+            crate::executor::spawn(billed(by.cloned(), load(r)));
         }
         let mut out = Vec::with_capacity((end - first) as usize);
         for w in wants? {
@@ -1932,13 +1941,13 @@ impl Held {
 
 impl Handle {
     /// Читает `at..at + len`, но не дальше конца файла.
-    pub async fn read(&self, at: u64, len: u64) -> Result<Held, i64> {
+    pub async fn read(&self, at: u64, len: u64, by: Payer<'_>) -> Result<Held, i64> {
         let size = self.stat()?.len;
         let end = at.saturating_add(len).min(size).max(at);
         let (frames, missed) = if end == at {
             (Vec::new(), 0)
         } else {
-            frames(self.ino, at / PAGE, end.div_ceil(PAGE)).await?
+            frames(self.ino, at / PAGE, end.div_ceil(PAGE), by).await?
         };
         Ok(Held {
             at,
@@ -1950,14 +1959,14 @@ impl Handle {
 
     /// Пишет `data` с места `at`; возвращает, сколько записано. На диск данные
     /// уходят фиксацией, часть внутри одной группы страниц ([`GROUP`]) — одной.
-    pub async fn write(&self, at: u64, data: &[u8]) -> Result<usize, i64> {
+    pub async fn write(&self, at: u64, data: &[u8], by: Payer<'_>) -> Result<usize, i64> {
         let mut done = 0;
         while done < data.len() {
             let pos = at.checked_add(done as u64).ok_or(EFBIG)?;
             let room = GROUP * PAGE - pos % (GROUP * PAGE);
             let n = (room as usize).min(data.len() - done);
             admit(self.ino).await?;
-            match self.put(pos, &data[done..done + n]).await {
+            match self.put(pos, &data[done..done + n], by).await {
                 Ok(()) => done += n,
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
@@ -1967,13 +1976,13 @@ impl Handle {
     }
 
     /// Пишет часть одной группы страниц.
-    async fn put(&self, pos: u64, data: &[u8]) -> Result<(), i64> {
+    async fn put(&self, pos: u64, data: &[u8], by: Payer<'_>) -> Result<(), i64> {
         let mut waits = 0;
         loop {
             match with(|s| s.put(self.ino, pos, data))?? {
                 Put::Done => return Ok(()),
                 Put::Absent(page) => {
-                    frames(self.ino, page, page + 1).await?;
+                    frames(self.ino, page, page + 1, by).await?;
                     continue;
                 }
                 Put::Full => {}
