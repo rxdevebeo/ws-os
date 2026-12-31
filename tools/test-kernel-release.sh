@@ -183,7 +183,7 @@ reboot
 wait_log "chain: starting kernel ${new_sha:0:12} of the release" 60 || fail "ядро выпуска не запущено: $(shown)"
 serves /check || fail "с ядром выпуска программа не отвечает: $(shown)"
 grep -q ok "$work/answer" || fail "integrity_check: $(cat "$work/answer")"
-[[ $(grep -ac "boot: kernel_main" "$log") == 2 ]] || fail "запусков ядра не два: $(grep -a 'kernel_main' "$log")"
+wait_log "boot: kernel_main" 90 2 && [[ $(grep -ac "boot: kernel_main" "$log") == 2 ]] || fail "запусков ядра не два: $(grep -a 'kernel_main' "$log")"
 measured "$(tools/pcr.py --kernel "$work/k-new.kernel")"
 out=$(console release </dev/null) || fail "SSH с ядром выпуска: $out"
 grep -q "^running: slot A (trial boot 1 of 2" <<<"$out" || fail "проба посчитана не один раз: $out"

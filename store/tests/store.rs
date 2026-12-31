@@ -1075,3 +1075,71 @@ fn upper_nodes_stay_cached() {
         assert!(edits < 50 * CACHE as usize / 4, "{edits}");
     }
 }
+
+/// Тысячи пустых каталогов с диска, полного до запаса, удаляются за несколько
+/// фиксаций: каждая берёт столько имён, сколько обещал `fits_erasing`.
+#[test]
+fn empty_directories_leave_a_full_disk_in_parts() {
+    const DIRS: usize = 3000;
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
+        let settle = |s: &mut Store, d: &mut Mem| {
+            while s.waste() {
+                s.commit(d, true).unwrap();
+            }
+            s.commit(d, true).unwrap();
+            s.commit(d, false).unwrap();
+        };
+        // `f` удаляется раньше `f/in`: порядок — с конца.
+        let mut paths = Vec::new();
+        for i in 0..DIRS / 2 {
+            let dir = s.create(ROOT, &format!("{i}"), Kind::Dir, 0).unwrap();
+            s.create(dir, "in", Kind::Dir, 0).unwrap();
+            paths.push(format!("{i}"));
+            paths.push(format!("{i}/in"));
+        }
+        paths.sort();
+        settle(&mut s, &mut d);
+        let big = s.create(ROOT, "big", Kind::File, 0).unwrap();
+        let mut at = 0;
+        while s.fits(256, s.fold_cost(Some(big), at + (1 << 20), 4), 1, 0) {
+            s.set_len(&mut d, big, at + (1 << 20)).unwrap();
+            for p in 0..256 {
+                let p = (at / BLOCK as u64) as u32 + p;
+                s.write_page(&mut d, big, p, &page(1, BLOCK)).unwrap();
+            }
+            at += 1 << 20;
+            settle(&mut s, &mut d);
+        }
+        let (mut commits, mut worst) = (0, 0);
+        while !paths.is_empty() {
+            let mut n = paths.len();
+            let promised = |s: &Store, n: usize| {
+                let gone = s.erased(paths[paths.len() - n..].iter().map(String::as_str));
+                assert_eq!(gone.names, n as u64);
+                s.fits_erasing(0, 0, 0, 0, gone)
+            };
+            while !promised(&s, n) {
+                n /= 2;
+                assert!(n > 0, "guard {id}: {} directories stay", paths.len());
+            }
+            let mut old = paths.len();
+            while old > 0 && !s.fits(0, 0, 0, 2 * old as u64) {
+                old /= 2;
+            }
+            worst = worst.max(n / old.max(1));
+            for path in paths.drain(paths.len() - n..).rev() {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+                let dir = s.resolve(dir).unwrap();
+                s.remove(dir, name).unwrap();
+            }
+            s.commit(&mut d, false).unwrap();
+            settle(&mut s, &mut d);
+            commits += 1;
+        }
+        println!("guard {id}: {commits} commits, up to {worst} times the names");
+        assert!(commits <= 16, "guard {id}: {commits} commits");
+        assert_eq!(s.list(ROOT).unwrap().count(), 1);
+    }
+}

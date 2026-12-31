@@ -242,7 +242,7 @@ WSOS_EXPECT_ERROR=$why boot
 wait_log "release: ERROR: .*$why" 5 && wait_log "slot A: slot kept, image bundle for this boot" 5 ||
     fail "выпуск ключа кода, записанный другим образом, загружен: $(grep -a 'release' "$log")"
 runs factory || fail "вместо чужого выпуска не работает образ"
-grep -aq "user: v2\[" "$log" && fail "запущена программа чужого выпуска"
+log_lacks "user: v2\[" || fail "запущена программа чужого выпуска"
 echo "ok   выпуск ключа кода, записанный на диск мимо release set, не загружается: работает образ"
 
 # Том испорчен, и список принятых не прочитать. Проверку после монтирования

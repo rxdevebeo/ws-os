@@ -3,6 +3,8 @@
 //   fill   файл растёт, пока не откажут; затем удаляется
 //   names  пустые файлы с длинными именами, пока не откажут; затем удаляются
 //   flood  мелкие файлы, пока не откажут; остаются до drain
+//   empty  то же пустыми файлами: памяти под файлы они не занимают
+//   rewrite  переписывает их все на месте, трижды; пустым меняет права
 //   drain  удаляет их
 //   move   перенос файла в /data со стороны
 //   bulk   перезапись файла в 32 МиБ по кругу, без fsync, по 8 записей разом
@@ -53,16 +55,39 @@ const once = {
     say(`names stopped at ${n}: ${why}`);
     for (let i = 0; i < n; i++) fs.unlinkSync(`/data/${String(i).padStart(200, "n")}`);
   },
-  flood() {
+  empty() {
+    once.flood("", "empty");
+  },
+  flood(text = "x".repeat(100), what = "flood") {
     fs.mkdirSync("/data/flood", { recursive: true });
     let n = 0;
     const why = code(() => {
       for (; ; n++) {
-        if (n % 10000 === 0) say(`flood at ${n}`);
-        fs.writeFileSync(`/data/flood/${n}`, "x".repeat(100));
+        if (n % 10000 === 0) say(`${what} at ${n}`);
+        fs.writeFileSync(`/data/flood/${n}`, text);
       }
     });
-    say(`flood stopped at ${n}: ${why}`);
+    // Созданный, но не записанный: места под его страницу нет.
+    code(() => fs.unlinkSync(`/data/flood/${n}`));
+    say(`${what} stopped at ${n}: ${why}`);
+  },
+  rewrite() {
+    const names = fs.readdirSync("/data/flood");
+    let n = 0;
+    const why = code(() => {
+      const empty = fs.statSync(`/data/flood/${names[0]}`).size === 0;
+      for (const round of [1, 2, 3])
+        for (const name of names) {
+          if (empty) fs.chmodSync(`/data/flood/${name}`, 0o600 + round);
+          else {
+            const f = fs.openSync(`/data/flood/${name}`, "r+");
+            fs.writeSync(f, `${round}`.repeat(100), 0);
+            fs.closeSync(f);
+          }
+          n++;
+        }
+    });
+    say(`rewrite stopped at ${n} of ${3 * names.length}: ${why}`);
   },
   drain() {
     fs.rmSync("/data/flood", { recursive: true, force: true });

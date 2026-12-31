@@ -5,11 +5,14 @@
 # этой памяти.
 # Ядро живо, соседняя база всё это время фиксирует транзакции, после сброса
 # её строки на месте.
-#   tools/test-quota-flood.sh [flood|fill]
+# После потока файлов программа трижды переписывает их все: фиксация и тогда
+# умещается в кучу.
+# `empty` — поток пустых файлов: кончается куча, а не память под файлы.
+#   tools/test-quota-flood.sh [flood|fill|empty]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 what=${1:-flood}
-[[ $what =~ ^(flood|fill)$ ]] || { echo "нет случая $what: flood, fill" >&2; exit 2; }
+[[ $what =~ ^(flood|fill|empty)$ ]] || { echo "нет случая $what: flood, fill, empty" >&2; exit 2; }
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip quota-flood: нет $BUN"; exit 0; }
 source tools/env.sh
@@ -49,7 +52,24 @@ stopped=$(grep -ao "$what stopped.*" "$log" | tail -1 | tr -d '\r')
 out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после отказа соседу: $out; $(say)"; }
 alive
 log_lacks "commit failed" || fail "фиксации отказывали: $(say)"
+if [[ $what == empty ]]; then
+    log_has "small\[[0-9]*\]: the kernel heap of this machine is used up" || fail "причина отказа не названа: $(grep -a "small\[" "$log" | tail -4 | cut -c1-200)"
+fi
 echo "ok   $stopped; база пишет: $out"
+if [[ $what != fill ]]; then
+    phase rewrite
+    for ((n = 0; n < 80; n++)); do
+        alive
+        out=$(get "/lat?s=5&gap=20" 90) || { alive; fail "база рядом с перезаписью файлов: $out; $(say)"; }
+        grep -aq "quota-small: rewrite stopped" "$log" && break
+    done
+    log_has "quota-small: rewrite stopped" || fail "перезапись не закончилась: $(say)"
+    [[ $(grep -ao "rewrite stopped.*" "$log" | tail -1) == *": ok"* ]] || fail "перезапись старых файлов: $(say)"
+    out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после перезаписи: $out; $(say)"; }
+    alive
+    log_lacks "commit failed" || fail "фиксации при перезаписи отказывали: $(say)"
+    echo "ok   $(grep -ao "rewrite stopped.*" "$log" | tail -1 | tr -d '\r'); база пишет: $out"
+fi
 rows=$(get /rows)
 qmp system_reset >/dev/null || fail "сброс"
 sleep 3

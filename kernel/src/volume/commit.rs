@@ -455,7 +455,11 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
         nodes += st.store.fold_cost(id, f.seen.len, leaves - before);
     }
     let files = c.files.len() as u64;
-    let names = 2 * c.entries.len() as u64;
+    // Удаления — по точному счёту: на полном томе они идут частями, и часть
+    // должна быть большой, а убранное прежними частями не стоит ничего.
+    let names = 2 * c.entries.iter().filter(|(_, want)| want.is_some()).count() as u64;
+    let gone = c.entries.iter().filter(|(_, want)| want.is_none());
+    let erased = st.store.erased(gone.map(|(path, _)| path.as_str()));
     let links = c.entries.iter().filter_map(|(_, want)| want.as_ref());
     let links = links.filter(|w| matches!(w.what, names::What::Link(_))).count() as u64;
     pages += links;
@@ -466,7 +470,11 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
         (_, 0) => whole / 2,
         _ => whole,
     };
-    if !st.store.fits(pages + reserve(pages), nodes, files, names) {
+    let fits = |pages| {
+        let pages = pages + reserve(pages);
+        st.store.fits_erasing(pages, nodes, files, names, erased)
+    };
+    if !fits(pages) {
         // Нули и дыры места не занимают: сосчитать точно.
         pages = links;
         for f in &c.files {
@@ -481,7 +489,7 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
                 crate::user::yield_now().await;
             }
         }
-        if !st.store.fits(pages + reserve(pages), nodes, files, names) {
+        if !fits(pages) {
             return Err(Error::NoSpace);
         }
     }
@@ -512,7 +520,10 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
 async fn shorten(st: &mut State, c: &mut Capture, mut error: Error) -> Result<(), Error> {
     while c.erased > 0 && matches!(error, Error::NoSpace | Error::NoMemory) {
         let less = c.erased / 2;
-        c.entries.truncate(c.entries.len() - (c.erased - less));
+        // С начала: каталог стоит раньше того, что в нём, и без него остаётся
+        // удаляемым всё остальное.
+        let from = c.entries.len() - c.erased;
+        c.entries.drain(from..c.entries.len() - less);
         c.erased = less;
         match room(st, c, true).await {
             Ok(()) => {

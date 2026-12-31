@@ -18,7 +18,9 @@
 #     отложенных копий не содержит, а с --system содержит;
 #   - три сдачи за сутки, две перезагрузки: четвёртого выпуска нет;
 #   - часы на 3 дня позади (сертификат УЦ «ещё не действует»), выпуск
-#     срывается; часы сверены — клиент повторяет сразу, а не через свою паузу.
+#     срывается; часы сверены — клиент повторяет сразу, а не через свою паузу;
+#   - ядро отвергло сертификат: пауза переживает перезагрузку и подводку часов
+#     после неё.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -94,7 +96,8 @@ served() {
 
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=$manifest MEMORY=2G CPU=max TIMEOUT=300 \
     APP_PORT=80 TLS_PORT=443 DATA_DISK=$data
-RTC=$(date -u -d '-3 seconds' +%Y-%m-%dT%H:%M:%S) start_server acme
+# Шаг меньше минуты клиента не будит.
+RTC=$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%S) start_server acme
 trap cleanup EXIT
 
 wait_log "acme: shop: certificate installed" 240 ||
@@ -274,3 +277,28 @@ lacks "$work/plain.tar"
 grep -qxF ".apps/acme/acme/note" "$work/names" || fail "в копии нет обычного файла клиента ACME"
 rm -rf "$work"
 ok "обычная копия тома: ключа учётной записи ACME, его отложенных копий и ключа убранного клиента нет, с --system — есть"
+
+# --- Отказ ядра и перезагрузка --------------------------------------------------
+# УЦ выпускает истёкшие. Часы после перезагрузки на 3 с позади: первая сверка —
+# шаг, как почти при каждой загрузке (RTC идёт в целых секундах).
+kill -9 $qemu 2>/dev/null || true
+wait $qemu 2>/dev/null || true
+cp "$log" "$log.boot4"
+rm -f "$data"
+truncate -s 256M "$data"
+touch "$mock/expired"
+issued=$(count "issued shop.test")
+start_server acme
+trap cleanup EXIT
+wait_log "acme: shop: no new issue for 60 min (1 refused in a row)" 240 ||
+    fail "истёкший сертификат не отвергнут: $(grep -a acme "$log" | tail -5 | tr '\n' ' ')"
+rm -f "$mock/expired"
+sleep 2 # запись на том
+RTC=$(date -u -d '-3 seconds' +%Y-%m-%dT%H:%M:%S) again refused
+wait_log "wsos-acme: HTTP-01 on" 60 || fail "клиент ACME не запустился"
+wait_log "time: clock stepped by [1-5]\?[0-9]\{1,4\} ms" 300 || fail "часы не сверены: $(grep -a 'time: ' "$log" | tail -5 | tr '\n' ' ')"
+sleep 15
+[[ $(count "issued shop.test") == $((issued + 1)) ]] || fail "перезагрузка сняла паузу после отказа: $(tr '\n' ' ' <"$mock/events")"
+out=$(console tls)
+grep -q "acme shop: next issue in [1-6][0-9]* min" <<<"$out" || fail "tls не называет паузу после отказа: $out"
+ok "пауза после отказа ядра пережила перезагрузку и подводку часов, tls называет срок"

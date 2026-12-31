@@ -225,7 +225,7 @@ async fn keep() {
                 let text = alloc::format!("clock stepped by {} ms", by / 1000);
                 log!("time", "{text}, was {}", format(before * 1_000_000));
                 crate::audit::record("time", &text);
-                stepped();
+                stepped(by);
             }
         }
         crate::gateway::ring3::follow_clock();
@@ -240,10 +240,10 @@ pub fn steps() -> u64 {
 }
 
 /// Часы переведены шагом: решения, принятые по прежнему времени, — заново.
-fn stepped() {
+fn stepped(by: i64) {
     STEPS.fetch_add(1, Ordering::Relaxed);
     crate::tls::clock_stepped();
-    crate::acme::clock_stepped();
+    crate::acme::clock_stepped(by);
 }
 
 /// Время Unix (с), которому можно верить: раньше него часы заведомо не

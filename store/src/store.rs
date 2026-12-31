@@ -91,6 +91,14 @@ impl Table {
     }
 }
 
+/// Убираемые имена и страницы таблицы файлов и имён, которые от этого
+/// изменятся ([`Store::erased`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Erased {
+    pub names: u64,
+    pub pages: u64,
+}
+
 /// Каталог и имя → файл и страница имён.
 pub(crate) type Index = BTreeMap<u32, BTreeMap<Box<str>, (u32, u32)>>;
 
@@ -863,14 +871,47 @@ impl Store {
     /// (сумма [`Store::fold_cost`]), `files` файлов и `names` действий с
     /// именами. Если да, ни одно из них не откажет посередине.
     pub fn fits(&self, pages: u64, nodes: u64, files: u64, names: u64) -> bool {
+        self.fits_erasing(pages, nodes, files, names, Erased::default())
+    }
+
+    /// [`Store::fits`] и для имён, которые заодно уберут.
+    pub fn fits_erasing(
+        &self,
+        pages: u64,
+        nodes: u64,
+        files: u64,
+        names: u64,
+        erased: Erased,
+    ) -> bool {
         // Больше страниц таблицы и имён, чем есть и прибавится, не изменить:
         // строк в странице 32, имён наибольшей длины — 15.
         let inner = (self.table.pages.len() + self.names.pages.len()) as u64;
         let grown = files / u64::from(ROWS) + names / 8 + 3;
-        let inner = (3 * names + files).min(inner + grown);
-        let ops = pages + 2 * files + names + inner;
+        let inner = (3 * names + files + erased.pages).min(inner + grown);
+        let ops = pages + 2 * files + names + 2 * erased.names + inner;
         let journal = ops / journal::capacity(self.nodes.wide) as u64 + 2;
         self.free() > self.reserve() + pages + nodes + 4 * inner + journal
+    }
+
+    /// Что изменится, если убрать имена `paths`. Страницы — сами, а не худший
+    /// случай: удалённые подряд имена обычно и лежат рядом, а на полном томе от
+    /// оценки зависит, сколько их поместится в одну фиксацию.
+    pub fn erased<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Erased {
+        let (mut rows, mut names) = (BTreeSet::new(), BTreeSet::new());
+        let mut count = 0;
+        for path in paths {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let dir = self.resolve(dir).ok().and_then(|d| self.index.get(&d));
+            if let Some(&(id, page)) = dir.and_then(|d| d.get(name)) {
+                count += 1;
+                rows.insert(parts(id).0);
+                names.insert(page);
+            }
+        }
+        Erased {
+            names: count,
+            pages: (rows.len() + names.len()) as u64,
+        }
     }
 
     /// Сколько блоков под узлы оставить файлу длиной `len`, в котором

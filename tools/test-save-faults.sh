@@ -114,7 +114,7 @@ during() { # ОБРАЗЕЦ отказа
 }
 
 boot
-grep -aq "db: virtio-blk 00:03.0: .*mounted on /db" "$log" || fail "/db не на своём диске: $(shown)"
+log_has "db: virtio-blk 00:03.0: .*mounted on /db" || fail "/db не на своём диске: $(shown)"
 break_disk db
 bad_db=" db=[1-9][0-9]* dbfs=[1-9][0-9]* data=0 datafs=0 "
 lines=$(during "$bad_db")
@@ -132,7 +132,8 @@ fix_disk data
 [[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /data: $lines"
 grep -v "$bad_data" <<<"$lines" && fail "отказ /data скрыт или достался /db"
 out=$(console boot confirm </dev/null) || fail "boot confirm на исправном томе: $out"
-writes=$(grep -a "dsync landed=1 lost=" "$log") || fail "ни одна запись с O_DSYNC не попала в файл при отказе тома"
+log_has "dsync landed=1 lost=" || fail "ни одна запись с O_DSYNC не попала в файл при отказе тома"
+writes=$(grep -a "dsync landed=1 lost=" "$log")
 grep "lost=1" <<<"$writes" && fail "запись с O_DSYNC успешна, хотя том её не сохранил"
 echo "ok   подмена дескриптора посреди записи не отменяет O_DSYNC ($(wc -l <<<"$writes") записей)"
 echo "ok   /data не пишет: ошибка только на /data; boot confirm — отказ, затем удача"

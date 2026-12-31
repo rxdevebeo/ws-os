@@ -142,12 +142,17 @@ fn space(p: &Process) {
     }
     if let Some((what, numbers)) = fs::machine_full(p.policy.data.as_deref(), Some(&p.tmp)) {
         full(what, numbers);
-    } else if let Some(numbers) = fs::names_heap(p) {
+    } else if let Some(numbers) = fs::names_heap(p, false) {
         full("the kernel heap of this machine", numbers);
     }
     // Длинное имя занимает несколько единиц: последним местам его мало.
     if !found.get() && most != 0 && names.saturating_add(LONGEST_NAME) > most {
         full("data_files", format!("{names} of {most}, a long name takes more than one"));
+    }
+    if !found.get()
+        && let Some(numbers) = fs::names_heap(p, true)
+    {
+        full("the kernel heap of this machine", numbers);
     }
     if !found.get() && denials::limit(&p.policy.name, "space") {
         log!(
