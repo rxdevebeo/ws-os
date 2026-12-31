@@ -135,7 +135,7 @@ pub fn check(m: &Manifest, program: &str, name: &str) -> Result<(), &'static str
 /// `volume import`) внутри любой программы и читал бы её секреты (аудит
 /// 2026-12-16, H12). В манифесте подписанного выпуска — можно.
 pub fn loads_code(name: &str) -> bool {
-    const PREFIXES: [&str; 25] = [
+    const PREFIXES: [&str; 26] = [
         "LD_",
         "PYTHON",
         "PERL",
@@ -147,6 +147,8 @@ pub fn loads_code(name: &str) -> bool {
         "GLIBC_",
         "MALLOC_",
         "BUN_",
+        // Uvicorn: само приложение и файлы настроек.
+        "UVICORN_",
         "PHP",
         "OPENSSL_",
         "CADDY_",
@@ -169,7 +171,7 @@ pub fn loads_code(name: &str) -> bool {
         "GIT_CONFIG",
         "GIT_SSH",
     ];
-    const NAMES: [&str; 68] = [
+    const NAMES: [&str; 72] = [
         "PATH",
         "GCONV_PATH",
         // Подгружаемая библиотека модулей на napi-rs.
@@ -186,6 +188,7 @@ pub fn loads_code(name: &str) -> bool {
         "HOSTALIASES",
         "NODE_OPTIONS",
         "NODE_PATH",
+        "NODE_COMPILE_CACHE",
         "NODE_EXTRA_CA_CERTS",
         "NODE_TLS_REJECT_UNAUTHORIZED",
         "SSL_CERT_FILE",
@@ -207,6 +210,10 @@ pub fn loads_code(name: &str) -> bool {
         "NODE_USE_ENV_PROXY",
         // Каталоги, где среда ищет свои настройки.
         "XDG_CONFIG_HOME",
+        "KRB5_CONFIG",
+        // Там же драйверы ODBC — библиотеки.
+        "ODBCINI",
+        "ODBCSYSINI",
         // Там же my.cnf, а в нём — подгружаемые модули.
         "MYSQL_HOME",
         "MARIADB_HOME",
