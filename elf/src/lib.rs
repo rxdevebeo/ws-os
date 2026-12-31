@@ -46,6 +46,10 @@ fn bytes<const N: usize>(input: &[u8], offset: usize) -> Result<[u8; N], Error> 
         .ok_or(Error::Format("truncated"))
 }
 
+/// Байт таблицы заголовков не больше, как в Linux. Сегменты сверяются каждый с
+/// каждым: 65 535 заголовков заняли бы ядро процессора на секунды.
+pub const MAX_PHDRS: usize = 64 * 1024;
+
 pub fn parse(elf: &[u8]) -> Result<Header, Error> {
     if !elf.starts_with(b"\x7fELF\x02\x01") {
         return Err(Error::Format("not ELF64 little-endian"));
@@ -63,6 +67,9 @@ pub fn parse(elf: &[u8]) -> Result<Header, Error> {
     let phnum = usize::from(u16::from_le_bytes(bytes(elf, 56)?));
     if phentsize < 56 {
         return Err(Error::Format("program header size"));
+    }
+    if phnum * phentsize > MAX_PHDRS {
+        return Err(Error::Unsupported("program headers longer than 64 KiB"));
     }
 
     let mut phdrs = Vec::new();

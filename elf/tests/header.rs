@@ -70,4 +70,11 @@ fn diagnoses_unsupported_and_incomplete_headers() {
         parse(&fixture(1)),
         Err(Error::Unsupported("not an executable"))
     );
+    // Таблица в 64 КиБ разбирается, длиннее — отказ, даже если она вся в файле.
+    let mut long = valid.to_vec();
+    long.resize(1 << 20, 0);
+    for (count, fits) in [(1024u16, true), (1025, false), (u16::MAX, false)] {
+        long[56..58].copy_from_slice(&count.to_le_bytes());
+        assert_eq!(parse(&long).is_ok(), fits, "{count}");
+    }
 }
