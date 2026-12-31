@@ -1114,10 +1114,10 @@ impl AddressSpace {
         self.table_pages += taken;
         self.pages_peak = self.pages_peak.max(self.pages);
         match mapped {
-            Ok(()) => {
-                flush(va);
-                Ok(())
-            }
+            // TLB сбрасывать незачем: записи здесь не было, а об отсутствии
+            // процессор не помнит. Сброс стоил бы программе всех её записей на
+            // каждом отказе страницы, и на других ядрах тоже.
+            Ok(()) => Ok(()),
             Err(MapError::NoMemory) => {
                 if unfair {
                     crate::metrics::USER_MEMORY_UNFAIR.inc();
