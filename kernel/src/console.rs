@@ -195,7 +195,7 @@ commands:
   boot confirm this boot is good now (otherwise when healthy after 5 min)
   release      signed releases: slots, which is running, trial boots
   release manifest  the manifest in effect, as is
-  release gateway [PATH]  files of wsos-out with their SHA-256, or the text of its rules
+  release gateway [PATH]  files of wsos-out, wsos-tls and wsos-acme with their SHA-256, or the rules of wsos-out
   release components  packages and versions in the release in effect (for wsos audit)
   release set  new release from stdin: cat r.img.sig r.img [r.base] | ssh HOST release set
                (the base layer may be left out when the running one has the same;

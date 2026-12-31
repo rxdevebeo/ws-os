@@ -1460,7 +1460,7 @@ impl Staged {
         if !self.only_code {
             return None;
         }
-        policy::gateway_differs(self.gateway, &policy::gateway_files(generation, m).await)
+        policy::not_as_listed(self.gateway, policy::gateway_files(generation, m).await)
     }
 
     /// Кадры назад. Вызывающий гарантирует, что срезов `layers` больше нет
@@ -3323,7 +3323,7 @@ pub async fn set_held(
     // Загрузка узнает принятое по записи на томе.
     if only_code && !fit.as_image && !crate::volume::mounted() {
         return Err(Code::BadRelease.with(
-            "signed by the code-only key (release/code.pub), but the manifest or the kernel is not the one of the image, or it has wsos-out, and without a data volume this server cannot remember that it accepted the release\na person signs it with the working key: the release is not stored",
+            "signed by the code-only key (release/code.pub), but the manifest or the kernel is not the one of the image, or it has wsos-out, wsos-tls or wsos-acme, and without a data volume this server cannot remember that it accepted the release\na person signs it with the working key: the release is not stored",
         ));
     }
     // Правки конфигов с консоли, которых новый выпуск не знает.

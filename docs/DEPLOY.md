@@ -140,7 +140,7 @@ requests wait longer, and the migration starts only if there is room for two sna
 | --- | --- | --- |
 | Working | `release/ed25519.pub` | You |
 | Spare | `release/spare.pub` | Offline, for the day the working one leaks |
-| Code only | `release/code.pub` | CI or an AI agent: accepted only if the manifest, the kernel and the [files of `wsos-out`](#what-a-code-only-key-cannot-change) are the same as the running ones |
+| Code only | `release/code.pub` | CI or an AI agent: accepted only if the manifest, the kernel and the [files of the WS-OS programs](#what-a-code-only-key-cannot-change) are the same as the running ones |
 
 - `wsos` looks for the private key in `--key`, `WSOS_RELEASE_KEY`, then
   `~/.config/wsos/release/ed25519`.
@@ -154,17 +154,20 @@ requests wait longer, and the migration starts only if there is room for two sna
 
 - The manifest and the kernel.
 - The [outbound gateway](EXTERNAL-APIS.md): the program `wsos-out`, its rules
-  (`out.toml`) and files of the release named in its `OUT_*` variables. This works when
-  `command` of the program starts `wsos-out` directly, not through a script. A new base
-  with another build of `wsos-out` therefore also needs the working key.
-  The same version of WS-OS gives the same file in any folder, but only on the same
-  Linux distribution: a base built on Windows, or on another distribution, differs. Build
-  releases for one server on one system, for example always in CI.
+  (`out.toml`) and files of the release named in its `OUT_*` variables.
+- `wsos-tls` and `wsos-acme`, which hold the keys of your certificates, and files of the
+  release named in their `TLS_*` and `ACME_*` variables.
+
+This works when `command` starts these programs directly, not through a script. A new
+base with another build of them therefore also needs the working key.
+The same version of WS-OS gives the same files in any folder, but only on the same
+Linux distribution: a base built on Windows, or on another distribution, differs. Build
+releases for one server on one system, for example always in CI.
 
 `wsos` writes the SHA-256 of these files into the release. `release set` compares them
 with the running ones, and before the programs start the kernel compares them with the
 files themselves. A release built by an older `wsos` has no such list: the server refuses
-it if the manifest has `wsos-out`.
+it if the manifest has one of these programs.
 
 A code-only key is not a review of the code: bad code gets all the rights that the
 program already has. Every other file of the release is code, also a script of a

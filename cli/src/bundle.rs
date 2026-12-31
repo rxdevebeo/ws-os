@@ -784,7 +784,7 @@ impl wsos_tmpfs::FileData for NoMem {
     }
 }
 
-/// Файлы шлюза `wsos-out` ([`wsos_manifest::gateway::paths`]) и их содержимое,
+/// Файлы программ WS-OS ([`wsos_manifest::gateway::paths`]) и их содержимое,
 /// как их увидит программа: слои по порядку, ссылки раскрыты. `None` — файла в
 /// выпуске нет.
 pub fn gateway_files<'a>(m: &Manifest, layers: &[&'a [u8]]) -> Vec<(String, Option<&'a [u8]>)> {
