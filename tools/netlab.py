@@ -424,7 +424,7 @@ class Lab:
                 conn.syn_options = conn.options
             conn.segment(seq, ack, flags, payload)
 
-    def ping(self, src, count, dst=None):
+    def ping(self, src, count, dst=None, wait=1.0):
         before = len(self.icmp_replies)
         ident = random.randrange(65536)
         for seq in range(count):
@@ -434,7 +434,7 @@ class Lab:
             echo = struct.pack("!BBHHH", 8, 0, 0, ident, seq) + b"wsos-ping" * 4
             echo = echo[:2] + struct.pack("!H", checksum(echo)) + echo[4:]
             self.send_ip(src, 1, echo, dst)
-        self.pump(1.0)
+        self.pump(wait)
         return len(self.icmp_replies) - before
 
     def conn(self, src, window=65535, dport=None, dst=None):
@@ -971,10 +971,20 @@ def guard(lab):
           "ping с 0.0.0.0: без ответа, ядро живо",
           f"ping с 0.0.0.0: {nowhere} ответов, затем ядро молчит")
     # Поток с одного адреса не съедает общий бюджет (С14): своё ведро
-    # адреса — 5 ответов, общее — 10.
+    # адреса — 5 ответов, общее — 100.
     other = lab.ping(lab.client(172), 3)
     check(other == 3, "ping: другой адрес сразу после потока — 3 ответа из 3",
           f"ping: другой адрес сразу после потока — {other} ответов из 3")
+    # И восемь адресов разом тоже: проверка доступности — тоже ping.
+    crowd = [lab.client(n) for n in range(173, 181)]
+    for src in crowd + [lab.client(181)]:
+        lab.ping(src, 1)  # узнать MAC
+    lab.pump(1.5)
+    # По три, а не всплеск: буфер сокета ICMP — на 16 пакетов.
+    many = sum(lab.ping(src, 3, wait=0.03) for src in crowd)
+    lone = lab.ping(lab.client(181), 3)
+    check(many + lone >= 24 and lone >= 3, f"ping: восемь адресов разом и девятый — {many + lone} ответов из 27",
+          f"ping: восемь адресов разом получили {many} ответов, девятый — {lone} из 3")
     lab.pump(1.5)
     check(lab.ping(lab.client(171), 3) == 3, "ping: после паузы снова отвечает",
           "ping: после паузы нет ответа")
