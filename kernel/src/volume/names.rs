@@ -383,26 +383,51 @@ fn kernel(st: &State) -> Result<Vec<Entry>, Error> {
     Ok(out)
 }
 
-/// Файлы, которые программы удалили: только они освобождают место, когда
-/// остальному его не хватает (FAILURES Х3). Переименованный остаётся под
-/// прежним именем — данные не теряются.
+/// Имена, которые программы удалили: только они освобождают место, когда
+/// остальному его не хватает (FAILURES Х3). Переименованное остаётся под
+/// прежним именем — данные не теряются. Каталог — только вместе со всем, что в
+/// нём есть, и после него в списке: с конца список остаётся цельным.
 fn deleted(st: &State, entries: Vec<Entry>) -> Vec<Entry> {
-    let file = |w: &Option<Want>| match w {
-        Some(Want {
-            what: What::File(m),
-            ..
-        }) => Some(m.id()),
-        _ => None,
+    let mut kept: BTreeSet<u32> = BTreeSet::new();
+    // У каталога и ссылки номера нет: переименованы они или удалены, не
+    // узнать, пока среди изменений есть новые такие же.
+    let (mut dirs, mut links) = (true, true);
+    for (path, want) in &entries {
+        let Some(w) = want else { continue };
+        let new = |kind| {
+            let row = st.store.resolve(path).and_then(|id| st.store.row(id));
+            !row.is_ok_and(|r| r.kind == kind)
+        };
+        match &w.what {
+            What::File(m) => _ = kept.insert(m.id()),
+            What::Dir => dirs &= !new(Kind::Dir),
+            What::Link(_) => links &= !new(Kind::Link),
+        }
+    }
+    // Сколько имён каталога уже в списке.
+    let mut left: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut gone = |(path, want): &Entry| {
+        let Ok(id) = st.store.resolve(path) else {
+            return false;
+        };
+        let all = || {
+            let names = st.store.list(id).map(|l| l.count());
+            names.is_ok_and(|n| n == left.get(&id).copied().unwrap_or(0))
+        };
+        let gone = want.is_none()
+            && st.store.row(id).is_ok_and(|r| match r.kind {
+                Kind::File => !kept.contains(&id),
+                Kind::Dir => dirs && all(),
+                Kind::Link => links,
+            });
+        if gone && let Ok(dir) = st.store.resolve(parent(path).0) {
+            *left.entry(dir).or_default() += 1;
+        }
+        gone
     };
-    let kept: BTreeSet<u32> = entries.iter().filter_map(|(_, w)| file(w)).collect();
-    let gone = |(path, want): &Entry| {
-        want.is_none()
-            && st.store.resolve(path).is_ok_and(|id| {
-                let r = st.store.row(id);
-                r.is_ok_and(|r| r.kind == Kind::File) && !kept.contains(&id)
-            })
-    };
-    entries.into_iter().filter(gone).collect()
+    let mut out: Vec<Entry> = entries.into_iter().rev().filter(|e| gone(e)).collect();
+    out.reverse();
+    out
 }
 
 /// Всё, что изменили программы, кроме последнего круга. Взятое у дерева — в

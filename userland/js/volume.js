@@ -11,8 +11,9 @@
 //   GET /bench?n=N     N транзакций по строке: мс на транзакцию
 //   GET /many?from=A&to=B  файлы many/A..B по 100 байт и fsync
 //   GET /brim?n=N      N файлов brim/i по 100 байт, потом brim.dat до полного тома
-//   GET /unbrim        удалить файлы brim/ и fsync: мс или код ошибки
-//   GET /brimmed       сколько файлов в brim/
+//                      (&dirs=1 — N пустых каталогов: brim/i/in)
+//   GET /unbrim        удалить всё в brim/ и fsync: мс или код ошибки
+//   GET /brimmed       сколько имён в brim/
 //   GET /tree?n=N      каталог tree из N файлов: зафиксировать, перенести в moved,
 //                      поменять в нём имена и снова зафиксировать; мс на перенос
 //   GET /moved?n=N     всё ли на месте после /tree: ok или что не так
@@ -64,9 +65,12 @@ const insert = (k) => open().query("INSERT OR REPLACE INTO t (k, v) VALUES (?, ?
 const CHURN = 256 << 10;
 
 // Последний шаг мал: свободного на томе остаётся немногим больше запаса ядра.
-function brim(n) {
+function brim(n, dirs) {
   fs.mkdirSync(`${DIR}/brim`, { recursive: true });
-  for (let i = 0; i < n; i++) fs.writeFileSync(`${DIR}/brim/${i}`, "x".repeat(100));
+  for (let i = 0; i < n; i++) {
+    if (!dirs) fs.writeFileSync(`${DIR}/brim/${i}`, "x".repeat(100));
+    else if (i % 2) fs.mkdirSync(`${DIR}/brim/${i}/in`, { recursive: true });
+  }
   const fd = fs.openSync(`${DIR}/brim.dat`, "w");
   fs.fsyncSync(fd);
   let size = 0;
@@ -89,7 +93,14 @@ function brim(n) {
 }
 
 function unbrim() {
-  for (const name of fs.readdirSync(`${DIR}/brim`)) fs.unlinkSync(`${DIR}/brim/${name}`);
+  for (const { name } of fs.readdirSync(`${DIR}/brim`, { withFileTypes: true })) {
+    const path = `${DIR}/brim/${name}`;
+    if (!fs.statSync(path).isDirectory()) fs.unlinkSync(path);
+    else {
+      fs.rmdirSync(`${path}/in`);
+      fs.rmdirSync(path);
+    }
+  }
   const fd = fs.openSync(`${DIR}/brim.dat`, "r");
   const from = performance.now();
   fs.fsyncSync(fd);
@@ -183,7 +194,7 @@ Bun.serve({
           open().query("DELETE FROM t WHERE k BETWEEN ? AND ?").run(Number(q("from")), Number(q("to")));
           return new Response("ok\n");
         case "/brim":
-          return new Response(`${brim(Number(q("n")))}\n`);
+          return new Response(`${brim(Number(q("n")), q("dirs"))}\n`);
         case "/unbrim":
           return new Response(`${unbrim()}\n`);
         case "/brimmed":
