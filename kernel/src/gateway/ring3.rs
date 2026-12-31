@@ -781,7 +781,7 @@ async fn supervise_one(i: usize) {
                     "HTTP process exited with code {code}, restarting; waiting connections given to others: {moved}"
                 );
             }
-            Err(_) => log!("gateway", "HTTP process does not start"),
+            Err(e) => log!("gateway", "HTTP process does not start: {e:?}"),
         }
         if time::uptime_us() - started > 60_000_000 {
             pause_ms = 0;

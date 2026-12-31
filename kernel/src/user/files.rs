@@ -169,10 +169,14 @@ pub struct Seen {
 impl Seen {
     /// Каталог `node`, найденный в дереве.
     pub fn new(node: &Node) -> Self {
+        Self::of(DirMeta::of(node.ino, node.mode(), node.times))
+    }
+
+    fn of(meta: Arc<DirMeta>) -> Self {
         Self {
             name: IrqMutex::new("dir place", None),
             moves: AtomicU64::new(0),
-            meta: DirMeta::of(node.ino, node.mode(), node.times),
+            meta,
         }
     }
 
@@ -185,11 +189,9 @@ impl Seen {
 
     /// Тот же каталог для другого открытия.
     fn again(&self) -> Self {
-        Self {
-            name: IrqMutex::new("dir place", None),
-            moves: AtomicU64::new(self.moves.load(Ordering::Relaxed)),
-            meta: self.meta.clone(),
-        }
+        let seen = Self::of(self.meta.clone());
+        seen.moves.store(self.moves.load(Ordering::Relaxed), Ordering::Relaxed);
+        seen
     }
 
     /// Права и метки каталога; `now` — его узел, `None` — его уже удалили.
@@ -545,6 +547,13 @@ fn opened(kind: FileKind, path: String, mode: u32, ino: u64, dir: u64, flags: u6
 
 /// Каталог, в котором программа начинает; `None` — такого нет.
 pub fn first_dir(policy: &crate::apps::Policy) -> Option<Arc<OpenFile>> {
+    // Процессы самого ядра (HTTP, SSH) — вне выпусков: файлов у них нет, и
+    // каталог их — как удалённый.
+    if policy.generation == u32::MAX {
+        const MODE: u32 = S_IFDIR | 0o555;
+        let seen = Seen::of(DirMeta::of(0, MODE, fs::Times::default()));
+        return Some(opened(FileKind::Dir(seen), "/".into(), MODE, 0, 0, 0));
+    }
     let found = fs::with_view(policy.generation, policy.binds.as_ref(), |tree| {
         tree.lookup("/", &policy.cwd, true)
     });
