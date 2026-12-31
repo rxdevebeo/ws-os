@@ -765,8 +765,10 @@ impl<'a> Repr<'a> {
                 (field::OPT_SERVER_IDENTIFIER, 4) => {
                     server_identifier = Some(Ipv4Address::from_octets(data.try_into().unwrap()));
                 }
-                (field::OPT_ROUTER, 4) => {
-                    router = Some(Ipv4Address::from_octets(data.try_into().unwrap()));
+                // WSOS: a list in the order of preference (RFC 2132 section 3.5).
+                // One of two routers was taken for none.
+                (field::OPT_ROUTER, 4..) => {
+                    router = Some(Ipv4Address::from_octets(data[..4].try_into().unwrap()));
                 }
                 (field::OPT_SUBNET_MASK, 4) => {
                     subnet_mask = Some(Ipv4Address::from_octets(data.try_into().unwrap()));
@@ -1304,6 +1306,30 @@ mod test {
                 .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn test_parse_several_routers() {
+        let first = [10, 0, 0, 1];
+        for (data, router) in [
+            (&[10, 0, 0, 1, 10, 0, 0, 2][..], Some(first)),
+            (&[10, 0, 0, 1, 10, 0, 0, 2, 10, 0, 0, 3], Some(first)),
+            (&[10, 0, 0], None),
+            (&[], None),
+        ] {
+            let routers = [DhcpOption {
+                kind: field::OPT_ROUTER,
+                data,
+            }];
+            let mut repr = offer_repr();
+            repr.router = None;
+            repr.additional_options = &routers;
+            let mut bytes = vec![0; repr.buffer_len()];
+            repr.emit(&mut Packet::new_unchecked(&mut bytes)).unwrap();
+            let packet = Packet::new_unchecked(&bytes);
+            let parsed = Repr::parse(&packet).unwrap();
+            assert_eq!(parsed.router, router.map(Ipv4Address::from_octets));
+        }
     }
 
     #[test]
