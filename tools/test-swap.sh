@@ -399,10 +399,10 @@ answered() { # ИМЯ ОБРАЗЕЦ
     done
     return 1
 }
-# Откат на выпускном ядре короче полусекунды, на загруженной машине — длиннее:
+# Откат с KVM на свободной машине — около 0,1 с, на загруженной — секунды:
 # задержка с каждой попыткой меньше.
 caught=
-for pause in 0.5 0.3 0.2; do
+for pause in 0.5 0.3 0.2 0.1 0.05 0.02 0; do
     out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
     session back
     exec 7>"$work/back.in"
@@ -428,7 +428,7 @@ for pause in 0.5 0.3 0.2; do
     [[ $(get /) == slow ]] || fail "после отката через $pause с не slow: $(get / || true); $(tail -5 "$work/back.out")"
     [[ -n $caught ]] && break
 done
-[[ -n $caught ]] || fail "release confirm трижды опоздал к откату: $(tail -5 "$work/confirm.out")"
+[[ -n $caught ]] || fail "release confirm каждый раз опаздывал к откату: $(tail -5 "$work/confirm.out")"
 [[ $(get /) == slow ]] || fail "после отката не slow: $(get / || true)"
 out=$(console release confirm </dev/null) && fail "откаченный выпуск подтверждён: $out"
 out=$(console reboot </dev/null) || true
