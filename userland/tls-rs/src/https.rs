@@ -1124,7 +1124,11 @@ fn complete(data: &[u8], head_only: bool) -> Option<Res<Resp>> {
                 return None;
             }
             r.body.extend_from_slice(&rest[i..i + size]);
-            i += size + 2;
+            i += size;
+            if &rest[i..i + 2] != b"\r\n" {
+                return Some(Err("bad chunk end".into()));
+            }
+            i += 2;
         }
     }
     match r
@@ -1651,6 +1655,8 @@ mod tests {
                 "size {size:?}"
             );
         }
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n";
+        assert_eq!(complete(wire, false).unwrap().unwrap_err(), "bad chunk end");
         let no_length = b"HTTP/1.1 200 OK\r\n\r\nbody";
         assert!(complete(no_length, false).is_none());
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe";

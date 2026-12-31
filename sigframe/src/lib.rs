@@ -137,8 +137,10 @@ pub struct Placement {
 
 /// Размещает кадр и область FPU (`fp_len` байт и 4 байта магии XSTATE) под
 /// `rsp` с красной зоной или под верхом альтернативного стека `alt_top`.
-/// `None` — не помещается в память программы (доставка завершает процесс).
-pub fn place(rsp: u64, alt_top: Option<u64>, fp_len: usize) -> Option<Placement> {
+/// `floor` — начало альтернативного стека, если кадр ляжет на него: ниже —
+/// чужая память программы, и Linux туда не пишет.
+/// `None` — не помещается (доставка завершает процесс).
+pub fn place(rsp: u64, alt_top: Option<u64>, floor: u64, fp_len: usize) -> Option<Placement> {
     let base = match alt_top {
         Some(top) => top,
         None => rsp.checked_sub(RED_ZONE)?,
@@ -146,7 +148,7 @@ pub fn place(rsp: u64, alt_top: Option<u64>, fp_len: usize) -> Option<Placement>
     let fp_room = u64::try_from(fp_len).ok()?.checked_add(4)?;
     let fp_addr = base.checked_sub(fp_room)? & !63;
     let frame = (fp_addr.checked_sub(FRAME_SIZE as u64)? & !15).checked_sub(8)?;
-    (frame >= 4096 && base <= USER_END).then_some(Placement { frame, fp_addr })
+    (frame >= 4096 && frame > floor && base <= USER_END).then_some(Placement { frame, fp_addr })
 }
 
 /// Помечает область FXSAVE/XSAVE как расширенную (`fpx_sw_bytes` в байтах

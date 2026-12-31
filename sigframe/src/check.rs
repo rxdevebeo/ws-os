@@ -85,7 +85,9 @@ pub fn run(data: &[u8]) {
     if let Some(a) = alt {
         assert!(a.top() <= USER_END && a.top() >= a.sp());
     }
-    if let Some(p) = place(rsp, alt_top, fp_len) {
+    let floor = alt.map_or(0, |a| a.sp());
+    if let Some(p) = place(rsp, alt_top, floor, fp_len) {
+        assert!(p.frame > floor, "{p:?}: frame below the stack");
         let base = alt_top.unwrap_or_else(|| rsp - 128);
         assert!(p.frame >= 4096, "{p:?}");
         assert_eq!(p.frame % 16, 8, "{p:?}");

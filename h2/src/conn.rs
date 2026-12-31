@@ -1022,7 +1022,7 @@ impl Conn {
                     return Err(ConnError(code::FRAME_SIZE_ERROR, "GOAWAY length"));
                 }
                 self.peer_goaway = true;
-                Ok(())
+                self.spend_control()
             }
             WINDOW_UPDATE => {
                 if p.len() != 4 {

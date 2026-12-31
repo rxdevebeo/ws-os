@@ -22,12 +22,13 @@ fn placement_fits_user_memory() {
     let rsp: u64 = kani::any();
     let alt_top: Option<u64> = kani::any();
     let fp_len: usize = kani::any();
-    let Some(p) = place(rsp, alt_top, fp_len) else {
+    let floor: u64 = kani::any();
+    let Some(p) = place(rsp, alt_top, floor, fp_len) else {
         return;
     };
     let base = alt_top.unwrap_or_else(|| rsp - 128);
     assert!(base <= USER_END);
-    assert!(p.frame >= 4096);
+    assert!(p.frame >= 4096 && p.frame > floor);
     assert!((p.frame + 8).is_multiple_of(16) && p.fp_addr.is_multiple_of(64));
     assert!(p.frame + FRAME_SIZE as u64 <= p.fp_addr);
     assert!(p.fp_addr + fp_len as u64 + 4 <= base);

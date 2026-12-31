@@ -537,6 +537,11 @@ impl Client {
         }
     }
 
+    /// Соединение терминатора, клиента которого ещё не назвали.
+    fn unnamed(&self) -> bool {
+        self.from_terminator && self.state.lock().named.is_none()
+    }
+
     /// Адрес клиента для лимитов. Процессу верим, только когда адрес называет
     /// доверенный балансировщик; иначе он тот, что проверило ядро.
     fn checked(&self, claimed: IpAddr) -> IpAddr {
@@ -979,7 +984,16 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         return (-EBADF, 0);
     };
     client.moved();
+    // Терминатор называет клиента первым делом. Без этого адрес соединения —
+    // сама машина, а она лимитов не знает: захваченный процесс не назвал бы
+    // клиента и слал запросы без них.
+    let counted = matches!(op, Op::Client | Op::BadRequest | Op::Begin | Op::Slot | Op::UnknownHost);
+    if counted && client.unnamed() {
+        return (-ECONNABORTED, 0);
+    }
     let ret = match op {
+        // Клиент у соединения один: назвать другого нельзя.
+        Op::Proxied if client.from_terminator && !client.unnamed() => -ECONNABORTED,
         Op::Proxied => {
             let mut g = Get(buf);
             let (Some(addr), Some(port)) = (g.addr(), g.u32()) else {
