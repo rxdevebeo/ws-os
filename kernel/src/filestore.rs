@@ -1412,8 +1412,18 @@ async fn read_chunks(file: &File, first: u64, n: u64) -> Result<Vec<Option<Chunk
     Ok(out)
 }
 
+/// Очереди чтения таблиц сумм, по номеру файла.
+static SUMS_TURN: [AsyncLock; 16] = [const { AsyncLock::new("files sums") }; 16];
+
 /// Таблица сумм файла.
 async fn table(file: &File, by: Option<&Cipher>) -> Result<Sums, i64> {
+    let known = CACHE.lock().sums(file.id);
+    if let Some(s) = known {
+        return Ok(s);
+    }
+    // Чтения одного файла приходят сразу помногу, а таблица у него одна: читает
+    // первый, остальные берут её из кэша.
+    let _turn = SUMS_TURN[file.id as usize % SUMS_TURN.len()].lock().await;
     let known = CACHE.lock().sums(file.id);
     if let Some(s) = known {
         return Ok(s);

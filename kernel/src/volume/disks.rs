@@ -417,6 +417,58 @@ impl Disks {
 
 /// Монтирование и загрузка, до исполнителя: источник, а не читается он —
 /// вторая половина.
+/// [`Store::probe`] без остановки ядра: молчащий диск держал бы всех по
+/// полминуты на каждый блок. Проход повторяется, пока не хватает блоков,
+/// а недостающие читает задача.
+async fn probe(disk: &mut Device) -> Result<Probe, Error> {
+    let mut ahead = Ahead { blocks: disk.blocks(), known: Vec::new(), missing: None };
+    loop {
+        let found = Store::probe(&mut ahead);
+        let Some(at) = ahead.missing.take() else {
+            return found;
+        };
+        let mut item = [(at, empty_block())];
+        let read = blk::run_on(disk, Op::Read, &mut item).await;
+        let [(_, data)] = item;
+        ahead.known.push((at, read.map(|()| data)));
+    }
+}
+
+/// Прочитанные блоки диска и первый, которого не хватило.
+struct Ahead {
+    blocks: u64,
+    known: Vec<(u64, Result<Box<Block>, Error>)>,
+    missing: Option<u64>,
+}
+
+impl Disk for Ahead {
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        match self.known.iter().find(|k| k.0 == block) {
+            Some((_, Ok(data))) => {
+                buf.copy_from_slice(&data[..]);
+                Ok(())
+            }
+            Some((_, Err(e))) => Err(*e),
+            None => {
+                self.missing.get_or_insert(block);
+                Err(Error::Io)
+            }
+        }
+    }
+
+    fn write(&mut self, _: u64, _: &Block) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+}
+
 impl Disk for Disks {
     fn blocks(&self) -> u64 {
         self.device().blocks()
@@ -593,7 +645,7 @@ impl Pair {
         if target.disk.blocks() < store.capacity().0 {
             return Err(Error::Invalid("mirror member too small"));
         }
-        let floor = match Store::probe(&mut target.disk)? {
+        let floor = match probe(&mut target.disk).await? {
             Probe::Blank if target.allow_format => 0,
             Probe::Unfinished { id, floor } if id == m.id => floor,
             Probe::Store {
