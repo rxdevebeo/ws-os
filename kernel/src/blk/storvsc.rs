@@ -542,17 +542,14 @@ impl StorvscDisk {
                 continue;
             }
             poll_fn(|cx| {
-                if batch.ready() {
-                    return Poll::Ready(());
-                }
-                // Исполнитель один, и ответы забирает он же: между проверкой
-                // и записью ничего не произойдёт.
+                // Раньше проверки: ответы забирает и она сама, и последний из
+                // них разбудил бы только тех, кто уже записан.
                 with(self.controller, |c| {
                     if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
                         c.waiters.push(cx.waker().clone());
                     }
                 });
-                Poll::Pending
+                if batch.ready() { Poll::Ready(()) } else { Poll::Pending }
             })
             .await;
         }
