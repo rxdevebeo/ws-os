@@ -31,8 +31,16 @@ impl Stand {
              echo \"$host $cmd\" >> calls\ncase \"$host $cmd\" in\n{answers}\n*) echo \"no answer to $cmd\"; exit 9 ;;\nesac\n"
         );
         let path = dir.join("bin/ssh");
-        fs::write(&path, ssh).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Пишет другой процесс: иначе соседний тест мог бы унаследовать файл,
+        // открытый на запись, и запуск ответил бы «Text file busy».
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        shell.stdin.take().unwrap().write_all(ssh.as_bytes()).unwrap();
+        assert!(shell.wait().unwrap().success());
         Stand(dir)
     }
 
