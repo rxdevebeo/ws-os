@@ -262,3 +262,61 @@ pub(super) fn init() {
         free_full,
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{RX_GROW, RX_WIDE, TX_GROW, TX_WIDE};
+    use crate::testing::setup;
+
+    /// Доля буферов — 8 МиБ, широких — половина.
+    const HEAP: u64 = 64 << 20;
+
+    type Hooks = (
+        &'static IrqMutex<Grown>,
+        fn(usize, bool) -> Option<Vec<u8>>,
+        fn(Vec<u8>, bool),
+    );
+
+    /// Байт в запасе и на руках.
+    fn held(pool: &IrqMutex<Grown>) -> (usize, usize) {
+        pool.with(|g| (g.spare.iter().map(Vec::len).sum(), g.out))
+    }
+
+    /// Буфер `wide` лежит в запасе, а соединениям нужны `normal`.
+    fn check((pool, alloc, free): Hooks, normal: usize, wide: usize) {
+        pool.with(|g| (g.spare.clear(), g.out = 0));
+        free(alloc(wide, false).unwrap(), false);
+        assert_eq!(held(pool), (wide, 0));
+        let mut out = vec![alloc(normal, false).unwrap()];
+        // Места хватает обоим: свою длину берут из запаса.
+        assert_eq!(held(pool), (wide, normal));
+        free(alloc(wide, false).unwrap(), false);
+        assert_eq!(held(pool), (wide, normal));
+
+        // Памяти не дали — на руках ничего не прибавилось.
+        crate::memory::set_heap(HEAP, 0, false);
+        assert!(alloc(normal, false).is_none());
+        assert_eq!(held(pool), (wide, normal));
+        crate::memory::set_heap(HEAP, 0, true);
+
+        // Доля кончается: запас уступает, вместе с выданным он её не превысит.
+        while held(pool).1 + normal <= pool_limit() {
+            out.push(alloc(normal, false).unwrap());
+            let (spare, taken) = held(pool);
+            assert!(spare + taken <= pool_limit(), "{spare} spare and {taken} in use");
+        }
+        assert_eq!(held(pool), (0, pool_limit()));
+        out.into_iter().for_each(|b| free(b, false));
+        assert_eq!(held(pool).1, 0);
+        pool.with(|g| g.spare.clear());
+    }
+
+    #[test]
+    fn spare_buffers_of_another_length_give_way() {
+        let _guard = setup();
+        crate::memory::set_heap(HEAP, 0, true);
+        check((&LARGE[0], alloc_large, free_large), TX_GROW, TX_WIDE);
+        check((&GROWN[0], alloc_rx, free_rx), RX_GROW, RX_WIDE);
+    }
+}

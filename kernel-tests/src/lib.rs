@@ -28,6 +28,7 @@ pub mod arch;
 pub mod audit;
 pub mod boot;
 pub mod config;
+pub mod executor;
 pub mod limits;
 pub mod memory;
 pub mod metrics;
@@ -39,8 +40,12 @@ pub mod rng;
 pub mod rtc;
 pub mod scans;
 pub mod signals;
+pub mod smp;
+pub mod steal;
 pub mod sync;
 pub mod time;
+pub mod timer;
+pub mod tuning;
 pub mod user;
 
 /// Общий замок тестов: заглушки (время, метрики, память, сеть) — глобальные
@@ -49,9 +54,43 @@ pub mod user;
 /// должен зависеть от того, что оставил предыдущий.
 #[cfg(test)]
 pub mod testing {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::sync::{Mutex, MutexGuard};
 
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    std::thread_local! {
+        static REFUSE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Память хоста, которую тест может «исчерпать» для своего потока.
+    struct Host;
+
+    #[global_allocator]
+    static HOST: Host = Host;
+
+    // SAFETY: всё, кроме отказа, — у системного распределителя.
+    unsafe impl GlobalAlloc for Host {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if REFUSE.try_with(Cell::get).unwrap_or(false) {
+                return core::ptr::null_mut();
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Выполняет `f`, а в памяти его потоку отказывает.
+    pub fn without_memory<R>(f: impl FnOnce() -> R) -> R {
+        REFUSE.set(true);
+        let out = f();
+        REFUSE.set(false);
+        out
+    }
 
     pub fn setup() -> MutexGuard<'static, ()> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

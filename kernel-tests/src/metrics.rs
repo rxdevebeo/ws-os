@@ -58,8 +58,52 @@ pub static CACHE_FETCHES: Counter = Counter::new();
 pub static CACHE_PAGES: Counter = Counter::new();
 pub static CACHE_EVICTIONS: Counter = Counter::new();
 
+pub static BLK_RESETS: Counter = Counter::new();
+pub static BLK_REVIVED: Counter = Counter::new();
+pub static STORVSC_ODD_STATUS: Counter = Counter::new();
+pub static VOL_ERRORS: Counter = Counter::new();
+
+pub static PIPE_GROWN: Counter = Counter::new();
+pub static TX_BUFFERS_SPARE: Counter = Counter::new();
+pub static TX_BUFFERS_ALLOCATED: Counter = Counter::new();
+pub static TX_BUFFERS_OUT: Counter = Counter::new();
+pub static TX_BUFFERS_OUT_PEAK: Counter = Counter::new();
+pub static TX_GROW_DENIED: Counter = Counter::new();
+pub static TX_WIDENED: Counter = Counter::new();
+pub static TX_GROWN: Counter = Counter::new();
+pub static RX_GROW_DENIED: Counter = Counter::new();
+pub static RX_WIDENED: Counter = Counter::new();
+pub static RX_GROWN: Counter = Counter::new();
+pub static TX_FULL_DENIED: Counter = Counter::new();
+pub static USER_CPU_STOLEN_US: Counter = Counter::new();
+pub static USER_CPU_THROTTLES: Counter = Counter::new();
+pub static USER_CPU_THROTTLED_US: Counter = Counter::new();
+pub static USER_CPU_DISK_US: Counter = Counter::new();
+pub static USER_CPU_LENT_US: Counter = Counter::new();
+
 pub fn reset() {
     for counter in [
+        &PIPE_GROWN,
+        &TX_BUFFERS_SPARE,
+        &TX_BUFFERS_ALLOCATED,
+        &TX_BUFFERS_OUT,
+        &TX_BUFFERS_OUT_PEAK,
+        &TX_GROW_DENIED,
+        &TX_WIDENED,
+        &TX_GROWN,
+        &RX_GROW_DENIED,
+        &RX_WIDENED,
+        &RX_GROWN,
+        &TX_FULL_DENIED,
+        &USER_CPU_STOLEN_US,
+        &USER_CPU_THROTTLES,
+        &USER_CPU_THROTTLED_US,
+        &USER_CPU_DISK_US,
+        &USER_CPU_LENT_US,
+        &BLK_RESETS,
+        &BLK_REVIVED,
+        &STORVSC_ODD_STATUS,
+        &VOL_ERRORS,
         &RX_BANNED,
         &RX_FILTERED,
         &BANS_ACTIVE,

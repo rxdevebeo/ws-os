@@ -27,3 +27,42 @@ pub fn set_claimed(ports: &[u16]) {
 pub fn is_claimed(port: u16) -> bool {
     CLAIMED.lock().unwrap().contains(&port)
 }
+
+/// Политика программы — то, что видит счёт процессора.
+pub struct Policy {
+    pub name: String,
+    pub manifest: Option<()>,
+    pub control: Option<()>,
+    pub budget: Budget,
+}
+
+pub struct Budget {
+    pub cpu_percent: u32,
+}
+
+pub struct Spec {
+    pub tls: bool,
+    pub acme: bool,
+}
+
+impl Policy {
+    pub fn test(name: &str, cpu_percent: u32) -> Self {
+        Self { name: name.into(), manifest: Some(()), control: None, budget: Budget { cpu_percent } }
+    }
+
+    pub fn is_http(&self) -> bool {
+        false
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        false
+    }
+
+    pub fn spec(&self) -> Option<&Spec> {
+        None
+    }
+}
+
+pub fn known_names() -> Vec<&'static str> {
+    Vec::new()
+}

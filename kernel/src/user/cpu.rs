@@ -553,3 +553,42 @@ pub fn report(out: &mut String) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::advance;
+    use core::task::{Context, Waker};
+
+    #[test]
+    fn reading_the_disk_is_charged_to_the_program_without_the_wait() {
+        let _guard = crate::testing::setup();
+        let budget = for_policy(&crate::apps::Policy::test("reader", 10));
+        let work = |steps: u32| {
+            let mut left = steps;
+            core::future::poll_fn(move |_| {
+                advance(4_000);
+                left -= 1;
+                if left == 0 { Poll::Ready(()) } else { Poll::Pending }
+            })
+        };
+        let run = |by: Option<Arc<CpuBudget>>| {
+            let mut task = core::pin::pin!(billed(by, work(3)));
+            while task.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending() {
+                // Ждём диска: это время ничьё.
+                advance(1_000_000);
+            }
+        };
+        run(None);
+        assert_eq!(budget.used_us.load(Ordering::Relaxed), 0);
+        assert!(!budget.exhausted());
+        run(Some(budget.clone()));
+        assert_eq!(budget.used_us.load(Ordering::Relaxed), 12_000);
+        assert_eq!(crate::metrics::USER_CPU_DISK_US.get(), 12_000);
+        // Квота — 10 мс за период: чтение её исчерпало.
+        assert!(budget.exhausted());
+        let mut text = String::new();
+        report(&mut text);
+        assert!(text.contains("cpu reader: quota 10% used 12 ms") && text.contains("4000 us (disk)"), "{text}");
+    }
+}

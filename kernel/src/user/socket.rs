@@ -1141,12 +1141,9 @@ impl Socket {
         let Some(heap) = budget.charge_conn(pipe::TERMINATOR_HEAP) else {
             return Some(-ENOBUFS);
         };
-        let Some(end) = pipe::connect_terminator(port) else {
+        let Some(end) = pipe::connect_terminator(port, heap) else {
             return Some(-ECONNREFUSED);
         };
-        // У канала, а не у сокета: терминатор закроется раньше, чем входная
-        // точка прочтёт запрос.
-        end.keep(heap);
         *state = State::Pipe { end };
         Some(0)
     }

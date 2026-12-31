@@ -5,6 +5,8 @@
 //             диска на каждую;
 //   names   — имена в /db с путём почти в 4096 байт: место кончается раньше,
 //             чем куча ядра.
+// С доводом shm — только имена общей памяти SQLite (-shm) в /db: их ядро держит
+// в своей куче, пока жива программа. Таких программ запускают несколько.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -85,8 +87,8 @@ static void links(void) {
     printf("links: %d, saved %d\n", made, saved);
 }
 
-static void names(void) {
-    static char path[4096];
+// Каталог в /db с путём в 3800 байт и больше; ответ — длина пути.
+static size_t deep(char *path) {
     strcpy(path, "/db");
     size_t len = strlen(path);
     while (len < 3800) {
@@ -96,6 +98,30 @@ static void names(void) {
         path[len] = 0;
         if (mkdir(path, 0755) && errno != EEXIST) die("mkdir in /db");
     }
+    return len;
+}
+
+static void shm(void) {
+    static char path[4096];
+    size_t len = deep(path);
+    // Каталоги остальных программ — тоже до того, как куча кончится.
+    sleep(10);
+    int made = 0, why = 0;
+    for (; made < 1024 && !why; made += !why) {
+        snprintf(path + len, sizeof path - len, "/%d-shm", made);
+        int fd = open(path, O_CREAT | O_RDWR, 0644);
+        if (fd < 0) why = errno;
+        else close(fd);
+    }
+    if (why && why != ENOMEM) die("open -shm");
+    printf("shm: %d, %s\n", made, why ? "refused" : "all");
+    // Память баз забывается вместе с программой.
+    sleep(100000);
+}
+
+static void names(void) {
+    static char path[4096];
+    size_t len = deep(path);
     int made = 0;
     for (; made < 70000; made++) {
         snprintf(path + len, sizeof path - len, "/%d", made);
@@ -151,8 +177,9 @@ static void mapped(void) {
     if (made[1] + 200 < made[0]) die("munmap does not return the charge");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "shm")) shm();
     waiters();
     links();
     mapped();

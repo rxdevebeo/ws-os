@@ -7,6 +7,11 @@ use core::sync::atomic::AtomicU64;
 pub mod budget;
 #[path = "../../../kernel/src/user/copied.rs"]
 pub mod copied;
+#[path = "../../../kernel/src/user/cpu.rs"]
+pub mod cpu;
+#[allow(clippy::new_without_default)]
+#[path = "../../../kernel/src/user/pressure.rs"]
+pub mod pressure;
 #[path = "../../../kernel/src/user/denials.rs"]
 pub mod denials;
 #[path = "../../../kernel/src/user/neighbours.rs"]
@@ -52,6 +57,8 @@ pub mod poll {
         pub fn wake_all(&self) {
             self.wakes.fetch_add(1, Ordering::Relaxed);
         }
+
+        pub fn register(&self, _waker: &core::task::Waker) {}
 
         pub fn wakes(&self) -> u64 {
             self.wakes.load(Ordering::Relaxed)
