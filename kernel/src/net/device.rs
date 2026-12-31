@@ -114,10 +114,15 @@ struct State {
     /// быстрее обработки не держит исполнитель, таймеры и SSH под одним
     /// опросом. Остаток ждёт в кольце; `has_input` зовёт опрос снова.
     budget: u32,
+    /// Сколько из них — кадров петли.
+    loop_budget: u32,
 }
 
 /// Кадров за один вызов `iface.poll`.
 const RX_BUDGET: u32 = 64;
+/// Из них кадров петли, не больше: они идут первыми, и программы, занятые
+/// друг другом, не оставили бы карте ничего.
+const LOOP_BUDGET: u32 = RX_BUDGET / 4 * 3;
 
 /// Кадр на свой MAC `mac` — в очередь петли. `true`, если кадр забран.
 fn loop_back(mac: &[u8; 6], looped: &mut LoopQueue, frame: &[u8]) -> bool {
@@ -246,6 +251,7 @@ impl NetDevice {
             max_frame,
             looped: LoopQueue::default(),
             budget: RX_BUDGET,
+            loop_budget: LOOP_BUDGET,
             rx: (0..rx_count).map(|_| Some(buffer())).collect(),
             tx: alloc::vec![0u8; QUEUE_SIZE * tx_cell].into_boxed_slice(),
             tx_cell,
@@ -276,7 +282,8 @@ impl NetDevice {
 
     /// Новый опрос интерфейса: бюджет кадров полный.
     pub fn begin_poll(&self) {
-        self.state.borrow_mut().budget = RX_BUDGET;
+        let mut s = self.state.borrow_mut();
+        (s.budget, s.loop_budget) = (RX_BUDGET, LOOP_BUDGET);
     }
 
     /// Опрос принял столько кадров, сколько можно за раз, — считая и те, что
@@ -400,8 +407,11 @@ impl Device for NetDevice {
         // Кадр — одна единица бюджета (С11): петля здесь, устройство — в
         // цикле ниже (там же отброшенные фильтром). Раньше кадр устройства
         // списывал две, и за опрос принималось 32 кадра, а не 64.
-        if let Some(frame) = state.looped.pop() {
+        if state.loop_budget > 0
+            && let Some(frame) = state.looped.pop()
+        {
             state.budget -= 1;
+            state.loop_budget -= 1;
             return Some((
                 NetRxToken {
                     state: &self.state,

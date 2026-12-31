@@ -817,16 +817,20 @@ impl Interface {
                 )
             {
                 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-                sockets.mark_due(handle);
+                sockets.park(handle, self.inner.now + Duration::from_millis(1));
                 continue;
             }
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
-                // WSOS: waiting for the neighbor — try again on the next egress.
+                // WSOS: waiting for the neighbor — try again on the next egress:
+                // its answer is a frame, and an egress follows every frame.
                 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-                sockets.mark_due(handle);
+                {
+                    let until = item.meta.silent_until().unwrap_or(self.inner.now);
+                    sockets.park(handle, until);
+                }
                 continue;
             }
 

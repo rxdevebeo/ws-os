@@ -14,7 +14,7 @@
 //! Ответы забирает исполнитель ([`poll`]) по прерыванию шины или тику; любой
 //! ждущий забирает ответы для всех.
 
-use super::{Device, Found, ON_THE_SPOT_US, Op, SLOW_US};
+use super::{Device, Found, ON_THE_SPOT_US, Op, Pauses, SLOW_US};
 use crate::sync::IrqMutex;
 use crate::{metrics, time, vmbus};
 use alloc::vec::Vec;
@@ -71,6 +71,7 @@ struct Controller {
     next_id: u64,
     /// Канал отозван или кольцо испорчено: диски контроллера пропали.
     dead: bool,
+    pauses: Pauses,
     waiters: Vec<Waker>,
 }
 
@@ -173,9 +174,10 @@ impl Controller {
             return;
         }
         let now = time::uptime_us();
+        self.pauses.look(now);
         for index in 0..self.slots.len() {
             let slot = &mut self.slots[index];
-            let waited = now.saturating_sub(slot.since);
+            let waited = self.pauses.waited(now, slot.since);
             let expired = slot.limit.is_some_and(|limit| waited > limit);
             let waits = matches!(slot.state, State::InFlight | State::Abandoned);
             if waits && waited > SLOW_US && !slot.slow {
@@ -771,7 +773,7 @@ pub fn disks() -> Vec<Found> {
             }
         };
         let mut controller =
-            Controller { channel, slots: Vec::new(), next_id: 1, dead: false, waiters: Vec::new() };
+            Controller { channel, slots: Vec::new(), next_id: 1, dead: false, pauses: Pauses::default(), waiters: Vec::new() };
         if !controller.add_slot() {
             log!("storvsc", "ERROR: no memory for a controller");
             continue;

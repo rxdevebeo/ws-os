@@ -72,6 +72,12 @@ pub struct SocketSet<'a> {
     /// application or by an incoming segment (`egress_at` is `None`).
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     egress_due: alloc::vec::Vec<SocketHandle>,
+    /// WSOS: TCP sockets that cannot send yet ([`Self::park`]), and when the
+    /// first of them wants the next egress.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    egress_parked: alloc::vec::Vec<SocketHandle>,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    parked_until: Option<crate::time::Instant>,
     /// WSOS: TCP sockets with a timer (`egress_at` in the future), earliest
     /// first. Entries whose `egress_at` changed since are stale and skipped.
     /// With both, egress visits only sockets that may have something to send,
@@ -97,6 +103,10 @@ impl<'a> SocketSet<'a> {
             non_tcp: alloc::vec::Vec::new(),
             #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
             egress_due: alloc::vec::Vec::new(),
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            egress_parked: alloc::vec::Vec::new(),
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            parked_until: None,
             #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
             egress_timed: alloc::collections::BinaryHeap::new(),
         }
@@ -454,6 +464,23 @@ impl<'a> SocketSet<'a> {
         }
     }
 
+    /// WSOS: this TCP socket has something to send and cannot: the neighbor has
+    /// not answered, or another interface carries it. Every egress looks at it,
+    /// as after [`Self::mark_due`], but on its account alone the next one is
+    /// needed only at `at`: otherwise the caller would poll without a pause.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn park(&mut self, handle: SocketHandle, at: crate::time::Instant) {
+        if let Some(item) = self.item_mut(handle)
+            && matches!(item.socket, Socket::Tcp(_))
+            && !item.meta.parked
+        {
+            item.meta.egress_at = None;
+            item.meta.parked = true;
+            self.egress_parked.push(handle);
+            self.parked_until = Some(self.parked_until.map_or(at, |t| t.min(at)));
+        }
+    }
+
     /// WSOS: the device had no room for these: they go first on the next
     /// egress, before the ones that have just sent and want more. Otherwise
     /// the sockets at the head of the queue would take the room every time.
@@ -527,6 +554,17 @@ impl<'a> SocketSet<'a> {
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     pub(crate) fn egress_order(&mut self, now: crate::time::Instant) -> alloc::vec::Vec<SocketHandle> {
         let mut order = self.non_tcp.clone();
+        // The parked ones first: they have waited longer. One that was touched
+        // meanwhile is in both queues and comes from the other.
+        self.parked_until = None;
+        for handle in core::mem::take(&mut self.egress_parked) {
+            if let Some(item) = self.item_mut(handle)
+                && core::mem::take(&mut item.meta.parked)
+                && !item.meta.due
+            {
+                order.push(handle);
+            }
+        }
         let due = core::mem::take(&mut self.egress_due);
         for handle in due {
             if let Some(item) = self.item_mut(handle) {
@@ -574,7 +612,8 @@ impl<'a> SocketSet<'a> {
         if !self.egress_due.is_empty() {
             return Some(crate::time::Instant::from_micros_const(0));
         }
-        self.egress_timed.peek().map(|&core::cmp::Reverse((t, _))| t)
+        let timed = self.egress_timed.peek().map(|&core::cmp::Reverse((t, _))| t);
+        timed.into_iter().chain(self.parked_until).min()
     }
 
     /// Iterate every socket in this set.
@@ -706,6 +745,27 @@ mod test {
         set.schedule_egress(a, Some(Instant::from_millis(150_000)));
         assert_eq!(set.egress_order(Instant::from_millis(150_000)), vec![a]);
         assert!(set.egress_order(Instant::from_millis(300_000)).is_empty());
+    }
+
+    // A socket that waits for its neighbor is looked at on every egress, but
+    // does not ask for one before its time.
+    #[test]
+    fn parked_sockets_do_not_hurry_the_next_egress() {
+        let mut set = SocketSet::new(vec![]);
+        let (a, b) = (set.add(tcp_socket()), set.add(tcp_socket()));
+        assert_eq!(set.egress_order(Instant::from_millis(0)), vec![a, b]);
+        assert_eq!(set.next_egress(), None);
+        set.park(b, Instant::from_millis(1000));
+        set.park(a, Instant::from_millis(500));
+        assert_eq!(set.next_egress(), Some(Instant::from_millis(500)));
+        assert_eq!(set.egress_order(Instant::from_millis(1)), vec![b, a]);
+        assert_eq!(set.next_egress(), None);
+        // One that something new has happened to does ask, and is visited once.
+        set.park(a, Instant::from_millis(500));
+        set.park(b, Instant::from_millis(500));
+        set.mark_due(b);
+        assert_eq!(set.next_egress(), Some(Instant::from_millis(0)));
+        assert_eq!(set.egress_order(Instant::from_millis(2)), vec![a, b]);
     }
 
     // Timers that keep moving earlier leave stale entries: the heap is

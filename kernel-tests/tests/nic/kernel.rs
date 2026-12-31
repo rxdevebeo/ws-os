@@ -257,6 +257,11 @@ pub mod memory {
         })
     }
 
+    /// Всего и свободно, байт.
+    pub fn usage() -> (u64, u64) {
+        (RAM_BYTES, RAM_BYTES)
+    }
+
     pub fn alloc_frame() -> Option<u64> {
         alloc_frames(1)
     }

@@ -473,6 +473,11 @@ impl VirtioNic {
             // очереди уже снят. Пустой кадр адаптер отбросит.
             Ok(_) | Err(Error::IoError) => {
                 metrics::RX_BAD_LENGTH.inc();
+                // Число частей такого кадра неизвестно: остальные его буферы
+                // сошли бы за отдельные кадры.
+                if self.raw.receive_merged() {
+                    self.fault("a completion of a wrong length");
+                }
                 (0, 0)
             }
             Err(_) => {

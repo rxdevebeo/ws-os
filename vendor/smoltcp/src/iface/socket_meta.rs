@@ -46,6 +46,8 @@ pub(crate) struct Meta {
     pub(crate) egress_at: Option<crate::time::Instant>,
     /// WSOS: the socket is in the set's egress queue (`SocketSet::egress_due`).
     pub(crate) due: bool,
+    /// WSOS: the socket is in `SocketSet::egress_parked`.
+    pub(crate) parked: bool,
     /// WSOS: time of this socket's live entry in `SocketSet::egress_timed`
     /// (the earliest one pushed and not yet popped). A later timer is not
     /// pushed while it is there: every segment reschedules the socket, and
@@ -115,6 +117,15 @@ impl Meta {
                     false
                 }
             }
+        }
+    }
+
+    /// WSOS: when the socket may ask for its neighbor again.
+    #[allow(unused)]
+    pub(crate) fn silent_until(&self) -> Option<Instant> {
+        match self.neighbor_state {
+            NeighborState::Active => None,
+            NeighborState::Waiting { silent_until, .. } => Some(silent_until),
         }
     }
 
