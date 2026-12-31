@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -463,8 +465,21 @@ static void pipes(void) {
     RULE(sendfile(pair[0], in, NULL, 4) == 0);
     off_t end = 1;
     RULE(sendfile(pair[0], in, &end, 4) == 0);
+    // A side that is closed for writing never gets room.
+    signal(SIGPIPE, SIG_IGN);
+    RULE(shutdown(pair[0], SHUT_WR) == 0);
+    RULE(lseek(in, 0, SEEK_SET) == 0);
+    FAILS(sendfile(pair[0], in, NULL, 1), EPIPE);
     close(pair[0]), close(pair[1]), close(in);
     unlink("one");
+    // A pipe is not a socket.
+    struct sockaddr_storage name;
+    socklen_t size = sizeof name;
+    for (int i = 0; i < 2; i++) {
+        FAILS(send(p[1], got, 1, 0), ENOTSOCK);
+        FAILS(recv(p[0], got, 1, 0), ENOTSOCK);
+        FAILS(getsockname(p[0], (void *)&name, &size), ENOTSOCK);
+    }
     // A buffer that ends in the middle: what it cannot take stays.
     char *map = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     munmap(map + 4096, 4096);
@@ -478,6 +493,20 @@ static void pipes(void) {
         memset(got, 0, sizeof got);
         if (n < 0) n = 0;
         RULE(read(from, got, 8) == 4 - n && !strcmp(got, "ABCD" + n));
+    }
+    // The same for the calls that read into parts and for a peek.
+    for (int i = 0; i < 4; i++) {
+        struct iovec parts[2] = {{map + 4092, 2}, {map + 4094, 4}};
+        struct msghdr m = {.msg_iov = parts, .msg_iovlen = 2};
+        int from = i ? pair[0] : p[0], to = i ? pair[1] : p[1];
+        RULE(write(to, "ABCDEF", 6) == 6);
+        if (i > 1) RULE(recv(from, got, 6, MSG_PEEK) == 6);
+        ssize_t n = i == 3 ? recv(from, map + 4094, 6, 0) : i == 2 ? recvmsg(from, &m, 0) : readv(from, parts, 2);
+        int why = errno;
+        RULE(n == 2 || n == 4 || (n == -1 && why == EFAULT));
+        memset(got, 0, sizeof got);
+        if (n < 0) n = 0;
+        RULE(read(from, got, 8) == 6 - n && !strcmp(got, "ABCDEF" + n));
     }
     munmap(map, 4096);
     close(pair[0]), close(pair[1]);
@@ -494,6 +523,14 @@ static void pipes(void) {
     if (n == 0) {
         n = splice(udp, NULL, p[1], NULL, 4, SPLICE_F_NONBLOCK);
         RULE(n == 4 && read(p[0], got, 8) == 4 && !memcmp(got, "DATA", 4));
+        // No room for the whole of it: it waits.
+        while (write(p[1], page, sizeof page) > 0) {}
+        RULE(read(p[0], page, sizeof page) == sizeof page && write(p[1], page, 4094) == 4094);
+        RULE(sendto(udp, "DATA", 4, 0, (void *)&to, sizeof to) == 4 && poll(&ready, 1, 2000) == 1);
+        FAILS(splice(udp, NULL, p[1], NULL, 4, SPLICE_F_NONBLOCK), EAGAIN);
+        while (read(p[0], page, sizeof page) > 0) {}
+        RULE(splice(udp, NULL, p[1], NULL, 4, SPLICE_F_NONBLOCK) == 4);
+        RULE(read(p[0], got, 8) == 4 && !memcmp(got, "DATA", 4));
     } else {
         RULE(n == -1 && why == EINVAL); // Linux before 6.5
     }
