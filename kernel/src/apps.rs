@@ -2371,7 +2371,7 @@ pub async fn run_sql(
     if let Some(name) = crate::vault::awaited(p).first() {
         return not(alloc::format!("no value of its secret: ssh HOST secret set {} {name} < FILE", p.name));
     }
-    if let Some(name) = p.after.iter().find(|a| !ready(m, a)) {
+    if let Some(name) = p.after.iter().find(|a| !ready(m, a, generation)) {
         return not(alloc::format!("{name} is not ready (see ps)"));
     }
     let (input, stdin) = pipe::pair(SQL_MAX_QUERY, None);
@@ -2493,15 +2493,28 @@ const SECRETS: &str = "secrets ";
 
 /// Готовность программы для `after`: все её экземпляры слушают свои порты.
 /// Программы в карантине не ждут: соседи должны запуститься и без неё.
-fn ready(m: &Manifest, name: &str) -> bool {
+/// При подмене на ходу рядом ещё работает прежнее поколение: его экземпляры не
+/// в счёт, иначе программа начала бы раньше, чем у соседа прошла миграция.
+fn ready(m: &Manifest, name: &str, generation: u32) -> bool {
     if crate::quarantine::on(name) {
         return true;
     }
     let Some(p) = m.programs.iter().find(|p| p.process.name == name) else {
         return true;
     };
-    instances_of(p).iter().all(|(pname, _)| {
-        user::find_process(pname).is_some_and(|proc| {
+    // Терминатор TLS и программы, которых подмена не касается, остаются от
+    // прежнего поколения.
+    let stays = generation == live()
+        || p.tls
+        || get().is_some_and(|now| now.kept_programs(m).iter().any(|k| k == name));
+    let process = |pname: &str| {
+        let own = user::find_process_in(pname, generation);
+        own.or_else(|| user::find_process(pname).filter(|_| stays))
+    };
+    // Остальные экземпляры ждут, пока прежнее поколение освободит память.
+    let wanted = if waits_for_memory(generation) { 1 } else { usize::MAX };
+    instances_of(p).iter().take(wanted).all(|(pname, _)| {
+        process(pname).is_some_and(|proc| {
             // Без внешнего порта готовность не отмечается: свои порты.
             if p.port.is_none() && !p.tls {
                 p.listen.iter().all(|&port| user::socket::listening(port))
@@ -2525,7 +2538,7 @@ async fn wait_after(
             .after
             .iter()
             .map(String::as_str)
-            .filter(|a| !ready(m, a))
+            .filter(|a| !ready(m, a, generation))
             .collect()
     };
     let mut left = missing();

@@ -2590,6 +2590,10 @@ pub async fn rollback() -> Result<String, Refusal> {
         })?;
         _sealed = Some(crate::vaultkey::prepare(kernel).await?);
     }
+    // Границы на томе могли пропасть: сравнивать прежний выпуск не с чем.
+    if let Some(why) = crate::volume::lost_refusal() {
+        return Err(Code::Failed.with(alloc::format!("{why}: no rollback")));
+    }
     let turn = CHANGE.lock().await;
     if target() != before {
         return Err(Code::Busy.with("the release disk changed meanwhile: try again"));

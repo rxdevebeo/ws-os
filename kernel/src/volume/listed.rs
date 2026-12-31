@@ -29,8 +29,11 @@ const PENDING: &str = "pending";
 /// Начало строки с хешем файла.
 const MARK: &str = "mark ";
 
-/// Файлы, без которых программы запускать нельзя: они только запрещают.
-const PROGRAMS: [&str; 5] = ["release-revoked", "epoch", "os-epoch", "format", "quarantine"];
+/// Файлы, без которых программы запускать нельзя: они только запрещают. Запись о
+/// снимке миграции — тоже: без неё прежний код начал бы работать с данными,
+/// которые брошенная миграция уже изменила.
+const PROGRAMS: [&str; 6] =
+    ["release-revoked", "epoch", "os-epoch", "format", "quarantine", "migrate"];
 /// Без этих нельзя решать, кого пускать на консоль.
 const LOGIN: [&str; 2] = ["keys", "ssh-first"];
 
@@ -269,10 +272,10 @@ mod tests {
 
     #[test]
     fn a_written_file_cannot_disappear() {
-        let l = listed(&["keys", "ssh-first", "release-revoked", "tls"], "");
+        let l = listed(&["keys", "ssh-first", "release-revoked", "migrate", "tls"], "");
         assert_eq!(lost(Some(&l), |_| true, "", true), Lost::default());
         let got = lost(Some(&l), |_| false, "", false);
-        assert_eq!(got.programs, ["release-revoked"]);
+        assert_eq!(got.programs, ["release-revoked", "migrate"]);
         assert_eq!(got.login, ["keys", "ssh-first"]);
         // Не записанного файла не ждут.
         assert_eq!(lost(Some(&listed(&[], "")), |_| false, "", true), Lost::default());

@@ -95,6 +95,13 @@ if ("$1" === "bad") { console.log("migration failed"); process.exit(3); }
 if ("$1" === "slow") await new Promise((r) => setTimeout(r, 8000));
 appendFileSync("/data/migrations", "$1\n");
 EOF
+    # near ждёт app (after): пишет, что уже есть в томе к её запуску.
+    cat >"$d/near.js" <<EOF
+import { readFileSync } from "fs";
+const seen = readFileSync("/data/migrations", "utf8").trim().split("\\n").join(",");
+console.log("near $1 sees " + seen);
+setInterval(() => {}, 1 << 30);
+EOF
     echo "$d"
 }
 manifest() { # manifest ФАЙЛ [ЛИШНЕЕ]
@@ -118,6 +125,13 @@ ${2:-}
 command = ["/bin/bun", "/app/migrate.js"]
 profile = "bun"
 before = "app"
+
+[program.near]
+command = ["/bin/bun", "/app/near.js"]
+profile = "bun"
+after = ["app"]
+data = "app"
+data_read_only = true
 EOF
 }
 manifest "$work/m.toml"
@@ -232,6 +246,9 @@ log_has "app.*generation 0 stopped with code" || fail "старые экземп
 echo "ok   deploy --live под нагрузкой: ${res#RESULT }"
 [[ $(get /cached) == v2 ]] || fail "кэш входной точки отдал ответ прежней версии: $(get /cached || true)"
 echo "ok   кэш входной точки после подмены — ответы новой версии"
+# Прежний app слушает всё это время, но ждали нового: с его миграцией.
+wait_log "near v2 sees .*v2" $((30 * slow)) || fail "near v2 не дождалась нового app: $(grep -a 'near v2 sees' "$log")"
+echo "ok   after при подмене ждёт новое поколение соседа, а не прежнее"
 echo "ok   том общий, before в новом поколении: $shared; $(grep -ao 'generation 0 stopped in [0-9]* ms' "$log")"
 
 # Проба выпуска — режим «только в лог» (FAILURES П7): вызов вне профиля
