@@ -29,9 +29,10 @@ pub fn code_only(running: Option<&[u8]>, new: &Manifest) -> Result<(), String> {
 
 /// Настройки самой машины: вход, сеть, шифрование, журнал. Манифест приложения
 /// о них не знает.
-const MACHINE: [&str; 21] = [
+const MACHINE: [&str; 24] = [
     "volume",
     "audit",
+    "ssh_port",
     "ssh_allow",
     "ssh_keys",
     "http_allow",
@@ -39,6 +40,8 @@ const MACHINE: [&str; 21] = [
     "tpm",
     "encrypt",
     "release_target",
+    "release_epoch",
+    "tls_port",
     "ntp",
     "ipv4_address",
     "ipv4_gateway",
@@ -56,24 +59,33 @@ const MACHINE: [&str; 21] = [
 /// Строки настроек машины ([`MACHINE`] и частные сети), которые в работающем
 /// манифесте есть, а в новом не названы вовсе: манифест заменяется целиком, и
 /// первая выкатка приложения молча снимала бы то, с чем машину установили.
-/// Настройка, заданная иначе, — не потеря. `None` — работающий не разобрать.
+/// Настройка, заданная иначе, — не потеря. У частной сети, которая осталась,
+/// сравниваются её ключи. `None` — работающий не разобрать.
 pub fn lost_settings(running: &str, new: &str) -> Option<Vec<String>> {
     let (old, new) = (toml::parse(running).ok()?, toml::parse(new).ok()?);
     let text = |line: usize| running.lines().nth(line - 1).unwrap_or("").trim().into();
     let mut out = Vec::new();
     let named = |key: &str| new[0].entries.iter().any(|e| e.key == key);
     for e in &old[0].entries {
-        let on = |key| matches!(key, "dhcp" | "slaac");
         // Значение, которое и так по умолчанию, не теряется.
-        let usual = e.value == toml::Value::Bool(on(&e.key));
+        let usual = e.value
+            == match e.key.as_str() {
+                "ssh_port" => toml::Value::Int(22),
+                "tls_port" => toml::Value::Int(443),
+                key => toml::Value::Bool(matches!(key, "dhcp" | "slaac")),
+            };
         if MACHINE.contains(&e.key.as_str()) && !named(&e.key) && !usual {
             out.push(text(e.line));
         }
     }
-    let networks = old.iter().filter(|s| s.kind == "network");
-    for s in networks.filter(|s| !new.iter().any(|n| n.kind == s.kind && n.name == s.name)) {
-        out.push(text(s.line));
-        out.extend(s.entries.iter().map(|e| text(e.line)));
+    for s in old.iter().filter(|s| s.kind == "network") {
+        let same = new.iter().find(|n| n.kind == s.kind && n.name == s.name);
+        let kept = |key: &str| same.is_some_and(|n| n.entries.iter().any(|e| e.key == key));
+        let lost: Vec<String> = s.entries.iter().filter(|e| !kept(&e.key)).map(|e| text(e.line)).collect();
+        if same.is_none() || !lost.is_empty() {
+            out.push(text(s.line));
+            out.extend(lost);
+        }
     }
     Some(out)
 }
@@ -283,6 +295,9 @@ fn show(v: u32) -> String {
 /// Возврат — тот же процесс без прав: с ним сравнивать дальше.
 fn new_process(n: &Process, out: &mut Vec<String>) -> Process {
     out.push(format!("+ profile {}: {}", n.name, n.profile.name));
+    if jit(n) {
+        out.push(jit_line(n));
+    }
     // Заданные лимиты: умолчания говорили бы об одном и том же у каждой.
     // Кучу фоновой программе выбирает разбор, а не манифест.
     let usual = crate::Budget { kernel_heap_kib: n.budget.kernel_heap_kib, ..crate::Budget::DEFAULT };
@@ -611,23 +626,38 @@ fn process_diff(o: &Process, n: &Process, out: &mut Vec<String>) {
             "{sign} machine_stats {name}: counters, journal and bans of the machine"
         ));
     }
-    let jit = o.profile.name == n.profile.name && o.profile.exec != n.profile.exec;
-    if jit {
-        let (sign, what) = if n.profile.exec { ('+', "can") } else { ('-', "cannot") };
-        out.push(format!("{sign} jit {name}: it {what} make executable memory"));
-    }
     if o.noexec != n.noexec {
         let (sign, what) = if n.noexec { ('-', "cannot") } else { ('+', "can") };
         out.push(format!(
             "{sign} exec {name}: files it writes {what} run as code"
         ));
     }
-    if o.profile != n.profile && !jit {
+    let renamed = o.profile.name != n.profile.name;
+    if renamed {
         out.push(format!(
             "~ profile {name}: {} -> {}",
             o.profile.name, n.profile.name
         ));
     }
+    // У сред со своим JIT это право даёт имя профиля; снятый ключ при новом
+    // профиле ничего о новом не говорит.
+    if jit(o) != jit(n) && (jit(n) || !renamed) {
+        out.push(jit_line(n));
+    }
+    if o.profile.file_locks != n.profile.file_locks {
+        let (sign, what) = if n.profile.file_locks { ('+', "can") } else { ('-', "cannot") };
+        out.push(format!("{sign} file_locks {name}: it {what} lock files"));
+    }
+}
+
+/// Программа с ключом `jit`: у других профилей его не бывает.
+fn jit(p: &Process) -> bool {
+    p.profile.name == "python" && p.profile.exec
+}
+
+fn jit_line(p: &Process) -> String {
+    let (sign, what) = if jit(p) { ('+', "can") } else { ('-', "cannot") };
+    format!("{sign} jit {}: it {what} make executable memory", p.name)
 }
 
 fn program_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
