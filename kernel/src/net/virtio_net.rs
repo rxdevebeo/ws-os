@@ -8,9 +8,9 @@ use crate::virtio::KernelHal;
 use crate::virtio::pci::{self, VirtioPci};
 use crate::{metrics, time};
 use alloc::collections::VecDeque;
-use core::sync::atomic::{Ordering, fence};
 use virtio_drivers::Error;
 use virtio_drivers::device::net::{MTU_RANGE, VirtIONetRaw};
+use virtio_drivers::queue::device_fence;
 use virtio_drivers::transport::Transport;
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 
@@ -586,7 +586,7 @@ impl VirtioNic {
         if self.wakes() {
             self.raw.set_interrupts(true, tx);
             // Просьба видна устройству раньше, чем проверка очередей здесь.
-            fence(Ordering::SeqCst);
+            device_fence();
         }
     }
 

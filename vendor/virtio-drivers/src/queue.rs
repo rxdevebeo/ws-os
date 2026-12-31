@@ -26,6 +26,22 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU16, Ordering, fence};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
+/// WSOS: a full barrier between a write that the device reads and a read of what the device writes.
+///
+/// `fence(SeqCst)` may become `lock or`. QEMU without KVM runs it on a machine with one CPU as a
+/// plain read and write, without a barrier, although the device works in another thread: a
+/// notification got lost and the queue stood still. `mfence` stays a barrier there.
+#[inline(always)]
+pub fn device_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `mfence` only orders memory accesses; every x86-64 CPU has it.
+    unsafe {
+        core::arch::asm!("mfence", options(nostack, preserves_flags))
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    fence(Ordering::SeqCst);
+}
+
 /// The mechanism for bulk data transport on virtio devices.
 ///
 /// Each device can have zero or more virtqueues.
@@ -302,8 +318,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
 
         // Write barrier so that device sees changes to descriptor table and available ring before
-        // change to available index.
-        fence(Ordering::SeqCst);
+        // change to available index. WSOS: `Release`, only the order of writes matters here.
+        fence(Ordering::Release);
 
         // increase head of avail ring
         self.avail_idx = self.avail_idx.wrapping_add(1);
@@ -476,7 +492,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     pub fn should_notify(&mut self) -> bool {
         // The available index must be visible to the device before its suppression state is read:
         // otherwise both sides may miss each other's update.
-        fence(Ordering::SeqCst);
+        device_fence();
         let old = core::mem::replace(&mut self.checked_idx, self.avail_idx);
         if self.event_idx {
             let avail_event = self.avail_event().load(Ordering::Acquire);

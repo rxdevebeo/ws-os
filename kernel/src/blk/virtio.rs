@@ -10,9 +10,9 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
-use virtio_drivers::queue::VirtQueue;
+use virtio_drivers::queue::{VirtQueue, device_fence};
 use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, Transport};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
@@ -295,7 +295,7 @@ impl Queue {
             self.armed = true;
             self.queue.set_dev_notify(true);
             // Просьба видна устройству раньше, чем проверка кольца здесь.
-            fence(Ordering::SeqCst);
+            device_fence();
         }
         self.queue.peek_used().is_none()
     }
