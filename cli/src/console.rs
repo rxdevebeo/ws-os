@@ -664,9 +664,9 @@ pub fn rights(console: &Console, new: &wsos_manifest::Manifest) -> Option<Vec<St
 /// Наибольшая таблица сравнения правил ([`wsos_manifest::configs::diff`]).
 const DIFF_CELLS: usize = 4 << 20;
 
-/// Что выпуск меняет в файлах шлюза `wsos-out` против работающего на сервере:
+/// Что выпуск меняет в файлах программ WS-OS против работающего на сервере:
 /// строки в духе [`rights`], у правил — с самой разницей. `read` — файл шлюза
-/// на сервере. Смена самой программы шлюза — не права: только в `notes`.
+/// на сервере. Смена самой программы — не права: только в `notes`.
 fn gateway_changes(
     m: &wsos_manifest::Manifest,
     old: &[(String, [u8; 32])],
@@ -679,9 +679,13 @@ fn gateway_changes(
     let (mut lines, mut notes) = (Vec::new(), Vec::new());
     for path in gateway::changed(old, &sums) {
         let now = new.iter().find(|(p, _)| p == path).and_then(|(_, d)| *d);
+        // Прежнее ядро называет только файлы `wsos-out`.
+        if gateway::is_program(path) && !old.iter().any(|(p, _)| p == path) {
+            continue;
+        }
         if !rules.contains(&path) {
-            let line = format!("~ {path}: a file of {} changes", gateway::BINARY);
-            if path.ends_with(gateway::BINARY) { notes.push(line) } else { lines.push(line) }
+            let line = format!("~ {path}: a file of the WS-OS programs changes");
+            if gateway::is_program(path) { notes.push(line) } else { lines.push(line) }
             continue;
         }
         let mut line = format!("~ {path}: the rules of {} change", gateway::BINARY);
@@ -719,7 +723,7 @@ pub fn gateway_diff(
     }
     let old = console.output(&["release", "gateway"]).ok();
     let Some(mut old) = old.and_then(|t| wsos_manifest::configs::parse_section(t.as_bytes())) else {
-        note!("the server does not show the rules of its wsos-out (an older kernel or no answer): not compared");
+        note!("the server does not show the files of its WS-OS programs (an older kernel or no answer): not compared");
         return Vec::new();
     };
     old.retain(|(p, _)| whole || files.iter().any(|(f, _)| f == p));
@@ -1283,7 +1287,7 @@ mod tests {
         assert!(lines[0].contains("-b = 2") && lines[0].contains("+b = 3?[2J"), "{lines:?}");
         assert!(of(&files("elf", None, "ca")).0[0].ends_with("(removed)"));
         // Корни доверия — тоже права, новая сборка шлюза — нет.
-        assert_eq!(of(&files("elf", Some("a = 1\nb = 2\n"), "x")).0, ["~ /app/ca.pem: a file of wsos-out changes"]);
+        assert_eq!(of(&files("elf", Some("a = 1\nb = 2\n"), "x")).0, ["~ /app/ca.pem: a file of the WS-OS programs changes"]);
         let (lines, notes) = of(&files("new", Some("a = 1\nb = 2\n"), "ca"));
         assert!(lines.is_empty() && notes.len() == 1);
     }

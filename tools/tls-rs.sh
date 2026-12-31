@@ -15,6 +15,11 @@ offline=--offline
 # несобравшийся код — нет.
 [[ -z $offline ]] || cargo metadata -q --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu \
     --manifest-path userland/tls-rs/Cargo.toml >/dev/null || { echo "нет зависимостей tls-rs в кэше cargo (TLS_RS_ONLINE=1)" >&2; exit 3; }
-RUSTFLAGS="-C target-feature=+crt-static" cargo build -q $offline --release \
+# Те же исходники дают те же байты в любой папке (tools/test-tls-same.sh): файл
+# wsos-out сверяет сервер, и выпуск из CI не должен отличаться от собранного дома.
+flags=(-Ctarget-feature=+crt-static "--remap-path-prefix=$PWD=/ws-os"
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    "--remap-path-prefix=$(rustc --print sysroot)=/rust")
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}") RUSTC_WRAPPER=$PWD/tools/rustc-same.sh cargo build -q $offline --release \
     --manifest-path userland/tls-rs/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir "$target" >&2
 echo "$target/x86_64-unknown-linux-gnu/release/wsos-tls"
