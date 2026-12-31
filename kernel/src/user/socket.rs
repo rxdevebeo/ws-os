@@ -1144,8 +1144,10 @@ impl Socket {
         let Some(end) = pipe::connect_terminator(port) else {
             return Some(-ECONNREFUSED);
         };
+        // У канала, а не у сокета: терминатор закроется раньше, чем входная
+        // точка прочтёт запрос.
+        end.keep(heap);
         *state = State::Pipe { end };
-        *self.heap.lock() = Some(heap);
         Some(0)
     }
 
