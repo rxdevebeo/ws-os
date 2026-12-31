@@ -22,6 +22,8 @@ use crate::wire::{HardwareAddress, IpAddress};
 pub struct Neighbor {
     hardware_addr: HardwareAddress,
     expires_at: Instant,
+    /// WSOS: we asked for it, and did not only hear a question from it.
+    asked: bool,
 }
 
 /// An answer to a neighbor cache lookup.
@@ -104,6 +106,7 @@ impl Cache {
         if let Some(Neighbor {
             expires_at,
             hardware_addr,
+            ..
         }) = self.storage.get_mut(&protocol_addr)
             && source_hardware_addr == *hardware_addr
         {
@@ -124,6 +127,42 @@ impl Cache {
         self.fill_with_expiration(protocol_addr, hardware_addr, expires_at);
     }
 
+    /// WSOS: an address learned from a question of the neighbor itself. A stranger
+    /// on the link asks from as many addresses as it likes: a new entry takes
+    /// only the place of an expired or another unasked one, and the gateway
+    /// stays. Who is left out is asked for when there is something to send.
+    pub fn fill_unasked(
+        &mut self,
+        protocol_addr: IpAddress,
+        hardware_addr: HardwareAddress,
+        timestamp: Instant,
+    ) {
+        if self.expects(&protocol_addr) {
+            let asked = self.storage.get(&protocol_addr).is_none_or(|n| n.asked);
+            self.fill(protocol_addr, hardware_addr, timestamp);
+            if let Some(n) = self.storage.get_mut(&protocol_addr) {
+                n.asked = asked;
+            }
+            return;
+        }
+        if self.storage.len() == self.storage.capacity() {
+            let spare = self
+                .storage
+                .iter()
+                .filter(|(_, n)| !n.asked || n.expires_at <= timestamp)
+                .min_by_key(|(_, n)| n.expires_at)
+                .map(|(addr, _)| *addr);
+            let Some(spare) = spare else { return };
+            self.storage.remove(&spare);
+        }
+        let neighbor = Neighbor {
+            expires_at: timestamp + Self::ENTRY_LIFETIME,
+            hardware_addr,
+            asked: false,
+        };
+        let _ = self.storage.insert(protocol_addr, neighbor);
+    }
+
     pub fn fill_with_expiration(
         &mut self,
         protocol_addr: IpAddress,
@@ -136,6 +175,7 @@ impl Cache {
         let neighbor = Neighbor {
             expires_at,
             hardware_addr,
+            asked: true,
         };
         match self.storage.insert(protocol_addr, neighbor) {
             Ok(Some(old_neighbor)) => {
@@ -156,7 +196,7 @@ impl Cache {
                 let old_protocol_addr = *self
                     .storage
                     .iter()
-                    .min_by_key(|(_, neighbor)| neighbor.expires_at)
+                    .min_by_key(|(_, neighbor)| (neighbor.asked, neighbor.expires_at))
                     .expect("empty neighbor cache storage")
                     .0;
 
@@ -199,6 +239,7 @@ impl Cache {
         if let Some(&Neighbor {
             expires_at,
             hardware_addr,
+            ..
         }) = self.storage.get(protocol_addr)
             && timestamp < expires_at
         {
@@ -410,6 +451,42 @@ mod test {
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(2000)),
             Answer::NotFound
         );
+    }
+
+    /// WSOS: questions from any number of addresses do not push out the gateway.
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn test_questions_do_not_evict_the_gateway() {
+        let addr = |n: usize| IpAddress::v4(10, 1, (n >> 8) as u8, n as u8);
+        let at = Instant::from_secs;
+        let mut cache = Cache::new();
+        cache.fill(addr(0), HADDR_A, at(0));
+        for n in 1..=3 * IFACE_NEIGHBOR_CACHE_COUNT {
+            cache.fill_unasked(addr(n), HADDR_B, at(1));
+        }
+        assert_eq!(cache.lookup(&addr(0), at(2)), Answer::Found(HADDR_A));
+        // The gateway asks too, and stays what it was.
+        cache.fill_unasked(addr(0), HADDR_A, at(30));
+        for n in 1..=3 * IFACE_NEIGHBOR_CACHE_COUNT {
+            cache.fill_unasked(addr(n), HADDR_B, at(31));
+        }
+        assert_eq!(cache.lookup(&addr(0), at(80)), Answer::Found(HADDR_A));
+        // An answer finds a place among the questions, full of answers there is none for them.
+        let mut cache = Cache::new();
+        for n in 1..=IFACE_NEIGHBOR_CACHE_COUNT {
+            cache.fill_unasked(addr(n), HADDR_B, at(1));
+        }
+        for n in 0..IFACE_NEIGHBOR_CACHE_COUNT {
+            cache.fill(addr(1000 + n), HADDR_C, at(2));
+        }
+        cache.fill_unasked(addr(1), HADDR_B, at(3));
+        assert!(!cache.lookup(&addr(1), at(3)).found());
+        for n in 0..IFACE_NEIGHBOR_CACHE_COUNT {
+            assert_eq!(cache.lookup(&addr(1000 + n), at(3)), Answer::Found(HADDR_C));
+        }
+        // Expired answers give way.
+        cache.fill_unasked(addr(1), HADDR_B, at(70));
+        assert!(cache.lookup(&addr(1), at(70)).found());
     }
 
     /// WSOS: sixteen dead addresses do not stop the gateway's renewal.

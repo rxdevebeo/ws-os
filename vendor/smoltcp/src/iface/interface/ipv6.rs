@@ -516,7 +516,7 @@ impl InterfaceInner {
                         return None;
                     }
                     self.neighbor_cache
-                        .fill(ip_repr.src_addr.into(), lladdr, self.now);
+                        .fill_unasked(ip_repr.src_addr.into(), lladdr, self.now);
                 }
 
                 {
