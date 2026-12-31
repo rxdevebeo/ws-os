@@ -32,7 +32,7 @@
 use super::budget::{Charge, HeapBudget};
 use super::neighbours;
 use super::netbudget::{self, NetBudget};
-use super::poll::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, Waiters};
+use super::poll::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, Queue, Waiters};
 use super::vm::AddressSpace;
 use crate::config;
 use crate::gateway::ring3;
@@ -210,15 +210,18 @@ fn arm_delay() {
     }
 }
 
-struct Proxy(Waiters);
+/// Ждущие сокета: все, кто смотрит за готовностью, и очередь потоков в
+/// `accept` — из неё новое соединение будит одного.
+struct Proxy(Waiters, Queue);
 
 impl Wake for Proxy {
     fn wake(self: Arc<Self>) {
-        self.0.wake_all();
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.wake_all();
+        self.1.wake_one();
     }
 }
 
@@ -506,7 +509,7 @@ impl Socket {
             state: IrqMutex::new("socket", state),
             burst: AtomicU32::new(0),
             connecting: AtomicBool::new(false),
-            proxy: Arc::new(Proxy(Waiters::new())),
+            proxy: Arc::new(Proxy(Waiters::new(), Queue::new())),
             heap: IrqMutex::new("socket heap", heap),
             nodelay: AtomicBool::new(false),
             read_closed: AtomicBool::new(false),
@@ -2251,6 +2254,11 @@ impl Socket {
             }
         }
         r
+    }
+
+    /// Очередь потоков в `accept`.
+    pub fn queue(&self) -> &Queue {
+        &self.proxy.1
     }
 
     /// Ставит `waker` в список ждущих уже взведённого сокета. Ответ —
