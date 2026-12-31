@@ -5,6 +5,8 @@
 #   - boot confirm и reboot говорят, что не записано;
 #   - проба выпуска ждёт, пока том снова пишет, и подтверждается сама;
 #   - запись с O_DSYNC во время подмены дескриптора: при отказе тома — ошибка;
+#   - диск выпусков не принял пробу с удержанием (release set --hold): отказ, и на
+#     диске пробы нет;
 #   - диск выпусков не принял подтверждение: release confirm — отказ, проба
 #     повторяет его; не принял отмену — запись повторяется до перезагрузки;
 #   - диск не ответил на саму подмену файлов: команда не обещает прежних;
@@ -134,6 +136,21 @@ writes=$(grep -a "dsync landed=1 lost=" "$log") || fail "ни одна запи�
 grep "lost=1" <<<"$writes" && fail "запись с O_DSYNC успешна, хотя том её не сохранил"
 echo "ok   подмена дескриптора посреди записи не отменяет O_DSYNC ($(wc -l <<<"$writes") записей)"
 echo "ok   /data не пишет: ошибка только на /data; boot confirm — отказ, затем удача"
+
+# Проба и её удержание — в одном заголовке. Он лёг на диск, а диск ответил
+# ошибкой: команда отказывает, и диск получает прежний заголовок — без пробы
+# (байт 17 — пробный слот, 255 — пробы нет).
+no_trial() { [[ $(od -An -tu1 -j17 -N1 "$work/rel.img" | tr -d ' ') == 255 ]]; }
+no_trial || fail "проба на диске до первого выпуска"
+echo trial >"$work/rel.faults"
+out=$(cat "$work/next.img.sig" "$work/next.img" | console release set --hold 2>&1) && fail "release set --hold при отказе заголовка: $out"
+grep -q "write error" <<<"$out" || fail "release set --hold: $out"
+grep -q "trial held" <<<"$out" && fail "отказ обещает удержание: $out"
+out=$(console release </dev/null)
+grep -q "trial armed\|trial held" <<<"$out" && fail "после отказа проба назначена: $out"
+retry 60 no_trial || fail "на диске осталась проба, о которой сказано «не записана»: $(shown)"
+fix_disk rel
+echo "ok   release set --hold: диск не принял заголовок — ни пробы, ни удержания"
 
 out=$(cat "$work/next.img.sig" "$work/next.img" | console release set) || fail "release set: $out"
 out=$(console reboot </dev/null) || fail "reboot: $out"
