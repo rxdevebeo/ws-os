@@ -88,7 +88,7 @@ start_server() {
         # WSOS_EXPECT_ERROR — образец строки ERROR, которая в этой загрузке и должна быть.
         [[ -n ${WSOS_EXPECT_PANIC:-} ]] ||
             ! grep -q "ERROR\|EXCEPTION\|panic" <<<"$(grep -v -e "the previous boot ended with a kernel failure" -e "$firmware_retry" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}")" || fail "ядро сообщило об ошибке"
-        kill -0 $qemu 2>/dev/null || fail "QEMU завершился$([[ -s $log.reset ]] && echo "; регистры при сбросе: $log.reset")"
+        kill -0 $qemu 2>/dev/null || fail "QEMU завершился$([[ -s $log.reset ]] && echo "; регистры при сбросе: $log.reset")$(grep -a '^qemu\|^FAIL' "$log" | tail -n 1 | sed 's/^/: /')"
         sleep 1
     done
     fail "сервер не запустился за $TIMEOUT с"

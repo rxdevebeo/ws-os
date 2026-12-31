@@ -289,13 +289,22 @@ fi
 driver=()
 [[ ${UEFI_DRIVER:-0} == 1 ]] && driver=(-device edu,romfile=efi-e1000.rom)
 
+netdev=${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-10.0.2.15:8080,hostfwd=tcp:127.0.0.1:$SSH_HOST_PORT-10.0.2.15:${SSH_GUEST_PORT:-22}$app_fwd}
+# Занятый порт — понятный отказ: QEMU называет проброс, но не говорит, что делать,
+# а тест, который ждёт ответа, получил бы его от чужой машины.
+# Сам, без tools/env.sh: в образе wsos-dev этот файл лежит один.
+for port in $(grep -oE 'tcp:127\.0\.0\.1:[0-9]+' <<<"$netdev,${QMP_ADDRESS:-}" | cut -d: -f3); do
+    ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null ||
+        { echo "qemu: port $port on 127.0.0.1 is in use; set another HOST_PORT" >&2; exit 2; }
+done
+
 exec qemu-system-x86_64 -machine "$MACHINE" -accel "$accel" -m "${MEMORY:-256M}" -smp "${SMP:-1}" ${CPU:+-cpu "$CPU"} \
     -display "${DISPLAY_OPT:-none}" "${no_reboot[@]}" \
     "${firmware[@]}" \
     "${boot[@]}" \
     "${disk[@]}" \
     "${data[@]}" \
-    -netdev "${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-10.0.2.15:8080,hostfwd=tcp:127.0.0.1:$SSH_HOST_PORT-10.0.2.15:${SSH_GUEST_PORT:-22}$app_fwd}" \
+    -netdev "$netdev" \
     "${rng[@]}" \
     -device "${NIC:-virtio-net-pci},netdev=n0${net_bus[*]}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
