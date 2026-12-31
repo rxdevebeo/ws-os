@@ -22,7 +22,7 @@ set -euo pipefail
 
 host=${1:-}
 dir=${2:-${WSOS_SECRETS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/wsos/secrets}}
-[[ -n $host ]] || { sed -n '2,23p' "$0"; exit 2; }
+[[ -n $host ]] || { sed -n '1d;/^#/!q;p' "$0"; exit 2; }
 [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]] || { echo "адрес: имя или IP" >&2; exit 2; }
 [[ -d $dir ]] || { echo "нет каталога $dir" >&2; exit 2; }
 port=${WSOS_SSH_PORT:-22}

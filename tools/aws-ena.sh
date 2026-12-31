@@ -78,7 +78,7 @@ down)
     rm -f out/aws/instance out/aws/ami out/aws/ssh_key out/aws/ssh_key.pub
     ;;
 *)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '1d;/^#/!q;p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

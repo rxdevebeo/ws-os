@@ -174,5 +174,5 @@ all)
     up
     run
     ;;
-*) sed -n '2,19p' "$0"; exit 2 ;;
+*) sed -n '1d;/^#/!q;p' "$0"; exit 2 ;;
 esac
