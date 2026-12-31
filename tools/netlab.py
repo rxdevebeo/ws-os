@@ -1201,6 +1201,29 @@ def fair(lab):
         for c in held:
             c.close()
 
+    # 2б. Поддельные SYN с двадцати адресов, когда из 96 мест свободно меньше
+    # четверти: доля считается по настоящим клиентам, и клиент с десятью
+    # соединениями, как у всех, открывает одиннадцатое. Поддельных меньше
+    # четверти пула: дальше порт перешёл бы на SYN cookies.
+    lab.pump(1.0)
+    crowd = [open_many(lab, [lab.client(80 + k)] * 10, 5.0) for k in range(7)]
+    lab.pump(0.5)
+    codes = []
+    for k in range(2):
+        for i in range(20):
+            Conn(lab, lab.client(100 + 20 * k + i), random.randrange(1024, 65535), 65535, dport=APP_PORT).syn()
+        lab.pump(0.2)
+        c = lab.conn(lab.client(80 + k), dport=APP_PORT)
+        r = c.request(f"/?eleventh={k}", 10.0) if c.connect(3.0) else None
+        codes.append(r and r[0])
+        c.close()
+        lab.pump(4.0)  # полуоткрытые истекают (SYN_TIMEOUT_MS)
+    check(codes == [200, 200] and [len(c) for c in crowd] == [10] * 7,
+          "поддельные SYN с чужих адресов долю клиента не уменьшают",
+          f"поддельные SYN с чужих адресов: ответы {codes}, соединений {[len(c) for c in crowd]}")
+    for c in sum(crowd, []):
+        c.close()
+
     # 3. HTTP/2 (этап 13): нарушитель — одно соединение TLS с 40 тяжёлыми
     # потоками. Терминатор шлёт каждый поток во входную точку с адресом
     # клиента в PROXY, и доля считается по адресу, а не по соединению: 10

@@ -425,9 +425,7 @@ struct Pool {
     slot: BTreeMap<SocketHandle, usize>,
     /// Установленные соединения, ждущие обработчик: номер прихода → сокет.
     queue: BTreeMap<u64, SocketHandle>,
-    /// Сокетов с адресом клиента, по адресам (лимит на IP, справедливая
-    /// доля); IPv6 — по сетям /64.
-    used: BTreeMap<IpAddr, usize>,
+    /// Сокетов с адресом клиента, вместе с полуоткрытыми.
     used_total: usize,
     /// Из них законченных клиентом (`PoolEntry::finished`), по адресам.
     finished: BTreeMap<IpAddr, usize>,
@@ -441,10 +439,13 @@ struct Pool {
     /// Они же по адресам, давние — первыми: свой предел на адрес
     /// (`evict_half_open_of`).
     half_open_by: BTreeSet<(IpAddr, u64, SocketHandle)>,
-    /// Соединений после рукопожатия по адресам — лимит на адрес. Полуоткрытые
+    /// Соединений после рукопожатия по адресам (IPv6 — по сетям /64) — лимит на
+    /// адрес и справедливая доля. Полуоткрытые
     /// в нём не считаются: их адрес ничем не подтверждён, и поддельные SYN от
-    /// имени клиента закрывали бы ему порт (аудит 21 декабря 2026, С-2).
+    /// имени клиента закрывали бы ему порт (аудит 21 декабря 2026, С-2), а с
+    /// чужих адресов — уменьшали бы долю каждого.
     admitted: BTreeMap<IpAddr, usize>,
+    admitted_total: usize,
     next_seq: u64,
     port: u16,
     /// Размеры буферов сокетов (для замены сокета, отданного программе).
@@ -511,7 +512,6 @@ impl Pool {
             entries: alloc::vec::Vec::new(),
             slot: BTreeMap::new(),
             queue: BTreeMap::new(),
-            used: BTreeMap::new(),
             used_total: 0,
             finished: BTreeMap::new(),
             claimed_by: BTreeMap::new(),
@@ -521,6 +521,7 @@ impl Pool {
             cookies_since: (0, 0),
             half_open_by: BTreeSet::new(),
             admitted: BTreeMap::new(),
+            admitted_total: 0,
             next_seq: 0,
             port,
             buffers,
@@ -549,9 +550,13 @@ impl Pool {
         let finished = e.finished;
         let (admitted, seq) = (e.admitted, e.syn_seq);
         if let Some(addr) = remote {
-            bump(&mut self.used, addr, up);
             if admitted {
                 bump(&mut self.admitted, addr, up);
+                if up {
+                    self.admitted_total += 1
+                } else {
+                    self.admitted_total -= 1
+                }
             }
             if syn {
                 if up {
@@ -1414,8 +1419,9 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64) -> bool {
         if pool.listen == Listen::Public && !trusted {
             let free = pool.entries.len() - pool.used_total;
             if free * 4 < pool.entries.len() {
-                // Это соединение в `used` уже учтено.
-                let fair = pool.used_total.div_ceil(pool.used.len().max(1));
+                // Вместе с этим соединением: в `admitted` его ещё нет.
+                let addrs = pool.admitted.len() + usize::from(held == 0);
+                let fair = (pool.admitted_total + 1).div_ceil(addrs);
                 if held >= fair {
                     metrics::CONN_REJECTED_SHARE.inc();
                     n.sockets.get_mut::<tcp::Socket>(handle).abort();
