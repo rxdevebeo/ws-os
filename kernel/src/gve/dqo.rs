@@ -29,6 +29,9 @@ const RX_BUFFERS: usize = match option_env!("WSOS_GVE_RX") {
 const _: () = assert!(RX_BUFFERS >= BUFFERS);
 const GAP: usize = 4;
 const TIMEOUT: u64 = 2_000_000;
+/// So many frames of a queue may stay without a completion while the card
+/// completes later ones; more of them reset it.
+const MAX_LOST: usize = 8;
 /// Pause between recovery steps; a register read costs microseconds.
 const RECOVERY_POLL_US: u64 = 1_000;
 /// A longer gap between two checks counts as this much waiting: the machine
@@ -151,6 +154,8 @@ impl Rss {
 
 struct InFlight {
     seq: usize,
+    /// Zero after the frame was given up (`Pair::overdue`): its descriptors are
+    /// free, but the buffer is not, the card may still read it.
     descriptors: usize,
     at: u64,
 }
@@ -168,6 +173,8 @@ struct Pair {
     rx_mask: usize,
     tx_tail: usize,
     tx_retired: usize,
+    /// The card has read the ring up to here: a frame that ends here completed.
+    tx_read: usize,
     tx_cq_head: usize,
     tx_announced: usize,
     tx_slots: Vec<bool>,
@@ -193,6 +200,7 @@ impl Pair {
             rx_mask: rx - 1,
             tx_tail: 0,
             tx_retired: 0,
+            tx_read: 0,
             tx_cq_head: 0,
             tx_announced: 0,
             tx_slots: vec![false; tx],
@@ -222,6 +230,7 @@ impl Pair {
         self.tx_slots.fill(false);
         self.tx_tail = 0;
         self.tx_retired = 0;
+        self.tx_read = 0;
         self.tx_cq_head = 0;
         self.tx_announced = 0;
         self.rx_tail = 0;
@@ -241,6 +250,43 @@ impl Pair {
                 0x40,
             )
         }
+    }
+
+    /// Frees the ring from the descriptors of a frame.
+    fn retire(&mut self, first: usize, descriptors: usize) {
+        for offset in 0..descriptors {
+            self.tx_slots[first.wrapping_add(offset) & self.tx_mask] = true;
+        }
+        while self.tx_tail != self.tx_retired && self.tx_slots[self.tx_retired & self.tx_mask] {
+            self.tx_slots[self.tx_retired & self.tx_mask] = false;
+            self.tx_retired = self.tx_retired.wrapping_add(1);
+        }
+    }
+
+    /// Looks for frames without a completion for `TIMEOUT`; `true` means the
+    /// card is stuck. A lost completion alone is not that: the card reads the
+    /// ring in order, so a later frame that completed shows it at work. Such a
+    /// frame only keeps its buffer, until its completion or a reset.
+    fn overdue(&mut self, now: u64) -> bool {
+        let mut lost = 0;
+        for index in 0..self.tx_flight.len() {
+            let Some(request) = &mut self.tx_flight[index] else {
+                continue;
+            };
+            if request.descriptors > 0 {
+                if now.saturating_sub(request.at) < TIMEOUT {
+                    continue;
+                }
+                if request.seq >= self.tx_read {
+                    return true;
+                }
+                let (first, count) = (request.seq, core::mem::take(&mut request.descriptors));
+                self.retire(first, count);
+                log!("gve", "WARNING: no completion for a sent frame, its buffer is set aside");
+            }
+            lost += 1;
+        }
+        lost > MAX_LOST
     }
 
     fn can_send(&self) -> bool {
@@ -1267,13 +1313,8 @@ impl GveNic {
             if pair.tx_cq_head == 1 {
                 log!("gve", "first DQO TX completion on queue {id}");
             }
-            for offset in 0..request.descriptors {
-                pair.tx_slots[request.seq.wrapping_add(offset) & pair.tx_mask] = true;
-            }
-            while pair.tx_tail != pair.tx_retired && pair.tx_slots[pair.tx_retired & pair.tx_mask] {
-                pair.tx_slots[pair.tx_retired & pair.tx_mask] = false;
-                pair.tx_retired = pair.tx_retired.wrapping_add(1);
-            }
+            pair.tx_read = pair.tx_read.max(request.seq + request.descriptors);
+            pair.retire(request.seq, request.descriptors);
         }
         Ok(())
     }
@@ -1338,13 +1379,11 @@ impl GveNic {
             self.check_at = now + 10_000;
             let status = self.regs.read(super::DEVICE_STATUS);
             self.drain_tx();
-            if status & STATUS_RESET != 0
-                || self
-                    .pairs
-                    .iter()
-                    .flat_map(|pair| pair.tx_flight.iter().flatten())
-                    .any(|request| now.saturating_sub(request.at) >= TIMEOUT)
-            {
+            // A bad completion has stopped the queues already.
+            if self.failed {
+                return;
+            }
+            if status & STATUS_RESET != 0 || self.pairs.iter_mut().any(|pair| pair.overdue(now)) {
                 if status & STATUS_RESET != 0 {
                     self.fault("device reset requested");
                 } else {

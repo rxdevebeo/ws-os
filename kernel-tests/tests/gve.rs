@@ -329,7 +329,7 @@ fn a_flawed_frame_is_dropped_and_its_buffer_reused() {
 }
 
 #[test]
-fn a_lost_completion_resets_the_card_and_it_works_again() {
+fn a_silent_card_is_reset_and_works_again() {
     let _one = kernel::exclusive();
     seeds(4, |rng| {
         let mut r = rig(GveCard::plug(1, VECTORS));
@@ -337,17 +337,57 @@ fn a_lost_completion_resets_the_card_and_it_works_again() {
         for _ in 0..3 {
             r.check_exchange(rng, 700);
             let resets = r.card().resets();
-            r.card().lose = 1 + rng.below(5);
+            // Пропали все: карта молчит.
+            r.card().lose = 20;
             for n in 0..20 {
                 assert!(r.send(&frame(rng, n, 300), None));
             }
             r.run(SECOND * 19 / 10, 1_000);
             assert!(!is_down(&r), "reset before the deadline");
             r.run(SECOND * 2 / 10, 1_000);
-            assert!(is_down(&r), "a lost completion was not noticed");
+            assert!(is_down(&r), "a silent card was not noticed");
             recovers(&mut r, rng);
             assert_eq!(r.card().resets(), resets + 1);
         }
+    });
+}
+
+#[test]
+fn a_few_lost_completions_do_not_reset_the_card() {
+    let _one = kernel::exclusive();
+    seeds(4, |rng| {
+        let mut r = rig(GveCard::plug(1, VECTORS));
+        r.check_exchange(rng, 700);
+        let resets = r.card().resets();
+        let lose = |r: &mut Rig<GveCard>, rng: &mut Rng, lost: usize| {
+            r.card().lose = lost;
+            for n in 0..40 {
+                if n == 20 {
+                    // Пропавшие уже сняты картой, эти она завершит.
+                    r.wait(SECOND, "the losses", |r| r.card().lose == 0);
+                }
+                assert!(r.send(&frame(rng, n, 300), None));
+            }
+            r.run(SECOND * 3, 1_000);
+        };
+        lose(&mut r, rng, 4);
+        assert_eq!((is_down(&r), r.tx_in_flight()), (false, 4));
+        // Кольцо обходит пропавших не один раз.
+        for turn in 0..30 {
+            for n in 0..100 {
+                assert!(r.send(&frame(rng, turn * 100 + n, 300), None), "the ring is full");
+            }
+            r.wait(SECOND, "completions", |r| r.tx_in_flight() == 4);
+        }
+        lose(&mut r, rng, 4);
+        assert_eq!((is_down(&r), r.tx_in_flight()), (false, 8));
+        assert_eq!(r.card().resets(), resets);
+        // Больше предела хотя бы в одной из двух очередей.
+        lose(&mut r, rng, 17);
+        r.wait(10 * SECOND, "recovery", |r| !is_down(r) && r.tx_in_flight() == 0);
+        assert_eq!(r.card().resets(), resets + 1);
+        r.check_exchange(rng, 600);
+        kernel::check_memory();
     });
 }
 
