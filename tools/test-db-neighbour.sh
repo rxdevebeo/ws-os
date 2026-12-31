@@ -4,6 +4,7 @@
 # файлы — в /db.
 #   - диск ступенями медленнее (QMP): p99 транзакции рядом с массовой записью
 #     соседа — против одиночной на той же скорости, сосед продвигается;
+#   - пишут шесть соседей сразу: они делят порцию, и транзакция ждёт не шесть;
 #   - сосед крутит fsync: p99 — не больше нескольких фиксаций.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -35,6 +36,18 @@ outbound = ["127.0.0.1:3000"]
 db = true
 env = ["QUOTA_NAME=hog", "QUOTA_DIR=/db"]
 TOML
+for n in 2 3 4 5 6; do
+    cat >>"$work/m.toml" <<TOML
+
+[program.hog$n]
+command = ["/bin/bun", "/app/quota-hog.js"]
+profile = "bun"
+restart = true
+outbound = ["127.0.0.1:3000"]
+db = true
+env = ["QUOTA_NAME=hog$n", "QUOTA_DIR=/db"]
+TOML
+done
 # Замер задержки: в отладочном ядре время уходит на суммы страниц, а не на диск.
 export PROFILE=${PROFILE:-release}
 export ROOTFS=$rootfs MANIFEST=$work/m.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 FILES_DISK=$work/db.img HOST_FLUSH=0
@@ -49,7 +62,7 @@ wait_log() { # образец секунд [сколько раз]
     return 1
 }
 last() { grep -ao "$1.*"$'\r' "$log" | tail -1 | tr -d '\r'; }
-phase() { get "/set?who=hog&do=$1" >/dev/null || fail "фаза $1"; }
+phase() { get "/set?who=${2:-hog}&do=$1" >/dev/null || fail "фаза $1"; }
 throttle() { # байт/с на запись
     qmp block_set_io_throttle "{\"device\": \"files\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
         fail "qmp block_set_io_throttle"
@@ -88,8 +101,22 @@ beside() { # beside СКОРОСТЬ
     ((held > 0)) || fail "запись соседа не придержана"
 }
 for speed in 0 41943040 10485760 5242880; do beside $speed; done
-throttle 0
 echo "ok   p99 транзакции рядом с массовой записью в /db — в пределах, сосед продвигается"
+
+throttle 20971520
+sleep 2
+alone=$(get "/lat?s=15&gap=10" 120) || fail "одиночная база: $alone"
+for n in "" 2 3 4 5 6; do phase bulk "hog$n"; done
+sleep 8
+both=$(get "/lat?s=20&gap=10" 200) || fail "база рядом с шестью соседями: $both"
+for n in "" 2 3 4 5 6; do phase idle "hog$n"; done
+for n in 2 3 4 5 6; do
+    wait_log "quota-hog$n: bulk wrote" 120 || fail "hog$n не закончил запись"
+    [[ $(last "quota-hog$n: bulk wrote") =~ wrote\ ([0-9]+) ]] && ((BASH_REMATCH[1] > 0)) || fail "hog$n не продвигается"
+done
+within 2 || fail "p99 рядом с шестью соседями: $both против $alone"
+echo "ok   шесть соседей пишут в /db: одна — $alone; рядом — $both (20 МиБ/с)"
+throttle 0
 
 alone=$(get "/lat?s=10&gap=10" 60)
 phase sync

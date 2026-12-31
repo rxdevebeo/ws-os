@@ -1437,6 +1437,12 @@ impl DataOwner {
         (any, waiting)
     }
 
+    /// У скольких областей сейчас массовая запись.
+    pub fn writers() -> u64 {
+        let owners = DATA_OWNERS.lock();
+        owners.iter().filter(|o| o.fresh() > wsos_store::pace::SMALL).count() as u64
+    }
+
     /// Сколько ещё ждать оплаты диска, мкс.
     pub fn unpaid_us(&self) -> u64 {
         self.paid_us

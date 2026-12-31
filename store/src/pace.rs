@@ -83,12 +83,14 @@ impl Pace {
             .clamp(STEP_MIN / IDLE_FACTOR, STEP_MAX);
     }
 
-    /// Порция несохранённого, байт; `contended` — соседи ждут `fsync`.
-    pub fn step(&self, contended: bool, now: u64) -> u64 {
+    /// Порция несохранённого у одной программы, байт; `contended` — соседи ждут
+    /// `fsync`, `writers` — у скольких программ сейчас массовая запись:
+    /// фиксация уносит порции всех сразу, и они делят одну.
+    pub fn step(&self, contended: bool, writers: u64, now: u64) -> u64 {
         // Наименьшая порция — предел итога, а не оценки скорости: умноженная,
         // она держала бы медленный диск дольше обещанного.
         let times = if contended { 1 } else { self.idle_at(now) };
-        (self.step * times).max(STEP_MIN)
+        (self.step * times / writers.max(1)).max(STEP_MIN)
     }
 
     fn idle_at(&self, now: u64) -> u64 {

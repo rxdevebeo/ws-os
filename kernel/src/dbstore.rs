@@ -1475,7 +1475,8 @@ impl State {
         }
         let now = crate::time::uptime_us();
         let (any, waiting) = self.neighbours(area, now);
-        if !any || u.fresh * PAGE < self.pace.step(waiting, now) {
+        let writers = self.areas.values().filter(|u| u.fresh * PAGE > pace::SMALL).count() as u64;
+        if !any || u.fresh * PAGE < self.pace.step(waiting, writers, now) {
             return None;
         }
         Some(if waiting { u.paid_us.saturating_sub(now) } else { 0 })

@@ -1751,15 +1751,20 @@ static PACE: IrqMutex<Pace> = IrqMutex::new("volume pace", Pace::new());
 /// порции, не меньше страницы; `None` — не делится.
 pub fn write_step(owner: &fs::DataOwner) -> Option<u64> {
     (mounted() && owner.neighbours().1).then(|| {
-        let step = PACE.lock().step(true, crate::time::uptime_us());
+        let step = PACE.lock().step(true, fs::DataOwner::writers(), crate::time::uptime_us());
         step.saturating_sub(owner.fresh()).max(BLOCK as u64)
     })
 }
 
 /// Накопила ли область порцию; `Some(ждут ли фиксации соседи)` — накопила.
 fn over_step(owner: &fs::DataOwner) -> Option<bool> {
+    // Меньшей порции не бывает.
+    if owner.fresh() < pace::STEP_MIN {
+        return None;
+    }
     let (any, waiting) = owner.neighbours();
-    (any && owner.fresh() >= PACE.lock().step(waiting, crate::time::uptime_us())).then_some(waiting)
+    let writers = fs::DataOwner::writers();
+    (any && owner.fresh() >= PACE.lock().step(waiting, writers, crate::time::uptime_us())).then_some(waiting)
 }
 
 /// Придётся ли записи в файл области ждать ([`admit`]).
