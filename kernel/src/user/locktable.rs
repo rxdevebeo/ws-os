@@ -15,6 +15,9 @@ pub const MAX_LOCKS: usize = 4096;
 /// Записей одной программы, всех её экземпляров вместе (FAILURES П11): одна
 /// программа не отнимает таблицу у других — `ENOLCK` получает только она.
 pub const MAX_LOCKS_PER_PROGRAM: usize = MAX_LOCKS / 4;
+/// Столько записей программа получает и при полной таблице: четыре соседа,
+/// выбравшие свои доли, не оставят без блокировок базу пятой.
+pub const KEPT_PER_PROGRAM: usize = 64;
 /// Длиннее этого цепочку ожиданий не разбирают (в Linux — 10): поиск идёт с
 /// выключенными прерываниями.
 const MAX_CHAIN: usize = 16;
@@ -145,9 +148,9 @@ impl Table {
         if out.len() > old.len() {
             let rest = || self.locks.iter().filter(|(f, _)| **f != span.file);
             let own = |l: &Vec<Lock>| l.iter().filter(|l| l.span.by == span.by).count();
-            if out.len() + rest().map(|(_, l)| l.len()).sum::<usize>() > MAX_LOCKS
-                || own(&out) + rest().map(|(_, l)| own(l)).sum::<usize>() > MAX_LOCKS_PER_PROGRAM
-            {
+            let mine = own(&out) + rest().map(|(_, l)| own(l)).sum::<usize>();
+            let all = out.len() + rest().map(|(_, l)| l.len()).sum::<usize>();
+            if mine > MAX_LOCKS_PER_PROGRAM || mine > KEPT_PER_PROGRAM && all > MAX_LOCKS {
                 return Err(-ENOLCK);
             }
         }

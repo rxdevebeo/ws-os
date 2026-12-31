@@ -11,7 +11,7 @@ mod memory {
     }
 }
 
-use locktable::{Lock, MAX_LOCKS_PER_PROGRAM, Owner, Span, Table};
+use locktable::{KEPT_PER_PROGRAM, Lock, MAX_LOCKS, MAX_LOCKS_PER_PROGRAM, Owner, Span, Table};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Wake, Waker};
@@ -218,6 +218,27 @@ fn instances_of_a_program_share_its_part() {
     let other = Span { by: 2, ..one(9999) };
     assert_eq!(t.take(other, Some(true)), Ok(()));
     assert_eq!(t.take(one(0), None), Ok(()));
+}
+
+/// Полная таблица оставляет каждой программе её малую долю.
+#[test]
+fn a_full_table_keeps_room_for_a_small_program() {
+    let mut t = Table::new();
+    let lock = |by: u64, i: usize| Span { by, ..process(by as u32, 1000 * by as usize + i) };
+    let greedy = (MAX_LOCKS / MAX_LOCKS_PER_PROGRAM) as u64;
+    for by in 1..=greedy {
+        for i in 0..MAX_LOCKS_PER_PROGRAM {
+            let one = Span { file: (i, by), ..lock(by, i) };
+            assert_eq!(t.take(one, Some(true)), Ok(()));
+        }
+    }
+    for by in [greedy + 1, greedy + 2] {
+        for i in 0..KEPT_PER_PROGRAM {
+            assert_eq!(t.take(Span { file: (i, by), ..lock(by, i) }, Some(true)), Ok(()));
+        }
+        let more = Span { file: (KEPT_PER_PROGRAM, by), ..lock(by, 0) };
+        assert_eq!(t.take(more, Some(true)), Err(-37));
+    }
 }
 
 /// Чужие файлы ждущего не будят и его блокировок не занимают; предел программы
