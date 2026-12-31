@@ -55,9 +55,16 @@
 #     миграции, по rollback --data, по отмене пробной загрузки и если питание
 #     пропало между двумя дисками; подтверждение снимок /db удаляет.
 # ONLY=main, ONLY=exit, ONLY=safety, ONLY=large, ONLY=db — одна часть (и образ): части идут рядом
-# в разных копиях.
+# в разных копиях. Без ONLY — все подряд, каждая на чистых дисках: safety
+# кончается испорченным выпуском, а db и large ждут схему 1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ -z ${ONLY:-} ]]; then
+    for part in main exit safety db large; do
+        ONLY=$part bash tools/test-migrate.sh || { echo "FAIL migrate: часть $part"; exit 1; }
+    done
+    exit 0
+fi
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip migrate: нет $BUN"; exit 0; }
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
@@ -79,7 +86,7 @@ cp "$work/release.pub" "$secrets/release/ed25519.pub"
 truncate -s 1G "$work/data.img"
 truncate -s 400M "$work/releases.img"
 db=
-if [[ -z ${ONLY:-} || $ONLY == db ]]; then
+if [[ $ONLY == db ]]; then
     db='db = true'
     truncate -s 256M "$work/db.img"
     export DB_DISK=$work/db.img
@@ -333,7 +340,7 @@ boot || fail "v1 не поднялся"
 echo "ok   образ: v1, схема 1, экземпляры стартовали по одному"
 
 cur=v1
-part() { [[ -z ${ONLY:-} || $ONLY == "$1" ]]; }
+part() { [[ $ONLY == "$1" ]]; }
 if part main; then
 # --- Совместимая подмена: снимок перед миграцией, подтверждение его удаляет.
 out=$(deploy v2 1 ok --live) || fail "v2: $out"
