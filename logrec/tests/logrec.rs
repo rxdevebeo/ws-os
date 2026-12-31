@@ -113,6 +113,17 @@ fn foreign_words_are_marked() {
     assert!(show(&r, Format::Json).contains("\"source\":\"mixed\",\"uptime_ms\":5374}"));
     assert!(show(&r, Format::Logfmt).contains(" source=mixed "));
     assert_eq!(show(&r, Format::Uptime), "[    5374] breach: GET /x from 1.2.3.4\n");
+    // Имя файла с переводом строки второй строки не начинает.
+    let r = record(
+        None,
+        "user",
+        "app[7]: write to /data/a\n[    1] gw:\tb\\n refused",
+        &[(wsos_logrec::QUOTES, true.into())],
+    );
+    assert_eq!(
+        show(&r, Format::Uptime),
+        "[    5374] user: app[7]: write to /data/a\\n[    1] gw:\\tb\\n refused\n"
+    );
     // Невидимое: направление письма, нулевая ширина, теги за пределами BMP.
     let r = record(None, "gw", "a\u{202e}b\u{200b}c\u{e0041}d", &[]);
     assert_eq!(show(&r, Format::Uptime), "[    5374] gw: a\\u{202e}b\\u{200b}c\\u{e0041}d\n");

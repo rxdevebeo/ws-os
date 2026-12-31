@@ -264,6 +264,17 @@ fn segments_reject_malformed_loads() {
         Error::Format("segment outside file")
     );
 
+    // Одна страница на двоих — можно, одни и те же байты — нет.
+    for (vaddr, clash) in [(0x1100, false), (0x10ff, true), (0x1010, true), (0x0fff, true)] {
+        let list = [
+            load_seg(READ_WRITE, 0x1000, 0x1000, 0x100, 0x100),
+            load_seg(READ_WRITE, vaddr, vaddr, 0x10, 0x10),
+        ];
+        let file = build(ET_DYN, 0, &list, &[], 0x2000);
+        let got = load::segments(&file, &parse_header(&file), 0);
+        assert_eq!(got.err(), clash.then_some(Error::Format("segments overlap")), "{vaddr:#x}");
+    }
+
     let file = build(
         ET_DYN,
         0,

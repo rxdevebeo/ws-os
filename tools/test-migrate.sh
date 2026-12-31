@@ -57,9 +57,16 @@
 #   - задание изменило данные вызовом, который не удался или оборван выходом
 #     (userland/c/partial-change.c): снимок остаётся, откат возвращает данные.
 # ONLY=main, ONLY=exit, ONLY=safety, ONLY=large, ONLY=db, ONLY=partial — одна часть (и образ): части идут рядом
-# в разных копиях.
+# в разных копиях. Без ONLY — все подряд, каждая на чистых дисках: safety
+# кончается испорченным выпуском, а db, partial и large ждут схему 1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ -z ${ONLY:-} ]]; then
+    for part in main exit safety db partial large; do
+        ONLY=$part bash tools/test-migrate.sh || { echo "FAIL migrate: часть $part"; exit 1; }
+    done
+    exit 0
+fi
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip migrate: нет $BUN"; exit 0; }
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
@@ -81,12 +88,12 @@ cp "$work/release.pub" "$secrets/release/ed25519.pub"
 truncate -s 1G "$work/data.img"
 truncate -s 400M "$work/releases.img"
 db=
-if [[ -z ${ONLY:-} || $ONLY == db || $ONLY == partial ]]; then
+if [[ $ONLY == db || $ONLY == partial ]]; then
     db='db = true'
     truncate -s 256M "$work/db.img"
     export DB_DISK=$work/db.img
 fi
-if [[ -z ${ONLY:-} || $ONLY == partial ]]; then
+if [[ $ONLY == partial ]]; then
     gcc -Wall -Wextra -Werror -O2 -static -pthread userland/c/partial-change.c -o "$work/partial-change"
 fi
 
@@ -339,7 +346,7 @@ boot || fail "v1 не поднялся"
 echo "ok   образ: v1, схема 1, экземпляры стартовали по одному"
 
 cur=v1
-part() { [[ -z ${ONLY:-} || $ONLY == "$1" ]]; }
+part() { [[ $ONLY == "$1" ]]; }
 if part main; then
 # --- Совместимая подмена: снимок перед миграцией, подтверждение его удаляет.
 out=$(deploy v2 1 ok --live) || fail "v2: $out"
@@ -426,7 +433,7 @@ echo "ok   монопольная подмена под нагрузкой, за
 out=$(console release rollback </dev/null) && fail "rollback без --data принят: $out"
 grep -q "exclusive mode: the previous code does not run on the new schema" <<<"$out" || fail "rollback: $out"
 out=$(console release rollback --data </dev/null) || fail "rollback --data: $out"
-grep -q "writes to /data after .* UTC (.* volume commits) are lost" <<<"$out" || fail "rollback --data: $out"
+grep -q "writes to /data\( and /db\)\? after .* UTC (.* volume commits) are lost" <<<"$out" || fail "rollback --data: $out"
 snap=$(grep -o 'confirm: release rollback --data migrate-[0-9a-f]*' <<<"$out" | awk '{print $NF}')
 [[ -n $snap ]] || fail "rollback --data: нет имени снимка: $out"
 out=$(console release rollback --data migrate-000000000000 </dev/null) && fail "чужое имя снимка принято: $out"
@@ -504,7 +511,7 @@ log_has "trial boot 2 of 2" || fail "нет второй пробной загр
 [[ $(get /) == v7 ]] || fail "вторая пробная загрузка: $(get / || true)"
 boot || fail "после брошенной пробы прежний выпуск не поднялся: $(grep -a 'ERROR\|migrate:' "$log" | tail -3)"
 log_has "was not confirmed in 2 boots: back to slot" || fail "загрузчик выпусков не вернулся к прежнему слоту"
-log_has "migrate: WARNING: returning /data to snapshot migrate-" || fail "том не возвращён к снимку брошенной пробы"
+log_has "migrate: WARNING: returning /data.* to snapshot migrate-" || fail "том не возвращён к снимку брошенной пробы"
 log_has "audit: .*data returned to snapshot migrate-.*does not run any more" || fail "нет записи журнала о возврате тома"
 [[ $(get /) == v2 && $(get /schema) == 1 ]] || fail "после брошенной пробы: $(get / || true) $(get /schema || true)"
 echo "ok   проба с монопольной миграцией не подтверждена за 2 загрузки: прежний слот, том — к снимку"
@@ -579,7 +586,7 @@ reboot_wait || fail "v9x не поднялся"
 console volume snapshot fault-stop </dev/null >/dev/null || fail "volume snapshot fault-stop"
 out=$(console release cancel </dev/null) && fail "отмена удалась, хотя программы не вышли: $out"
 grep -q "programs still stopping" <<<"$out" || fail "отказ не говорит, кто не вышел: $out"
-log_lacks "returning /data to snapshot" || fail "данные заменены под живой программой"
+log_lacks "returning /data.* to snapshot" || fail "данные заменены под живой программой"
 console volume drop fault-stop </dev/null >/dev/null || fail "volume drop fault-stop"
 echo "ok   программы не вышли: данные не заменены"
 console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
@@ -637,7 +644,7 @@ out=$(MANIFEST_V=$work/mc.toml deploy v12 11 none --no-reboot) || fail "v12: $ou
 console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
 reboot_wait || fail "v12 не поднялся: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
 [[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "данные подтверждённого выпуска потеряны: $(get / || true) $(get /schema || true)"
-log_lacks "returning /data to snapshot" || fail "том возвращён к снимку подтверждённого выпуска"
+log_lacks "returning /data.* to snapshot" || fail "том возвращён к снимку подтверждённого выпуска"
 wait_log "snapshot migrate-.* dropped: its release is confirmed" $((30 * slow)) || fail "ненужный снимок не удалён"
 out=$(console release confirm </dev/null) || fail "v12, release confirm: $out"
 echo "ok   снимок подтверждённого выпуска пережил подтверждение: данные на месте, снимок удалён загрузкой"
@@ -672,10 +679,13 @@ out=$(console release confirm </dev/null) || fail "v15, release confirm: $out"
 console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
 kill -9 $qemu
 wait $qemu 2>/dev/null || true
-python3 -I - "$work/releases.img" <<'EOF'
+# Чистые диски ядро раздаёт само: рядом с /db выпуски лягут не в releases.img.
+python3 -I - "$work"/*.img <<'EOF' || fail "слот выпуска не испорчен"
 import os, sys
-with open(sys.argv[1], "r+b") as disk:
+path = next(p for p in sys.argv[1:] if open(p, "rb").read(8) == b"WSOSREL1")
+with open(path, "r+b") as disk:
     active = disk.read(17)[16]
+    assert active in (0, 1), active
     blocks = os.fstat(disk.fileno()).st_size // 4096
     disk.seek((1 + active * ((blocks - 1) // 2)) * 4096)
     disk.write(b"\xff" * 4096)
@@ -683,7 +693,7 @@ EOF
 boot_only
 wait_log "programs held: release .* was confirmed, and the release disk does not hold it" $((90 * slow)) ||
     fail "потерянный выпуск не замечен: $(grep -a 'migrate:\|release:' "$log" | tail -4)"
-log_lacks "returning /data to snapshot" || fail "данные подтверждённого выпуска возвращены к снимку"
+log_lacks "returning /data.* to snapshot" || fail "данные подтверждённого выпуска возвращены к снимку"
 grep -q "^migrate-" <<<"$(snapshots)" || fail "снимок миграции удалён без решения владельца"
 echo "ok   слот подтверждённого выпуска испорчен: данные на месте, программы ждут решения"
 

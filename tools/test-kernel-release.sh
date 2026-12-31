@@ -170,7 +170,8 @@ echo "ok   без секрета release/kernel выпуск с ядром не 
 
 # Владелец разрешил ядра из выпусков: другой образ, тот же том.
 printf 'allow\n' >"$secrets/release/kernel"
-boot
+# С TPM ключ хранилища в другом образе закрыт до запасного — это и есть ошибка в логе.
+WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
 serves "/insert?k=100" || fail "программа образа: $(shown)"
 if [[ -n $spare ]]; then
     out=$(console vault recover <<<"$spare") || fail "vault recover: $out"

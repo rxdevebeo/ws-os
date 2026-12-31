@@ -109,6 +109,10 @@ const WAKE_LATE: bool = match option_env!("WSOS_PIPE_LATE") {
     None => true,
 };
 
+/// Запись не длиннее входит в канал `pipe2` целиком: столько места в нём и
+/// значит «можно писать», как в Linux.
+const PIPE_BUF: usize = 4096;
+
 struct Inner {
     /// `data[s]` — байты, записанные стороной `s` и ещё не прочитанные другой.
     data: [Ring; 2],
@@ -137,6 +141,8 @@ struct Inner {
     starved: [bool; 2],
     /// Пара `socketpair`, а не соединение TCP.
     unix: bool,
+    /// Канал `pipe2` ([`Self::roomy`]).
+    fifo: bool,
     /// Другая сторона закрыта, не прочитав написанного стороной `s`: ей об
     /// этом — один ECONNRESET (только `unix`).
     torn: [bool; 2],
@@ -170,6 +176,20 @@ pub const START_HEAP: u64 = (START_CAP[0] + START_CAP[1]) as u64;
 static GROWN: AtomicUsize = AtomicUsize::new(0);
 
 impl Inner {
+    /// Пора ли сказать стороне `side`, что ей снова есть куда писать. В
+    /// соединении — когда свободна хотя бы треть, как у TCP в Linux: не будить
+    /// её на каждый кусок. В канале `pipe2` — когда войдёт [`PIPE_BUF`]:
+    /// прочитавший страницу может ждать следующей записи, и больше места само
+    /// не появится.
+    fn roomy(&self, side: usize) -> bool {
+        let (len, cap) = (self.data[side].len(), self.cap[side]);
+        if self.fifo {
+            cap.saturating_sub(len) >= PIPE_BUF.min(cap)
+        } else {
+            !WAKE_LATE || len <= cap / 3 * 2
+        }
+    }
+
     /// Растит направление `side`, если память есть.
     fn make_room(&mut self, side: usize) {
         let want = core::mem::take(&mut self.grow[side]);
@@ -289,6 +309,7 @@ impl Pipe {
                     taken: [0; 2],
                     starved: [false; 2],
                     unix: false,
+                    fifo: false,
                     torn: [false; 2],
                     wakers: Default::default(),
                     charge: None,
@@ -508,11 +529,9 @@ impl End {
             s.narrow(from);
         }
         s.taken[from] += n as u64;
-        // О месте пишущему — когда освободилась хотя бы треть, как в Linux: не
-        // будить его на каждый кусок. До этого долг остаётся в `starved`.
+        // До нужного места ([`Inner::roomy`]) долг остаётся в `starved`.
         s.starved[from] |= full;
-        let roomy = !WAKE_LATE || s.data[from].len() <= s.cap[from] / 3 * 2;
-        let starved = roomy && core::mem::take(&mut s.starved[from]);
+        let starved = s.roomy(from) && core::mem::take(&mut s.starved[from]);
         // Пара `socketpair` сообщает о месте после каждого чтения, как Linux.
         Ok((n, starved || s.unix))
     }
@@ -520,6 +539,23 @@ impl End {
     /// Запись: сколько поместилось.
     pub fn write(&self, data: &[u8]) -> Result<usize, PipeError> {
         self.transfer(None, false, |s| Self::write_slice(s, self.side, data))
+    }
+
+    /// Запись всего `data` или ничего: датаграмма по частям не передаётся.
+    pub fn write_whole(&self, data: &[u8]) -> Result<usize, PipeError> {
+        self.transfer(None, false, |s| {
+            let side = self.side;
+            let queued = s.data[side].len();
+            let open = !(s.reset || s.gone[1 - side] || s.shut[side] || s.gone[side]);
+            if open && s.cap[side] - queued < data.len() {
+                s.starved[side] = true;
+                return Err(PipeError::WouldBlock);
+            }
+            if open && s.data[side].reserve(queued + data.len()).is_err() {
+                return Err(PipeError::NoMemory);
+            }
+            Self::write_slice(s, side, data)
+        })
     }
 
     /// Запись до `len` байт без промежуточной копии: `put(место, смещение)`
@@ -642,6 +678,16 @@ impl End {
         self.pipe.inner.lock().unix = true;
     }
 
+    /// Это канал `pipe2`.
+    pub fn mark_fifo(&self) {
+        self.pipe.inner.lock().fifo = true;
+    }
+
+    /// Одинаков у обеих сторон канала, у живых каналов — разный.
+    pub fn pipe_id(&self) -> usize {
+        Arc::as_ptr(&self.pipe) as usize
+    }
+
     /// `shutdown(SHUT_RD)` у пары `socketpair`: другая сторона больше не
     /// пишет (EPIPE), а уже записанное читается.
     pub fn shutdown_read(&self) {
@@ -660,10 +706,13 @@ impl End {
     pub fn state(&self) -> Readiness {
         let s = self.pipe.inner.lock();
         let peer = self.peer();
-        // Пишущего, которому не хватило места, разбудят, когда освободится
-        // треть: до тех пор и готовности нет. В пустом канале (не хватило
-        // памяти) будить некому — писать можно сразу.
-        let owed = s.starved[self.side] && !s.unix && !s.data[self.side].is_empty();
+        // Пишущего, которому не хватило места, разбудят, когда его станет
+        // довольно ([`Inner::roomy`]): до тех пор и готовности нет. В пустом
+        // канале (не хватило памяти) будить некому — писать можно сразу.
+        let owed = s.starved[self.side]
+            && !s.unix
+            && !s.data[self.side].is_empty()
+            && !s.roomy(self.side);
         Readiness {
             readable: !s.data[peer].is_empty(),
             writable: !s.reset

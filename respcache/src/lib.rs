@@ -100,11 +100,28 @@ impl Key {
 
     /// Ключ того же адреса для клиентов с набором сжатий `accepted`.
     pub fn with_encodings(&self, accepted: u8) -> Self {
+        Self {
+            hash: self.variant_hash(accepted),
+            encodings: Some(accepted),
+            ..self.clone()
+        }
+    }
+
+    fn variant_hash(&self, accepted: u8) -> u64 {
         // Хеш адреса уже случаен; умножение на нечётное разводит наборы.
         let odd = 2 * u64::from(accepted) + 3;
+        self.address.rotate_left(17).wrapping_mul(odd)
+    }
+
+    /// Ключ, под которым хранить ответ: `varies` — зависит ли он от
+    /// `Accept-Encoding`. Нет — он один на всех, хотя спрашивали вариант.
+    /// Клиенту, который сжатий не назвал, программа могла просто не сжать и
+    /// не сказать о `Vary`: о других клиентах такой ответ не говорит.
+    fn place(&self, varies: bool) -> Self {
+        let general = !varies && self.encodings.is_some_and(|set| set != 0);
         Self {
-            hash: self.address.rotate_left(17).wrapping_mul(odd),
-            encodings: Some(accepted),
+            hash: if general { self.address } else { self.hash },
+            encodings: self.encodings.filter(|_| !general),
             ..self.clone()
         }
     }
@@ -255,8 +272,8 @@ pub enum Insert<V> {
     Rejected { value: V, evicted: Vec<V> },
     /// Больше предела записи или всего бюджета.
     TooLarge(V),
-    /// Была инвалидация после начала запроса к приложению, или сроки ответа
-    /// вышли, пока он передавался.
+    /// Была инвалидация после начала запроса к приложению, сроки ответа вышли,
+    /// пока он передавался, или по адресу уже есть ответ новее.
     Outdated(V),
 }
 
@@ -508,6 +525,13 @@ impl<V: Clone> Cache<V> {
         self.slots[i].as_ref().filter(|e| e.key == *key).map(|_| i)
     }
 
+    /// Запись с хешем `hash`, если она о том же адресе, что `key`.
+    fn of_address(&self, key: &Key, hash: u64) -> Option<usize> {
+        let &i = self.index.get(&hash)?;
+        let same = |e: &&Entry<V>| e.key.owner == key.owner && e.key.bytes == key.bytes;
+        self.slots[i].as_ref().filter(same).map(|_| i)
+    }
+
     fn remove(&mut self, i: usize) -> V {
         let e = self.slots[i].take().expect("live slot");
         self.index.remove(&e.key.hash);
@@ -572,11 +596,20 @@ impl<V: Clone> Cache<V> {
     /// Ключ, по которому искать и хранить ответ клиенту с набором сжатий
     /// `accepted`: сам `address` или его вариант. Общий ответ, который ещё
     /// можно отдать, — последний полный ([`Cache::insert`] убрал бы его вместе
-    /// с сохранением варианта), и пометка его не прячет.
+    /// с сохранением варианта), и пометка его не прячет. Пометку могли вытеснить
+    /// другие адреса: сохранённый вариант и начатый за ним запрос находятся и
+    /// без неё.
     pub fn variant(&self, address: &Key, accepted: u8, now_us: u64) -> Key {
         let general = self.find(address).and_then(|i| self.slots[i].as_ref());
         let served = general.is_some_and(|e| now_us < e.stale_until_us);
-        if !served && self.varies.get(address).is_some() {
+        let hash = address.variant_hash(accepted);
+        let filled = |f: &Filling| f.hash == hash && f.epoch == self.epoch(f.owner);
+        let known = || {
+            self.varies.get(address).is_some()
+                || self.of_address(address, hash).is_some()
+                || self.fills.iter().any(filled)
+        };
+        if !served && known() {
             address.with_encodings(accepted)
         } else {
             address.clone()
@@ -607,8 +640,7 @@ impl<V: Clone> Cache<V> {
     /// Запись по ключу или, пока варианта нет, прежний общий ответ: он не сжат
     /// и годится всем.
     fn spare(&self, key: &Key, now_us: u64) -> Option<&Entry<V>> {
-        let same = |e: &&Entry<V>| e.key.owner == key.owner && e.key.bytes == key.bytes;
-        let of = |hash: u64| self.slots[*self.index.get(&hash)?].as_ref().filter(same);
+        let of = |hash: u64| self.slots[self.of_address(key, hash)?].as_ref();
         let mut found = [key.hash, key.address].into_iter().filter_map(of);
         found.find(|e| now_us < e.error_until_us)
     }
@@ -706,8 +738,18 @@ impl<V: Clone> Cache<V> {
         // его место — новому, но освобождается оно после допуска.
         // Ответы того же адреса в другом виде — старая версия, и её место тоже
         // свободно: иначе с потерей пометки о сжатиях она вернулась бы.
-        let mut old = self.replaced(key);
-        old.extend(self.index.get(&key.hash));
+        let place = key.place(fresh.varies);
+        let mut old = self.replaced(&place);
+        // Тело этого ответа шло дольше, чем у запроса, начатого позже: прежняя
+        // версия новую не заменяет.
+        let same = self.of_address(&place, place.hash);
+        let newer = |&i: &usize| {
+            self.slots[i].as_ref().is_some_and(|e| e.aged.received_us > received_us)
+        };
+        if old.iter().chain(&same).any(newer) {
+            return Insert::Outdated(value);
+        }
+        old.extend(self.index.get(&place.hash));
         let Some(victims) = self.victims(key, frames, &old, now_us) else {
             return Insert::Rejected { value, evicted };
         };
@@ -720,12 +762,13 @@ impl<V: Clone> Cache<V> {
         for i in old.into_iter().chain(victims) {
             evicted.push(self.remove(i));
         }
-        if key.encodings.is_none() {
-            self.varies.remove(key.owner, key.hash);
+        if place.encodings.is_none() {
+            self.varies.remove(place.owner, place.hash);
         }
         let path = canonical(key.path());
+        let hash = place.hash;
         let entry = Entry {
-            key: key.clone(),
+            key: place,
             canonical: path_hash(&path),
             plain: path == key.path(),
             frames,
@@ -750,7 +793,7 @@ impl<V: Clone> Cache<V> {
                 self.slots.len() - 1
             }
         };
-        self.index.insert(key.hash, i);
+        self.index.insert(hash, i);
         self.used += frames;
         let o = self.owners.entry(key.owner).or_default();
         o.used += frames;
@@ -764,14 +807,9 @@ impl<V: Clone> Cache<V> {
         let others = if key.encodings.is_some() {
             vec![key.address]
         } else {
-            (0..VARIANTS).map(|set| key.with_encodings(set).hash).collect()
+            (0..VARIANTS).map(|set| key.variant_hash(set)).collect()
         };
-        let of_address = |&i: &usize| {
-            let own = |e: &Entry<V>| e.key.owner == key.owner && e.key.bytes == key.bytes;
-            self.slots[i].as_ref().is_some_and(own)
-        };
-        let found = others.iter().filter_map(|h| self.index.get(h).copied());
-        found.filter(of_address).collect()
+        others.iter().filter_map(|&h| self.of_address(key, h)).collect()
     }
 
     /// Жертвы CLOCK, освобождающие место под `frames` кадров, если новая

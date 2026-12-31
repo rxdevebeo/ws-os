@@ -334,9 +334,11 @@ fn setup_frame(
     let mut fp_area = t.fpu.snapshot(tid).ok_or(())?;
     let ctx = t.ctx;
     let alt = t.altstack;
-    let alt_top = (action.flags & SA_ONSTACK != 0 && !alt.disabled() && !alt.contains(ctx.rsp))
-        .then(|| alt.top());
-    let place = sigframe::place(ctx.rsp, alt_top, fp_area.len()).ok_or(())?;
+    let nested = alt.contains(ctx.rsp);
+    let alt_top =
+        (action.flags & SA_ONSTACK != 0 && !alt.disabled() && !nested).then(|| alt.top());
+    let floor = if nested || alt_top.is_some() { alt.sp() } else { 0 };
+    let place = sigframe::place(ctx.rsp, alt_top, floor, fp_area.len()).ok_or(())?;
     let xsave = super::fpu::xsave_mask();
     sigframe::mark_xstate(&mut fp_area, xsave);
 

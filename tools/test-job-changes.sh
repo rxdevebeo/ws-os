@@ -13,17 +13,17 @@ trap 'rm -rf -- "$work"' EXIT
 root=$work/root
 mkdir -p "$root/bin"
 gcc -Wall -Wextra -Werror -O2 -static userland/c/job-changes.c -o "$root/bin/job-changes"
-truncate -s 160M "$work/data.img"
-changing="setup protect rename back empty remove dots shorten"
+truncate -s 160M "$work/data.img" "$work/db.img"
+changing="setup protect map-shm remove-shm rename back empty remove dots shorten"
 {
-    printf 'volume = true\n\n[program.app]\ncommand = ["/bin/job-changes", "app"]\nprofile = "unrestricted"\n'
-    for job in setup reads protect rename back empty remove dots shorten; do
-        printf '\n[job.%s]\ncommand = ["/bin/job-changes", "%s"]\nprofile = "unrestricted"\nbefore = "app"\n' "$job" "$job"
+    printf 'volume = true\n\n[program.app]\ncommand = ["/bin/job-changes", "app"]\nprofile = "unrestricted"\ndb = true\n'
+    for job in setup reads protect map-shm remove-shm rename back empty remove dots shorten; do
+        printf '\n[job.%s]\ncommand = ["/bin/job-changes", "%s"]\nprofile = "unrestricted"\nbefore = "app"\ndb = true\ndata = "app"\n' "$job" "$job"
     done
 } >"$work/manifest.toml"
 (
     export ROOTFS=$root MANIFEST=$work/manifest.toml MEMORY=512M SMP=${SMP:-2}
-    export DISK= RELEASE_DISK= DATA_DISK=$work/data.img
+    export DISK= RELEASE_DISK= DATA_DISK=$work/data.img DB_DISK=$work/db.img
     start_server job-changes
     for ((i = 0; i < 180; ++i)); do
         grep -aq 'job shorten: exited with code' "$log" && break

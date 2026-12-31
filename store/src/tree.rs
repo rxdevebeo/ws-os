@@ -126,9 +126,11 @@ impl Nodes {
         }
         disk.read(p.block, buf)?;
         if self.open(who, p, buf) {
-            Ok(())
-        } else {
-            Err(Error::Corrupt("block seal"))
+            return Ok(());
+        }
+        match disk.read_other(p.block, buf) {
+            Ok(()) if self.open(who, p, buf) => Ok(()),
+            _ => Err(Error::Corrupt("block seal")),
         }
     }
 

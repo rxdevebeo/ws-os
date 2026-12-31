@@ -119,6 +119,7 @@ fault-budget  full   partial  P12        tools/test-fault-budget.sh
 dead-neighbours full partial  P12        tools/test-dead-neighbours.sh
 loop-crowd    full   partial  P12        tools/test-loop-crowd.sh
 purge-flood   full   partial  P12        tools/test-purge-flood.sh
+accept-crowd  full   -        -          tools/test-accept-crowd.sh
 lost-request  full   partial  P12        tools/test-lost-request.sh
 unread-body   full   partial  P12        tools/test-unread-body.sh
 busy-neighbours full partial  P12        tools/test-busy-neighbours.sh
@@ -175,6 +176,7 @@ secure-boot   full   -        -          tools/test-secure-boot.sh
 abi           full   -        -          tools/test-abi.sh
 abi-diff      full   -        -          tools/test-abi-diff.sh
 file-calls    full   -        -          tools/test-file-calls.sh
+file-rules    full   -        -          tools/test-file-rules.sh
 smp           full   -        -          tools/test-smp.sh
 tls           full   -        -          tools/test-tls.sh
 acme          full   -        -          tools/test-acme.sh

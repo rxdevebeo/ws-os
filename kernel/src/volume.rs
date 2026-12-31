@@ -442,7 +442,7 @@ pub fn lost_refusal() -> Option<String> {
     let lost = LOST.lock();
     (!lost.programs.is_empty()).then(|| {
         alloc::format!(
-            "system files of the volume are lost: {} (revoked keys, epochs or quarantine may be in them): restore the volume, or accept the loss with ssh HOST boot clear --lost",
+            "system files of the volume are lost: {} (revoked keys, epochs, quarantine or an unfinished migration may be in them): restore the volume, or accept the loss with ssh HOST boot clear --lost",
             lost.programs.join(", ")
         )
     })

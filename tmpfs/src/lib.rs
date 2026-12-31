@@ -120,6 +120,21 @@ impl Names {
     pub fn links(&self) -> u32 {
         self.links.load(Relaxed)
     }
+
+    /// У файла стало именем больше; `mode` и `ino` — для первого. Ответ —
+    /// номер файла.
+    pub fn add(&self, mode: u32, ino: u64) -> u64 {
+        if self.links.fetch_add(1, Relaxed) == 0 {
+            self.mode.store(mode, Relaxed);
+            let _ = self.ino.compare_exchange(0, ino, Relaxed, Relaxed);
+        }
+        self.ino.load(Relaxed)
+    }
+
+    /// Имени не стало.
+    pub fn remove(&self) {
+        self.links.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Сколько раз каталог перенесли или удалили (во всех деревьях, с единицы).
@@ -222,19 +237,14 @@ impl<F: FileData> Node<'_, F> {
 
     /// У содержимого стало именем больше: номер и права — общие с прежними.
     fn named(&mut self) {
-        let Some(n) = self.names() else { return };
-        if n.links.fetch_add(1, Relaxed) == 0 {
-            n.mode.store(self.mode, Relaxed);
-            let _ = n.ino.compare_exchange(0, self.ino, Relaxed, Relaxed);
-        }
-        let ino = n.ino.load(Relaxed);
-        self.ino = ino;
+        let ino = self.names().map(|n| n.add(self.mode, self.ino));
+        self.ino = ino.unwrap_or(self.ino);
     }
 
     /// Имени не стало.
     fn unnamed(&self) {
         if let Some(n) = self.names() {
-            n.links.fetch_sub(1, Relaxed);
+            n.remove();
         }
     }
 
@@ -714,18 +724,30 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
         if path.len() > PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
-        self.find_full(normalize(cwd, path), wants_dir(path), follow)
+        self.find_full(join(cwd, path), wants_dir(path), follow)
     }
 
-    /// [`Look::find`] по готовому полному пути; `dir` — путь требовал каталога
-    /// ([`wants_dir`]).
+    /// [`Look::find`] по полному пути из [`join`]; `dir` — путь требовал
+    /// каталога ([`wants_dir`]).
     pub fn find_full(
+        &self,
+        full: String,
+        dir: bool,
+        follow: bool,
+    ) -> Result<(String, &'t Node<'d, F>), i64> {
+        self.find_in(full, dir, follow).map(|(path, node, _)| (path, node))
+    }
+
+    /// [`Look::find_full`] вместе с номером каталога, в котором узел лежит (у
+    /// корня — 0): по нему файл найдётся и после переноса каталога.
+    pub fn find_in(
         &self,
         mut full: String,
         mut dir: bool,
         follow: bool,
-    ) -> Result<(String, &'t Node<'d, F>), i64> {
+    ) -> Result<(String, &'t Node<'d, F>, u64), i64> {
         let mut node = self.node("/").ok_or(-ENOENT)?;
+        let mut parent = 0;
         let mut links = 0;
         // Сколько байт `full` уже пройдено: в пройденном ссылок нет.
         let mut done = 0;
@@ -738,6 +760,28 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
                 .find('/')
                 .map_or(full.len(), |i| done + 1 + i);
             let last = end == full.len();
+            if &full[done..end] == "/.." {
+                // Всё, что раньше, уже пройдено: ссылок там нет.
+                walked += end;
+                if walked > MAX_WALK {
+                    return Err(-ELOOP);
+                }
+                let up = parent_of(&full[..done]);
+                let mut to = String::from(if up == "/" { "" } else { up });
+                done = to.len();
+                to.push_str(&full[end..]);
+                if to.is_empty() {
+                    to.push('/');
+                }
+                full = to;
+                let now = if done == 0 { "/" } else { &full[..done] };
+                node = self.node(now).ok_or(-ENOENT)?;
+                parent = 0;
+                if last && done > 0 {
+                    parent = self.node(parent_of(now)).ok_or(-ENOENT)?.ino;
+                }
+                continue;
+            }
             let next = self.step(node.ino, &full[..end]).ok_or(-ENOENT)?;
             match &next.kind {
                 Kind::Symlink(target) if !last || follow => {
@@ -747,7 +791,7 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
                     if links > MAX_LINKS || walked > MAX_WALK {
                         return Err(-ELOOP);
                     }
-                    let mut to = normalize(parent_of(&full[..end]), target);
+                    let mut to = join(parent_of(&full[..end]), target);
                     if to.len() + full.len() - end > PATH_MAX {
                         return Err(-ENAMETOOLONG);
                     }
@@ -760,6 +804,7 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
                     node = self.node("/").ok_or(-ENOENT)?;
                 }
                 _ => {
+                    parent = node.ino;
                     node = next;
                     done = end;
                 }
@@ -768,47 +813,45 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
         if dir && !matches!(node.kind, Kind::Dir) {
             return Err(-ENOTDIR);
         }
-        Ok((full, node))
+        Ok((full, node, parent))
     }
 
     /// Путь в поддереве `mount`, узлов которого в дереве нет (`/files`), если
     /// к нему ведут ссылки пути `path`: каталог выпуска может указывать туда.
     /// `None` — путь остаётся в дереве. `follow` — как у [`Tree::lookup`].
     pub fn enters(&self, path: &str, mount: &str, follow: bool) -> Option<String> {
-        let mut rest = normalize("/", path);
-        let mut walked = 0;
-        for _ in 0..=MAX_LINKS {
-            if walked > MAX_WALK {
-                return None;
-            }
+        let mut rest = join("/", path);
+        let (mut walked, mut links) = (0, 0);
+        while walked <= MAX_WALK && links <= MAX_LINKS && rest.len() <= PATH_MAX {
             if under(&rest, mount) {
-                return Some(rest);
+                // Ссылок в поддереве нет: `..` там — просто шаг назад.
+                return Some(normalize("/", &rest)).filter(|p| under(p, mount));
             }
-            // Первая ссылка пути; без неё путь из дерева не выйдет.
+            // Первая ссылка пути или первый шаг назад.
             let mut node = self.node("/")?;
             let mut done = 0;
-            let (end, target) = loop {
+            let (end, next) = loop {
                 if rest == "/" || done >= rest.len() || !matches!(node.kind, Kind::Dir) {
                     return None;
                 }
                 let end = rest[done + 1..]
                     .find('/')
                     .map_or(rest.len(), |i| done + 1 + i);
+                if &rest[done..end] == "/.." {
+                    break (end, String::from(parent_of(&rest[..done])));
+                }
                 if end == rest.len() && !follow {
                     return None;
                 }
                 node = self.step(node.ino, &rest[..end])?;
                 if let Kind::Symlink(target) = &node.kind {
-                    break (end, target);
+                    links += 1;
+                    break (end, join(parent_of(&rest[..end]), target));
                 }
                 done = end;
             };
             walked += end;
-            let next = normalize(parent_of(&rest[..end]), target);
-            rest = normalize("/", &alloc::format!("{next}{}", &rest[end..]));
-            if rest.len() > PATH_MAX {
-                return None;
-            }
+            rest = join("/", &alloc::format!("{next}{}", &rest[end..]));
         }
         None
     }
@@ -857,7 +900,43 @@ pub fn wants_dir(path: &str) -> bool {
     path == "." || path.ends_with('/') || path.ends_with("/.")
 }
 
-/// Абсолютный путь без `.`, `..` и лишних `/` (символьные ссылки не раскрываются).
+/// Полный путь `path` от каталога `cwd` без `.` и лишних `/`. `cwd` — путь без
+/// ссылок, и `..` сразу за ним снимает его последнее имя. А `..` после имени из
+/// `path` остаётся: это каталог над тем, куда имя ведёт, — оно бывает ссылкой,
+/// файлом, или его нет вовсе.
+pub fn join(cwd: &str, path: &str) -> String {
+    if !has_up(path) {
+        return normalize(cwd, path);
+    }
+    let mut out = String::with_capacity(cwd.len() + path.len() + 2);
+    if !path.starts_with('/') {
+        out.push_str(cwd.trim_end_matches('/'));
+    }
+    let mut named = false;
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." if !named => out.truncate(out.rfind('/').unwrap_or(0)),
+            c => {
+                named = true;
+                out.push('/');
+                out.push_str(c);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Есть ли в пути шаг назад (`..`).
+pub fn has_up(path: &str) -> bool {
+    path.split('/').any(|c| c == "..")
+}
+
+/// Абсолютный путь без `.`, `..` и лишних `/`. Ссылки не раскрываются, поэтому
+/// для пути программы с `..` нужен [`join`].
 pub fn normalize(cwd: &str, path: &str) -> String {
     let full = if path.starts_with('/') { "" } else { cwd };
     let mut out = String::with_capacity(full.len() + path.len() + 2);
@@ -1164,7 +1243,7 @@ impl<'d, F: FileData> Tree<'d, F> {
     }
 
     /// Дерево нынешними глазами ([`Tree::view_bound`]).
-    fn look(&self) -> Look<'_, 'd, F> {
+    pub fn look(&self) -> Look<'_, 'd, F> {
         self.seen_by(self.generation, self.binds.as_deref())
     }
 
@@ -1534,11 +1613,15 @@ impl<'d, F: FileData> Tree<'d, F> {
         if path.len() > PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
-        let full = normalize(cwd, path);
+        let full = join(cwd, path);
         if full == "/" {
             return Err(-EBUSY);
         }
         let name = full.rsplit('/').next().unwrap_or("");
+        // Имени нет: путь ведёт к каталогу, который уже есть.
+        if name == ".." {
+            return self.lookup("/", &full, true).and(Err(-EEXIST));
+        }
         if name.len() > NAME_MAX {
             return Err(-ENAMETOOLONG);
         }
@@ -1791,6 +1874,13 @@ impl<'d, F: FileData> Tree<'d, F> {
         }
     }
 
+    /// Ссылка `path` — второе имя ссылки с номером `ino`.
+    pub fn set_link_ino(&mut self, path: &str, ino: u64) {
+        if let Some(n) = self.node_mut(path).filter(|n| matches!(n.kind, Kind::Symlink(_))) {
+            n.ino = ino;
+        }
+    }
+
     /// Состав каталога, где лежит `path`, изменился.
     fn touch_parent(&mut self, path: &str) {
         let now = (self.clock)();
@@ -1902,7 +1992,11 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// когда путь внутри, возможно, выйдет за [`PATH_MAX`].
     pub fn rename(&mut self, from: &str, to: &str, noreplace: bool) -> Result<(), i64> {
         if from == to {
-            return Ok(());
+            return match self.node(from) {
+                None => Err(-ENOENT),
+                Some(_) if noreplace => Err(-EEXIST),
+                Some(_) => Ok(()),
+            };
         }
         // Корень тома — точка монтирования: перенос забрал бы данные из тома.
         if from == "/" || to == "/" || self.is_mount(from) || self.is_mount(to) {

@@ -1473,3 +1473,72 @@ fn a_directory_is_found_by_its_number() {
     let mine = View { mounts: vec![("/data".into(), "/data/.apps/b".into())], foreign: vec!["/data/.apps".into()], ..View::default() };
     assert_eq!(t.seen_by(0, Some(&mine)).dir_path(theirs, "/data/secret"), None);
 }
+
+/// `..` — каталог над тем, куда привела часть пути перед ним, а не путь без
+/// двух последних имён: иначе `unlink` удалял бы другой файл.
+#[test]
+fn two_dots_step_back_from_where_a_link_leads() {
+    use wsos_tmpfs::{EEXIST, ENOENT, ENOTDIR, Kind, join};
+    let (mut t, _) = wsos_tmpfs::Tree::<wsos_tmpfs::check::TestFile>::from_cpio(&[], 32, |_| true);
+    let link = |to: &str| Kind::Symlink(to.into());
+    for (path, kind) in [
+        ("/a", Kind::Dir),
+        ("/a/item", Kind::File(b"A")),
+        ("/b", Kind::Dir),
+        ("/b/sub", Kind::Dir),
+        ("/b/item", Kind::File(b"B")),
+        ("/a/go", link("../b/sub")),
+        ("/a/far", link("/b/sub")),
+        ("/a/chain", link("go/../item")),
+        ("/a/up", link("go/..")),
+        ("/a/lost", link("none/../item")),
+        ("/a/new", link("go/../made")),
+    ] {
+        t.insert(path.into(), kind, 0o644).unwrap();
+    }
+    for (path, canon) in [
+        ("/a/go/../item", Ok("/b/item")),
+        ("/a/far/../item", Ok("/b/item")),
+        ("/a/go/../../a/item", Ok("/a/item")),
+        ("/a/go/../../../../a/./item", Ok("/a/item")),
+        ("/a/chain", Ok("/b/item")),
+        ("/a/up/item", Ok("/b/item")),
+        ("/a/go/..", Ok("/b")),
+        ("/b/..", Ok("/")),
+        ("../item", Ok("/a/item")),
+        ("../go/../item", Ok("/b/item")),
+        ("/a/none/../item", Err(-ENOENT)),
+        ("/a/item/../item", Err(-ENOTDIR)),
+        ("/a/item/..", Err(-ENOTDIR)),
+        ("/a/lost", Err(-ENOENT)),
+    ] {
+        let found = t.lookup("/a/sub", path, true).map(|(canon, _)| canon);
+        assert_eq!(found.as_deref().map_err(|e| *e), canon, "{path}");
+    }
+    let parent = |path: &str| t.look().find_in(join("/", path), false, true).unwrap().2;
+    let ino = |path: &str| t.lookup("/", path, true).unwrap().1.ino;
+    for (path, dir) in [("/a/go/../item", "/b"), ("/a/chain", "/b"), ("/a/go/..", "/"), ("/b/sub/..", "/")] {
+        assert_eq!(parent(path), ino(dir), "{path}");
+    }
+    assert_eq!((parent("/"), parent("/b/..")), (0, 0));
+    for (path, canon) in [
+        ("/a/go/../made", Ok("/b/made")),
+        ("/a/new", Ok("/b/made")),
+        ("/a/none/../made", Err(-ENOENT)),
+        ("/a/go/..", Err(-EEXIST)),
+        ("/a/none/..", Err(-ENOENT)),
+    ] {
+        assert_eq!(t.create_path("/", path).as_deref().map_err(|e| *e), canon, "{path}");
+    }
+}
+
+/// Перенос на то же имя ничего не меняет, но занятым оно остаётся.
+#[test]
+fn a_name_is_taken_by_itself() {
+    use wsos_tmpfs::{EEXIST, ENOENT, Kind};
+    let (mut t, _) = wsos_tmpfs::Tree::<wsos_tmpfs::check::TestFile>::from_cpio(&[], 8, |_| true);
+    t.insert("/a".into(), Kind::Dir, 0o755).unwrap();
+    assert_eq!(t.rename("/a", "/a", false), Ok(()));
+    assert_eq!(t.rename("/a", "/a", true), Err(-EEXIST));
+    assert_eq!(t.rename("/b", "/b", false), Err(-ENOENT));
+}

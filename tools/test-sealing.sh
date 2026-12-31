@@ -697,7 +697,8 @@ if part accepted; then
     spare=$(console vault spare | head -1)
     take own
     opened
-    retry 30 grep -q "the TPM remembers state" <<<"$(sleep 3; console vault)" || fail "счётчик не заведён: $(console vault)"
+    remembered() { grep -q "the TPM remembers state" <<<"$(console vault)"; }
+    retry 30 remembered || fail "счётчик не заведён: $(console vault)"
     off
     cp --sparse=always "$DATA_DISK" "$work/before-code.img"
     boot

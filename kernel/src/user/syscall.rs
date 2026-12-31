@@ -51,6 +51,7 @@ const SYS_PREADV2: u64 = 327;
 const SYS_PWRITEV2: u64 = 328;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
 const SYS_READLINK: u64 = 89;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_OPENAT: u64 = 257;
@@ -470,6 +471,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETDENTS64 => files::getdents64(t, a0, a1, a2),
         SYS_GETCWD => files::getcwd(t, a0, a1),
         SYS_CHDIR => files::chdir(t, a0),
+        SYS_FCHDIR => files::fchdir(t, a0),
         SYS_DUP => files::dup(t, a0, None, false),
         SYS_DUP2 => dup_to(t, a0, a1, false).await,
         // dup3 на тот же номер — EINVAL (Linux), а не тихий dup2.
@@ -498,8 +500,8 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_RENAMEAT2 => files::renameat(t, int(a0), a1, int(a2), a3, a4),
         SYS_SYMLINK => files::symlinkat(t, a0, AT_FDCWD, a1),
         SYS_SYMLINKAT => files::symlinkat(t, a0, int(a1), a2),
-        SYS_LINK => files::linkat(t, AT_FDCWD, a0, AT_FDCWD, a1).await,
-        SYS_LINKAT => files::linkat(t, int(a0), a1, int(a2), a3).await,
+        SYS_LINK => files::linkat(t, (AT_FDCWD, a0), (AT_FDCWD, a1), 0).await,
+        SYS_LINKAT => files::linkat(t, (int(a0), a1), (int(a2), a3), a4 & 0xffff_ffff).await,
         SYS_TRUNCATE => files::truncate(t, a0, a1).await,
         SYS_FTRUNCATE => files::ftruncate(t, a0, a1).await,
         SYS_CHMOD => files::fchmodat(t, AT_FDCWD, a0, a1, 0),
@@ -604,10 +606,10 @@ pub async fn dispatch(t: &mut Thread) {
             Err(e) => e,
         },
         SYS_ACCEPT => {
-            blocking_with(t, a0, false, false, |t| socket::accept(t, a0, a1, a2, 0)).await
+            accept(t, a0, |t| socket::accept(t, a0, a1, a2, 0)).await
         }
         SYS_ACCEPT4 => {
-            blocking_with(t, a0, false, false, |t| socket::accept(t, a0, a1, a2, a3)).await
+            accept(t, a0, |t| socket::accept(t, a0, a1, a2, a3)).await
         }
         SYS_RECVFROM => {
             let dontwait = a3 & socket::MSG_DONTWAIT != 0;
@@ -964,6 +966,9 @@ async fn send_db(t: &mut Thread, out: u64, from: Arc<files::OpenFile>, ptr: u64,
     let Some(to) = files::get(t, out) else {
         return -files::EBADF;
     };
+    if let Err(e) = to.check_access(true, false) {
+        return e;
+    }
     loop {
         let portion = match super::dbfile::portion(t, &from, ptr, len).await {
             Ok(p) => p,
@@ -1285,14 +1290,34 @@ async fn blocking_with(
     if r != -files::EAGAIN || dontwait {
         return r;
     }
+    waiting(t, fd, write, |_| poll::Change::default(), op).await
+}
+
+/// `accept` (`op`) в свою очередь: соединение будит один поток из ждущих.
+async fn accept(t: &mut Thread, fd: u64, mut op: impl FnMut(&mut Thread) -> i64) -> i64 {
+    let r = op(t);
+    if r != -files::EAGAIN {
+        return r;
+    }
+    waiting(t, fd, false, poll::Change::in_turn, op).await
+}
+
+/// `op` ответил `EAGAIN`: ждать изменения (`change`) и повторять.
+async fn waiting(
+    t: &mut Thread,
+    fd: u64,
+    write: bool,
+    change: impl FnOnce(&Arc<files::OpenFile>) -> poll::Change,
+    op: impl FnMut(&mut Thread) -> i64,
+) -> i64 {
     // Ждать и повторять — с тем же файлом: пока вызов ждёт, другой поток мог
     // закрыть дескриптор, и под его номером уже другой файл. Прерванный
     // сигналом вызов сюда не возвращается: `pinned` снимает цикл потока.
     let Some(file) = files::get(t, fd) else {
-        return r;
+        return -files::EAGAIN;
     };
     let added = t.pinned.add(fd, &file);
-    let r = wait_and_retry(t, &file, write, op).await;
+    let r = wait_and_retry(t, &file, write, change(&file), op).await;
     if added {
         t.pinned.remove(fd);
     }
@@ -1304,9 +1329,9 @@ async fn wait_and_retry(
     t: &mut Thread,
     file: &Arc<files::OpenFile>,
     write: bool,
+    mut change: poll::Change,
     mut op: impl FnMut(&mut Thread) -> i64,
 ) -> i64 {
-    let mut change = poll::Change::default();
     let mut deadline = None;
     loop {
         if file.nonblocking() {
@@ -1670,6 +1695,7 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
                 events,
                 data,
                 reported: None,
+                given: (0, 0),
                 fired: false,
                 quiet: None,
                 waiting: None,
@@ -1699,11 +1725,13 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
 /// Ждёт событий: готовые сразу, иначе до изменения готовности или тайм-аута
 /// (`None` — без тайм-аута, `Some(0)` — не ждать).
 /// Готовые события epoll — не больше `max` (≤ 4096) записей `epoll_event`
-/// по 12 байт; `None` — не хватило памяти. Без ожидания и без памяти
-/// программы: годится и для других ядер (`user::fast`).
-pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Vec<u8>> {
+/// по 12 байт — и номер сбора ([`poll::Epoll::undelivered`]); `None` — не
+/// хватило памяти. Без ожидания и без памяти программы: годится и для других
+/// ядер (`user::fast`).
+pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
     let mut out = crate::memory::try_with_capacity::<u8>(max as usize * 12)?;
     let mut list = ep.interests.lock();
+    let number = ep.collect_number();
     let mut scanned = 0;
     let mut full = false;
     let mut pass = poll::Pass::default();
@@ -1724,6 +1752,7 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
             i.readiness(&mut pass)
         };
         if r != 0 {
+            i.given = (number, (out.len() / 12) as u32);
             out.extend_from_slice(&r.to_le_bytes());
             out.extend_from_slice(&i.data.to_le_bytes());
             i.fired = i.events & poll::EPOLLONESHOT != 0;
@@ -1736,7 +1765,27 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
         list.rotate_left(scanned);
     }
     // Собранное отдаётся и при нехватке: эти события уже отмечены.
-    (!out.is_empty() || !pass.short()).then_some(out)
+    (!out.is_empty() || !pass.short()).then_some((out, number))
+}
+
+/// Выдаёт программе собранные события. Массив доступен не весь — число
+/// вошедших целиком, остальные достанутся следующему вызову.
+fn epoll_deliver(t: &Thread, ep: &poll::Epoll, to: u64, out: &[u8], number: u32) -> i64 {
+    let events = out.as_chunks::<12>().0;
+    let mut space = t.proc.space.lock();
+    if space.write(to, out).is_ok() {
+        return events.len() as i64;
+    }
+    let mut done = 0;
+    while events
+        .get(done)
+        .is_some_and(|e| space.write(to.wrapping_add(done as u64 * 12), e).is_ok())
+    {
+        done += 1;
+    }
+    drop(space);
+    ep.undelivered(number, done as u32);
+    if done > 0 { done as i64 } else { -EFAULT }
 }
 
 /// epoll_pwait и epoll_pwait2: ожидание с маской сигналов из памяти программы.
@@ -1781,14 +1830,11 @@ async fn epoll_wait(
         let files::FileKind::Epoll(ep) = &ep_file.kind else {
             unreachable!()
         };
-        let Some(out) = epoll_collect(ep, max) else {
+        let Some((out, number)) = epoll_collect(ep, max) else {
             return -ENOMEM;
         };
         if !out.is_empty() {
-            return match t.proc.space.lock().write(events, &out) {
-                Ok(()) => (out.len() / 12) as i64,
-                Err(_) => -EFAULT,
-            };
+            return epoll_deliver(t, ep, events, &out, number);
         }
         if deadline.is_some_and(|d| time::uptime_us() >= d) || t.proc.exiting() {
             return 0;

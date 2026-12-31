@@ -1086,7 +1086,7 @@ async fn exchange(
         buf.drain(..end);
     };
     let rtt_us = clock::now_us() - sent_at;
-    let Some(mut capture) = guard.capture(&response, &buf[..end], traced) else {
+    let Some(mut capture) = guard.capture(&response, &buf[..end], traced, up.generation()) else {
         return Ok(rtt_us);
     };
     let Body::Length(mut left) = response.body else {

@@ -450,6 +450,11 @@ impl Disk for Disks {
         }
     }
 
+    fn read_other(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        let disk = self.pair_mut().and_then(|p| p.half(true));
+        disk.ok_or(Error::Io)?.read(block, buf)
+    }
+
     fn write(&mut self, _: u64, _: &Block) -> Result<(), Error> {
         Err(Error::Invalid("the volume is written by its commits"))
     }

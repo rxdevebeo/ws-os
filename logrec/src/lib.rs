@@ -447,7 +447,13 @@ impl<'a> Record<'a> {
             control_free(name, out)?;
             write!(out, "[{pid}]: ")?;
         }
-        control_free(self.message, out)?;
+        if self.get(QUOTES).is_some() {
+            // Чужие слова внутри строки ядра: перевод строки в имени файла
+            // начал бы вторую строку, с виду — запись ядра.
+            one_line(self.message, out)?;
+        } else {
+            control_free(self.message, out)?;
+        }
         for (key, value) in self.fields() {
             if key == QUOTES {
                 continue;
@@ -548,6 +554,18 @@ pub fn control_free(s: &str, out: &mut impl Write) -> fmt::Result {
         } else {
             out.write_char(c)?;
         }
+    }
+    Ok(())
+}
+
+/// То же одной строкой: переводы строки и табуляция — тоже кодом.
+fn one_line(s: &str, out: &mut impl Write) -> fmt::Result {
+    for (i, part) in s.split(['\n', '\t']).enumerate() {
+        if i > 0 {
+            let at = part.as_ptr() as usize - s.as_ptr() as usize - 1;
+            out.write_str(if s.as_bytes()[at] == b'\n' { "\\n" } else { "\\t" })?;
+        }
+        control_free(part, out)?;
     }
     Ok(())
 }

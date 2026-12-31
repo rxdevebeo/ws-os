@@ -388,7 +388,9 @@ wsos_resume_kernel:
     pop rbx
     ret
 
-// syscall: rcx = rip программы, r11 = rflags, стек — ещё программы.
+// syscall: rcx = rip программы, r11 = rflags, стек — ещё программы. `lfence`
+// после `swapgs`, как в заглушках векторов, здесь не нужен: вход всегда из
+// программы, ветвления перед `swapgs` нет, и предсказать его мимо нечему.
 .global wsos_syscall_entry
 wsos_syscall_entry:
     swapgs

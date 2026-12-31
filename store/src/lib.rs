@@ -95,6 +95,11 @@ pub trait Disk {
     fn read_many(&mut self, items: &mut [(u64, Box<Block>)]) -> Result<(), Error> {
         items.iter_mut().try_for_each(|(b, buf)| self.read(*b, buf))
     }
+    /// Другая копия блока, чья печать не сошлась: у зеркала — со второй
+    /// половины. `Err` — копия одна.
+    fn read_other(&mut self, _block: u64, _buf: &mut Block) -> Result<(), Error> {
+        Err(Error::Io)
+    }
 }
 
 /// Длиннее пути не бывает, байт.

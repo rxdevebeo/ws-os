@@ -18,8 +18,9 @@ use crate::memory::try_zeroed as buffer;
 use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -157,41 +158,48 @@ pub enum FileKind {
 /// `moves` — при каком [`wsos_tmpfs::dir_moves`] каталог лежал по пути
 /// дескриптора: пока оно то же, искать его заново не нужно. 0 — не проверяли.
 ///
-/// `times` — метки, которые у каталога видели последними: удалённого в дереве
-/// нет, а открытый дескриптор их показывает и меняет.
+/// `meta` — права и метки, общие для всех, кто каталог открыл: удалённого в
+/// дереве нет, а дескрипторы показывают их и меняют.
 pub struct Seen {
     name: IrqMutex<Option<(u64, Box<str>)>>,
     moves: AtomicU64,
-    times: [AtomicI64; 2],
+    meta: Arc<DirMeta>,
 }
 
 impl Seen {
-    pub fn new(times: fs::Times) -> Self {
+    /// Каталог `node`, найденный в дереве.
+    pub fn new(node: &Node) -> Self {
+        Self::of(DirMeta::of(node.ino, node.mode(), node.times))
+    }
+
+    fn of(meta: Arc<DirMeta>) -> Self {
         Self {
             name: IrqMutex::new("dir place", None),
             moves: AtomicU64::new(0),
-            times: [times.mtime, times.ctime].map(AtomicI64::new),
+            meta,
         }
     }
 
-    /// Каталог только что найден по своему пути, и дерево ещё заперто.
-    pub fn found(times: fs::Times) -> Self {
-        let seen = Self::new(times);
+    /// То же, пока дерево ещё заперто.
+    pub fn found(node: &Node) -> Self {
+        let seen = Self::new(node);
         seen.moves.store(wsos_tmpfs::dir_moves(), Ordering::Relaxed);
         seen
     }
 
-    /// Метки каталога: `now` — нынешние, `None` — его уже удалили.
-    pub fn times(&self, now: Option<fs::Times>) -> fs::Times {
-        let [mtime, ctime] = &self.times;
-        if let Some(now) = now {
-            mtime.store(now.mtime, Ordering::Relaxed);
-            ctime.store(now.ctime, Ordering::Relaxed);
+    /// Тот же каталог для другого открытия.
+    fn again(&self) -> Self {
+        let seen = Self::of(self.meta.clone());
+        seen.moves.store(self.moves.load(Ordering::Relaxed), Ordering::Relaxed);
+        seen
+    }
+
+    /// Права и метки каталога; `now` — его узел, `None` — его уже удалили.
+    pub fn meta(&self, now: Option<&Node>) -> (u32, fs::Times) {
+        if let Some(node) = now {
+            self.meta.set(node.mode(), node.times);
         }
-        fs::Times {
-            mtime: mtime.load(Ordering::Relaxed),
-            ctime: ctime.load(Ordering::Relaxed),
-        }
+        self.meta.get()
     }
 
     fn at(&self, pos: u64) -> Option<Box<str>> {
@@ -201,6 +209,62 @@ impl Seen {
 
     pub fn set(&self, pos: u64, name: Option<Box<str>>) {
         *self.name.lock() = name.map(|n| (pos, n));
+    }
+}
+
+/// Права и метки открытого каталога, последние известные.
+struct DirMeta {
+    ino: u64,
+    mode: AtomicU32,
+    times: [AtomicI64; 2],
+}
+
+/// Открытые каталоги по номеру узла.
+static DIRS: IrqMutex<BTreeMap<u64, Weak<DirMeta>>> = IrqMutex::new("open dirs", BTreeMap::new());
+
+impl DirMeta {
+    /// Одни на все открытия каталога.
+    fn of(ino: u64, mode: u32, times: fs::Times) -> Arc<Self> {
+        let mut dirs = DIRS.lock();
+        if let Some(meta) = dirs.get(&ino).and_then(Weak::upgrade) {
+            return meta;
+        }
+        let meta = Arc::new(Self {
+            ino,
+            mode: AtomicU32::new(mode),
+            times: [times.mtime, times.ctime].map(AtomicI64::new),
+        });
+        dirs.insert(ino, Arc::downgrade(&meta));
+        meta
+    }
+
+    fn set(&self, mode: u32, times: fs::Times) {
+        self.mode.store(mode, Ordering::Relaxed);
+        self.times[0].store(times.mtime, Ordering::Relaxed);
+        self.times[1].store(times.ctime, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (u32, fs::Times) {
+        let [mtime, ctime] = self.times.each_ref().map(|t| t.load(Ordering::Relaxed));
+        (self.mode.load(Ordering::Relaxed), fs::Times { mtime, ctime })
+    }
+}
+
+impl Drop for DirMeta {
+    fn drop(&mut self) {
+        let mut dirs = DIRS.lock();
+        // Каталог уже могли открыть снова: запись тогда не наша.
+        if dirs.get(&self.ino).is_some_and(|w| core::ptr::eq(w.as_ptr(), self)) {
+            dirs.remove(&self.ino);
+        }
+    }
+}
+
+/// Каталог `node` удалён: кто его ещё держит, увидит последние права и метки.
+fn dir_removed(node: &Node) {
+    let open = DIRS.lock().get(&node.ino).and_then(Weak::upgrade);
+    if let Some(meta) = open {
+        meta.set(node.mode(), node.times);
     }
 }
 
@@ -232,10 +296,13 @@ pub struct OpenFile {
     /// Очередь вызовов с общей позицией: у вызова из нескольких порций между
     /// ними позицию не двигает никто (`syscall::write_file`, `read_file`).
     pub turn: AsyncLock,
-    /// Канонический путь (для fstat, getdents64, /proc/self/fd).
+    /// Канонический путь при открытии (для fstat, getdents64, /proc/self/fd).
     pub path: String,
-    /// Вид и права при открытии; у каталога без имени — нынешние.
-    mode: AtomicU32,
+    /// Номер каталога, в котором файл лежал: каталог могли перенести. 0 — не
+    /// известен.
+    pub dir: u64,
+    /// Вид и права при открытии.
+    mode: u32,
     pub ino: u64,
     /// Флаги open (O_NONBLOCK и O_APPEND меняет fcntl F_SETFL, O_NONBLOCK — и
     /// ioctl FIONBIO).
@@ -305,7 +372,10 @@ impl OpenFile {
     }
 
     pub fn mode(&self) -> u32 {
-        self.mode.load(Ordering::Relaxed)
+        match &self.kind {
+            FileKind::Dir(seen) => seen.meta(None).0,
+            _ => self.mode,
+        }
     }
 
     /// Права файла в памяти; `None` — имени у него не было.
@@ -390,7 +460,11 @@ pub struct FdTable {
     /// `None` — процесс HTTP: его таблицу ядро рассчитало само.
     heap: Option<Arc<super::budget::HeapBudget>>,
     charges: Vec<Option<super::budget::Charge>>,
-    pub cwd: String,
+    /// Номера, занятые под файлы, которые ещё открываются ([`Slot`]).
+    claimed: Vec<u32>,
+    /// Текущий каталог. Не строка: его могут перенести, а под прежним именем
+    /// — создать другой.
+    pub cwd: Arc<OpenFile>,
     /// Предел дескрипторов процесса (бюджет `fds` манифеста).
     pub limit: usize,
 }
@@ -452,28 +526,116 @@ const FREE_FDS: usize = 1024;
 const FREE_PATH: usize = 256;
 
 fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
+    opened(kind, path.to_string(), mode, 0, 0, 0)
+}
+
+/// Открытый файл: `ino` — его номер, `dir` — каталога, в котором он лежит.
+fn opened(kind: FileKind, path: String, mode: u32, ino: u64, dir: u64, flags: u64) -> Arc<OpenFile> {
     Arc::new(OpenFile {
         id: next_id(),
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
         turn: AsyncLock::new("file position"),
-        path: path.to_string(),
-        mode: AtomicU32::new(mode),
-        ino: 0,
-        flags: AtomicU32::new(0),
+        path,
+        dir,
+        mode,
+        ino,
+        flags: AtomicU32::new(flags as u32),
     })
+}
+
+/// Каталог, в котором программа начинает; `None` — такого нет.
+pub fn first_dir(policy: &crate::apps::Policy) -> Option<Arc<OpenFile>> {
+    // Процессы самого ядра (HTTP, SSH) — вне выпусков: файлов у них нет, и
+    // каталог их — как удалённый.
+    if policy.generation == u32::MAX {
+        const MODE: u32 = S_IFDIR | 0o555;
+        let seen = Seen::of(DirMeta::of(0, MODE, fs::Times::default()));
+        return Some(opened(FileKind::Dir(seen), "/".into(), MODE, 0, 0, 0));
+    }
+    let found = fs::with_view(policy.generation, policy.binds.as_ref(), |tree| {
+        tree.lookup("/", &policy.cwd, true)
+    });
+    let (path, node) = found.ok()?.ok()?;
+    matches!(node.kind, Kind::Dir)
+        .then(|| opened(FileKind::Dir(Seen::new(&node)), path, node.mode(), node.ino, 0, 0))
+}
+
+/// Номер дескриптора, занятый под файл до того, как `open` что-нибудь изменит:
+/// отказ в номере уже после создания или усечения оставил бы программе
+/// испорченный файл. Невыданный номер возвращается.
+pub struct Slot {
+    proc: Arc<super::Process>,
+    fd: usize,
+    cloexec: bool,
+    path: Option<String>,
+}
+
+impl Slot {
+    pub fn take(proc: &Arc<super::Process>, cloexec: bool) -> Result<Self, i64> {
+        let mut files = proc.files.lock();
+        let fd = files.free(0).ok_or(-EMFILE)?;
+        files.claimed.try_reserve(1).map_err(|_| -ENOMEM)?;
+        files.reserve(fd, 0)?;
+        files.claimed.push(fd as u32);
+        Ok(Self { proc: proc.clone(), fd, cloexec, path: None })
+    }
+
+    /// Путь файла: место под него тоже занимается заранее.
+    pub fn name(&mut self, path: String) -> Result<(), i64> {
+        if self.path.as_ref() != Some(&path) {
+            self.proc.files.lock().reserve(self.fd, path.capacity())?;
+            self.path = Some(path);
+        }
+        Ok(())
+    }
+
+    /// Файл — под занятый номер.
+    pub fn fill(mut self, kind: FileKind, mode: u32, ino: u64, dir: u64, flags: u64) -> i64 {
+        let path = self.path.take().unwrap_or_default();
+        self.put(opened(kind, path, mode, ino, dir, flags))
+    }
+
+    /// Принятое соединение — под занятый номер.
+    pub fn socket(self, s: super::socket::Socket, nonblock: bool) -> i64 {
+        let file = special(FileKind::Socket(s), "socket:", S_IFSOCK | 0o777);
+        if nonblock {
+            file.flags.store(O_NONBLOCK, Ordering::Relaxed);
+        }
+        self.put(file)
+    }
+
+    fn put(self, file: Arc<OpenFile>) -> i64 {
+        let mut files = self.proc.files.lock();
+        // Таблицу уже закрыли: процесс кончился.
+        if !files.unclaim(self.fd) {
+            drop(files);
+            return -EBADF;
+        }
+        files.set(self.fd, Some(Fd { file, cloexec: self.cloexec }));
+        self.fd as i64
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut files = self.proc.files.lock();
+        if files.unclaim(self.fd) {
+            files.set(self.fd, None);
+        }
+    }
 }
 
 impl FdTable {
     /// Таблица с пределом `limit` дескрипторов (из манифеста, не больше `MAX_FDS`).
-    /// `cwd` — существующий каталог, путь канонический.
-    pub fn new(limit: usize, heap: Arc<super::budget::HeapBudget>, cwd: String) -> Self {
+    pub fn new(limit: usize, heap: Arc<super::budget::HeapBudget>, cwd: Arc<OpenFile>) -> Self {
         let mut t = Self {
             fds: Vec::new(),
             epolls: Vec::new(),
             heap: Some(heap),
             charges: Vec::new(),
+            claimed: Vec::new(),
             cwd,
             limit: limit.clamp(3, MAX_FDS),
         };
@@ -491,7 +653,8 @@ impl FdTable {
             epolls: core::mem::take(&mut self.epolls),
             heap: self.heap.clone(),
             charges: core::mem::take(&mut self.charges),
-            cwd: String::new(),
+            claimed: core::mem::take(&mut self.claimed),
+            cwd: self.cwd.clone(),
             limit: self.limit,
         }
     }
@@ -605,18 +768,18 @@ impl FdTable {
         }
     }
 
-    /// Сколько кучи процесса стоит `file` в слоте `i`.
-    fn cost(i: usize, file: &OpenFile) -> usize {
-        match file.path.capacity() {
+    /// Сколько кучи процесса стоит файл с путём в `path` байт в слоте `i`.
+    fn cost(i: usize, path: usize) -> usize {
+        match path {
             path if i >= FREE_FDS => FILE_HEAP + path,
             path if path > FREE_PATH => path,
             _ => 0,
         }
     }
 
-    /// Готовит слот `i` под `file`: место в таблице и запись на кучу процесса
+    /// Готовит слот `i` под файл с путём в `path` байт: место в таблице и запись на кучу процесса
     /// вместо записи за прежний файл слота. После успеха слот занимают.
-    fn reserve(&mut self, i: usize, file: &OpenFile) -> Result<(), i64> {
+    fn reserve(&mut self, i: usize, path: usize) -> Result<(), i64> {
         if i >= self.fds.len() {
             let extra = i + 1 - self.fds.len();
             if !crate::memory::try_grow(&mut self.fds, extra) {
@@ -624,7 +787,7 @@ impl FdTable {
             }
             self.fds.resize(i + 1, None);
         }
-        let bytes = Self::cost(i, file);
+        let bytes = Self::cost(i, path);
         let Some(heap) = self.heap.as_ref().filter(|_| bytes > 0) else {
             if let Some(c) = self.charges.get_mut(i) {
                 *c = None;
@@ -643,10 +806,21 @@ impl FdTable {
         Ok(())
     }
 
+    /// Первый свободный номер не меньше `min`.
+    fn free(&self, min: usize) -> Option<usize> {
+        let free = |i: usize| self.fds.get(i).is_none_or(|f| f.is_none());
+        (min..self.limit).find(|&i| free(i) && !self.claimed.contains(&(i as u32)))
+    }
+
+    /// Номер `fd` больше не занят под открытие; `false` — и не был.
+    fn unclaim(&mut self, fd: usize) -> bool {
+        let at = self.claimed.iter().position(|&c| c as usize == fd);
+        at.map(|at| self.claimed.swap_remove(at)).is_some()
+    }
+
     fn install_at(&mut self, min: usize, file: Arc<OpenFile>, cloexec: bool) -> i64 {
-        let slot = (min..self.limit).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()));
-        let Some(i) = slot else { return -EMFILE };
-        if let Err(e) = self.reserve(i, &file) {
+        let Some(i) = self.free(min) else { return -EMFILE };
+        if let Err(e) = self.reserve(i, file.path.capacity()) {
             return e;
         }
         self.set(i, Some(Fd { file, cloexec }));
@@ -957,23 +1131,23 @@ fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
         }
         // Резолверу libc: DNS-серверы из DHCP и localhost, если в rootfs своих
         // файлов нет.
-        "/etc/resolv.conf" if fs_lookup(t, "/", path, true).is_err() => {
+        "/etc/resolv.conf" if resolve(t, path, true).is_err() => {
             let mut conf = String::new();
             for server in crate::net::dns_servers() {
                 let _ = writeln!(conf, "nameserver {server}");
             }
             text(conf)
         }
-        "/etc/hosts" if fs_lookup(t, "/", path, true).is_err() => text(String::from(
+        "/etc/hosts" if resolve(t, path, true).is_err() => text(String::from(
             "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
         )),
         // `getpwuid` и `getgrgid` (`os.userInfo()` в Node и Bun, `pwd` в
         // Python): программы работают с uid и gid 0 (`getuid`), домашний
         // каталог — `/`, как `HOME` в окружении программы.
-        "/etc/passwd" if fs_lookup(t, "/", path, true).is_err() => {
+        "/etc/passwd" if resolve(t, path, true).is_err() => {
             text(String::from("root:x:0:0:root:/:/bin/false\n"))
         }
-        "/etc/group" if fs_lookup(t, "/", path, true).is_err() => {
+        "/etc/group" if resolve(t, path, true).is_err() => {
             text(String::from("root:x:0:\n"))
         }
         "/proc/sys/vm/mmap_min_addr" => text(String::from("65536\n")),
@@ -1058,13 +1232,32 @@ pub fn read_path(t: &Thread, addr: u64) -> Result<String, i64> {
     String::from_utf8(buf).map_err(|_| -fs::ENOENT)
 }
 
-/// Нынешний путь файла `f`: каталог находится по номеру узла, где бы он теперь
-/// ни лежал, прочее — под именем, с которым открыт. `None` — каталога нет.
+/// Нынешний путь открытого каталога `f`, где бы он теперь ни лежал; `None` —
+/// его удалили.
 pub fn dir_now(tree: &fs::Look, f: &OpenFile) -> Option<String> {
-    match f.kind {
-        FileKind::Dir(_) if !dir_stands(tree, f) => tree.dir_path(f.ino, &f.path),
-        _ => Some(f.path.clone()),
+    match dir_stands(tree, f) {
+        true => Some(f.path.clone()),
+        false => tree.dir_path(f.ino, &f.path),
     }
+}
+
+/// Нынешний путь и узел открытого файла дерева; `None` — его удалили или
+/// заменили. Каталог находится по номеру, файл — под именем, с которым открыт,
+/// в том же каталоге, куда бы тот ни перенесли. Путь — без перехода по ссылке:
+/// файл заменили ссылкой — это уже не он (аудит 2026-12-16, M11).
+pub fn node_now<'t>(tree: &fs::Look<'t>, f: &OpenFile) -> Option<(String, &'t Node)> {
+    let at = |path: String| {
+        let found = tree.find_full(path, false, false).ok();
+        found.filter(|(_, node)| f.is_node(node))
+    };
+    if let FileKind::Dir(_) = f.kind {
+        return at(dir_now(tree, f)?);
+    }
+    at(f.path.clone()).or_else(|| {
+        let (was, name) = f.path.rsplit_once('/')?;
+        let dir = tree.dir_path(f.dir, if was.is_empty() { "/" } else { was })?;
+        at(alloc::format!("{}/{name}", dir.trim_end_matches('/')))
+    })
 }
 
 /// Лежит ли каталог `f` там же, где его открыли. Дерево ищет его заново, только
@@ -1084,13 +1277,16 @@ pub fn dir_stands(tree: &fs::Look, f: &OpenFile) -> bool {
     stands
 }
 
-/// Каталог, от которого считается относительный путь: cwd или каталог `dirfd`.
-pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
-    if path.starts_with('/') || dirfd == AT_FDCWD {
-        return Ok(t.proc.files.lock().cwd.clone());
-    }
-    let file = t.proc.files.lock().get(dirfd as u64).ok_or(-EBADF)?;
-    match file.kind {
+/// Каталог, от которого считается относительный путь: текущий или `dirfd`.
+fn base_dir(t: &Thread, dirfd: i64) -> Result<String, i64> {
+    let file = {
+        let files = t.proc.files.lock();
+        match dirfd {
+            AT_FDCWD => files.cwd.clone(),
+            _ => files.get(dirfd as u64).ok_or(-EBADF)?,
+        }
+    };
+    match &file.kind {
         FileKind::Dir(_) => {
             let policy = &t.proc.policy;
             let now = |tree: &mut fs::Tree| {
@@ -1098,9 +1294,84 @@ pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
             };
             fs_with(t, now)?.ok_or(-fs::ENOENT)
         }
-        FileKind::StoreDir(_) | FileKind::Fds => Ok(file.path.clone()),
+        FileKind::StoreDir(d) => d.now().map(|p| p.name()).ok_or(-fs::ENOENT),
+        FileKind::Fds => Ok(file.path.clone()),
         _ => Err(-fs::ENOTDIR),
     }
+}
+
+/// Полный путь программы без `.` и `..`; `/` в конце — путь требовал каталога
+/// ([`fs::wants_dir`]). `..` — каталог над тем, куда привела часть пути перед
+/// ним: она бывает ссылкой, файлом, или её нет.
+pub fn absolute(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
+    /// Байт пути, пройденных ради `..`, не больше: их число выбирает программа.
+    const MOST: usize = 16 * fs::PATH_MAX;
+    // Пустой путь — не «текущий каталог», кроме вызовов с AT_EMPTY_PATH.
+    if path.is_empty() {
+        return Err(-fs::ENOENT);
+    }
+    let mut full = match path.starts_with('/') {
+        true => fs::join("/", path),
+        false => fs::join(&base_dir(t, dirfd)?, path),
+    };
+    let mut walked = 0;
+    while fs::has_up(&full) {
+        let end = full.find("/../").unwrap_or(full.len() - 3);
+        walked += end;
+        if walked > MOST {
+            return Err(-fs::ELOOP);
+        }
+        let dir = dir_at(t, if end == 0 { "/" } else { &full[..end] })?;
+        full = fs::join(fs::parent_of(&dir), full[end + 3..].trim_start_matches('/'));
+    }
+    if fs::wants_dir(path) && full != "/" {
+        full.push('/');
+    }
+    Ok(full)
+}
+
+/// Канонический путь каталога по полному пути `path`: дерева, хранилища или
+/// самого ядра.
+fn dir_at(t: &Thread, path: &str) -> Result<String, i64> {
+    if let Some(f) = synthetic(t, path)? {
+        return match f.mode() & S_IFMT {
+            S_IFDIR => Ok(path.into()),
+            _ => Err(-fs::ENOTDIR),
+        };
+    }
+    if let Some(p) = stored::place(t, path, true)? {
+        return match stored::stat(&p)?.0 {
+            stored::DIR_MODE => Ok(p.name()),
+            _ => Err(-fs::ENOTDIR),
+        };
+    }
+    match resolve(t, path, true) {
+        Ok((canon, node)) if matches!(node.kind, Kind::Dir) => Ok(canon),
+        Ok(_) => Err(-fs::ENOTDIR),
+        // Каталогов ядра в дереве нет, а файлы в них есть.
+        Err(e) if e == -fs::ENOENT && is_synthetic_area(path) => Ok(path.into()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Путь имени, которое вызов создаёт, удаляет или переносит. `odd` — что
+/// ответить, если последняя часть пути — не имя: `.`, `..` или корень.
+fn name_arg(t: &Thread, dirfd: i64, addr: u64, odd: [i64; 3]) -> Result<String, i64> {
+    let path = read_path(t, addr)?;
+    let names = path.trim_end_matches('/');
+    let last = names.rsplit('/').next().unwrap_or("");
+    let code = match last {
+        "." => odd[0],
+        ".." => odd[1],
+        "" if !path.is_empty() => odd[2],
+        _ => return absolute(t, dirfd, &path),
+    };
+    // Сначала — ошибки пути до неё.
+    match &names[..names.len() - last.len()] {
+        "" => base_dir(t, dirfd)?,
+        head => dir_at(t, &absolute(t, dirfd, head)?)?,
+    };
+    Err(-code)
 }
 
 /// Дерево глазами процесса: его поколение и подмены `/data` и `/tmp`.
@@ -1108,33 +1379,29 @@ pub fn fs_with<R>(t: &Thread, f: impl FnOnce(&mut fs::Tree) -> R) -> Result<R, i
     fs::with_view(t.proc.policy.generation, t.proc.policy.binds.as_ref(), f)
 }
 
-/// Узел по пути глазами процесса (`Tree::lookup`).
-fn fs_lookup(t: &Thread, cwd: &str, path: &str, follow: bool) -> Result<(String, Node), i64> {
-    fs_with(t, |tree| tree.lookup(cwd, path, follow))?
+/// Узел по полному пути ([`absolute`]).
+fn resolve(t: &Thread, path: &str, follow: bool) -> Result<(String, Node), i64> {
+    fs_with(t, |tree| tree.lookup("/", path, follow))?
 }
 
-fn resolve(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<(String, Node), i64> {
-    // Пустой путь — не «текущий каталог», кроме вызовов с AT_EMPTY_PATH.
-    if path.is_empty() {
-        return Err(-fs::ENOENT);
-    }
-    let base = base_dir(t, dirfd, path)?;
-    fs_lookup(t, &base, path, follow)
-}
-
-/// Канонический путь того, что лежит по `path`, и каталог ли это.
+/// Канонический путь того, что лежит по полному пути `path`, и каталог ли это.
 pub fn whereabouts(t: &Thread, path: &str, follow: bool) -> Result<(String, bool), i64> {
-    let (full, node) = resolve(t, AT_FDCWD, path, follow)?;
+    let (full, node) = resolve(t, path, follow)?;
     Ok((full, matches!(node.kind, Kind::Dir)))
 }
 
 /// Канонический путь для нового узла `path` (родитель — существующий каталог).
-fn new_path(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
-    if path.is_empty() {
-        return Err(-fs::ENOENT);
-    }
-    let base = base_dir(t, dirfd, path)?;
-    fs_with(t, |tree| tree.new_path(&base, path))?
+fn new_path(t: &Thread, path: &str) -> Result<String, i64> {
+    fs_with(t, |tree| tree.new_path("/", path))?
+}
+
+/// Номер каталога, в котором лежит узел `canon`; 0 — у корня.
+fn parent_ino(t: &Thread, canon: &str) -> u64 {
+    let found = fs_with(t, |tree| {
+        let found = tree.look().find_full(fs::parent_of(canon).into(), true, false);
+        found.map_or(0, |(_, node)| node.ino)
+    });
+    found.unwrap_or(0)
 }
 
 /// Новый пустой файл по пути процесса `canon`, на его счёт: `/tmp` — свой
@@ -1209,10 +1476,8 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
         return -fs::EISDIR;
     }
     let cloexec = flags & O_CLOEXEC != 0;
-    let full = match base_dir(t, dirfd, &path) {
-        Ok(base) => fs::normalize(&base, &path),
-        Err(e) => return e,
-    };
+    let path = tri!(absolute(t, dirfd, &path));
+    let full = fs::normalize("/", &path);
     // Запись в /sys/wsos — только управляющему процессу из манифеста.
     let sys = match full.as_str() {
         "/sys/wsos/params" => Some(SysFile::Params),
@@ -1301,18 +1566,19 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
     let follow = flags & O_NOFOLLOW == 0 && !exclusive || fs::wants_dir(&path);
     // `O_CREAT` на готовый файл — ещё не запись: дальше его только читают.
     let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+    let mut slot = tri!(Slot::take(&t.proc, cloexec));
+    if let Some(p) = tri!(stored::place(t, &path, follow)) {
         let reads = !writing && flags & O_TRUNC == 0 && stored::stat(&p).is_ok();
         if modifies && !reads && t.proc.policy.data_read_only {
             data_refused(t, &full);
             return -EACCES;
         }
-        return stored::open(t, p, flags, cloexec).await;
+        return stored::open(t, p, flags, slot).await;
     }
     // Запись судится по настоящему месту файла: ссылка из выпуска в `/data`
     // (`wp-content/uploads` → `/data/uploads`) пишет в `/data`. FrankenPHP
     // открывает файл по пути со ссылкой, `php -S` — по `realpath`.
-    let found = resolve(t, dirfd, &path, follow);
+    let found = resolve(t, &path, follow);
     let (canon, node) = match found {
         Ok(_) if exclusive => return -fs::EEXIST,
         Ok(r) => r,
@@ -1321,17 +1587,14 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
                 return -EINVAL;
             }
             let umask = t.proc.umask.load(Ordering::Relaxed);
-            if path.is_empty() {
-                return -fs::ENOENT;
-            }
-            let place = base_dir(t, dirfd, &path)
-                .and_then(|base| fs_with(t, |tree| tree.create_path(&base, &path))?);
+            let place = fs_with(t, |tree| tree.create_path("/", &path)).flatten();
             let created = place.and_then(|canon| {
                 // До вставки: иначе после отказа в дереве остался бы пустой
                 // файл.
                 if write_denied(t, &canon) {
                     return Err(-EACCES);
                 }
+                slot.name(canon.clone())?;
                 let m = new_file(t, &canon)?;
                 let node = fs_with(t, |tree| {
                     tree.insert(
@@ -1350,13 +1613,17 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
         }
         Err(e) => return e,
     };
+    if matches!(node.kind, Kind::Dir) && (writing || flags & O_CREAT != 0) {
+        return -fs::EISDIR;
+    }
     let probe = flags & O_ACCMODE == 2 && flags & (O_CREAT | O_TRUNC | O_APPEND as u64) == 0;
     if modifies && write_refused(t, &canon, probe) {
         return -EACCES;
     }
+    tri!(slot.name(canon.clone()));
+    let dir = parent_ino(t, &canon);
     let kind = match &node.kind {
-        Kind::Dir if writing => return -fs::EISDIR,
-        Kind::Dir => FileKind::Dir(Seen::new(node.times)),
+        Kind::Dir => FileKind::Dir(Seen::new(&node)),
         _ if flags & O_DIRECTORY != 0 => return -fs::ENOTDIR,
         Kind::Symlink(_) => return -fs::ELOOP,
         Kind::File(data) if !writing && flags & O_TRUNC == 0 => FileKind::Data(Data::Static(data)),
@@ -1378,31 +1645,20 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
             FileKind::Mem(m)
         }
     };
-    install_file(&t.proc, kind, canon, node.mode(), node.ino, flags, cloexec)
+    slot.fill(kind, node.mode(), node.ino, dir, flags)
 }
 
-/// Открытый файл — в таблицу дескрипторов.
+/// Открытый файл дерева `node` из каталога номер `dir` — в таблицу
+/// дескрипторов.
 pub fn install_file(
     proc: &super::Process,
     kind: FileKind,
     path: String,
-    mode: u32,
-    ino: u64,
+    (mode, ino, dir): (u32, u64, u64),
     flags: u64,
-    cloexec: bool,
 ) -> i64 {
-    let file = Arc::new(OpenFile {
-        id: next_id(),
-        fds: AtomicU32::new(0),
-        kind,
-        pos: IrqMutex::new("file pos", 0),
-        turn: AsyncLock::new("file position"),
-        path,
-        mode: AtomicU32::new(mode),
-        ino,
-        flags: AtomicU32::new(flags as u32),
-    });
-    proc.files.lock().install(file, cloexec)
+    let file = opened(kind, path, mode, ino, dir, flags);
+    proc.files.lock().install(file, flags & O_CLOEXEC != 0)
 }
 
 pub fn close(t: &mut Thread, fd: u64) -> i64 {
@@ -1658,25 +1914,42 @@ pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64
         FileKind::Random => (len as usize).min(1 << 16),
         _ => (len as usize).min(1 << 20),
     };
+    // Что чтение снимает со входа, должно войти в буфер целиком: обратно не
+    // вернуть. О сокете — [`Socket::recv_to`](super::socket::Socket::recv_to).
+    let taken = match &f.kind {
+        FileKind::EventFd(_) | FileKind::TimerFd(_) => size.min(8),
+        FileKind::Inotify(i) => size.min(i.pending()),
+        _ => 0,
+    };
     // Начало буфера недоступно на запись — EFAULT сразу: иначе ядро сначала
     // готовит мегабайт (из /dev/urandom в отладочной сборке — секунды круга
     // исполнителя, tools/test-sysfuzz-glibc.sh) и выбрасывает его. Хвост буфера
     // проверяет запись: короткое чтение в частично отображённый буфер
     // законно, как в Linux.
-    if size > 0
-        && !t
-            .proc
-            .space
-            .lock()
-            .vma_at(buf)
-            .is_some_and(|v| v.prot.write)
-    {
-        return -EFAULT;
-    }
+    let ready = {
+        let mut space = t.proc.space.lock();
+        let ready = matches!(f.kind, FileKind::Socket(_)) && space.ready(buf, size);
+        if size > 0 && !ready && !space.vma_at(buf).is_some_and(|v| v.prot.write) {
+            return -EFAULT;
+        }
+        if taken > 0 && space.check_write(buf, taken).is_err() {
+            return -EFAULT;
+        }
+        ready
+    };
     let Some(data) = buffer(size) else {
         return -ENOMEM;
     };
     let mut data = copied(&f, data);
+    if let FileKind::Socket(s) = &f.kind {
+        if let Err(e) = f.check_access(false, at.is_some()) {
+            return e;
+        }
+        let got = s.recv_to(&mut data, false, ready, |data, _| {
+            t.proc.space.lock().write(buf, data).map_err(|_| -EFAULT)
+        });
+        return got.map_or_else(|e| e, |n| n as i64);
+    }
     // Программе не досталось ни байта — и позиция прежняя. Очередь занята —
     // её держит этот же вызов: он из нескольких порций.
     let place = at.is_none() && transfer_source(&f).is_ok();
@@ -1799,7 +2072,8 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
                     if len > 0 {
                         wrote(t, f);
                     }
-                    if at.is_none() {
+                    // Пустая запись в конец файла позицию не двигает.
+                    if at.is_none() && len > 0 {
                         *pos = end;
                     }
                     // Короткая запись при нехватке места: end ближе конца данных.
@@ -1916,6 +2190,15 @@ pub fn transfer_source(f: &OpenFile) -> Result<(), i64> {
     Ok(())
 }
 
+/// Длина источника ([`transfer_source`]).
+fn length(f: &OpenFile) -> u64 {
+    match &f.kind {
+        FileKind::Mem(m) => m.len(),
+        FileKind::Data(d) => d.bytes().len() as u64,
+        _ => stored::open_stat(f).map_or(0, |(size, _)| size),
+    }
+}
+
 /// Смещение по указателю `ptr`; `None` — его нет. Новое запишется туда же,
 /// поэтому место проверяется и на запись: после передачи отказывать поздно.
 pub fn read_offset(t: &Thread, ptr: u64) -> Result<Option<u64>, i64> {
@@ -1961,9 +2244,14 @@ pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u6
         let out = file(t, out_fd)?;
         let input = file(t, in_fd)?;
         transfer_source(&input)?;
+        out.check_access(true, false)?;
         let offset = read_offset(t, off_ptr)?;
         let _cursor = cursor(&input, offset)?;
         let start = offset.unwrap_or_else(|| *input.pos.lock());
+        // Передавать нечего — и места в сокете ждать не для чего.
+        if start >= length(&input) {
+            return Ok(0);
+        }
         let count = (count as usize).min(MAX_TRANSFER);
         let n = match &out.kind {
             FileKind::Socket(s) => s.send_from(count, |buf, done| {
@@ -2056,6 +2344,12 @@ pub fn splice(
         let FileKind::Socket(source) = &input.kind else {
             return Err(-EINVAL);
         };
+        // Между концами одного канала байты только поменялись бы местами.
+        if let FileKind::Socket(to) = &out.kind
+            && source.one_pipe(to)
+        {
+            return Err(-EINVAL);
+        }
         // У сокета своего смещения нет.
         if in_ptr != 0 {
             return Err(-ESPIPE);
@@ -2075,23 +2369,35 @@ pub fn splice(
             }
             _ => return Err(-EINVAL),
         };
-        let mut buf = buffer(source.read_size(room as u64)).ok_or(-ENOMEM)?;
-        let n = match source.recv(&mut buf, true) {
-            Err(e) if e == -EAGAIN => return Ok(SPLICE_EMPTY),
-            r => r?,
+        let dgram = source.is_dgram();
+        let size = match dgram {
+            true => source.pending().min(count),
+            false => source.read_size(room as u64),
         };
-        if n == 0 {
-            return Ok(0);
-        }
-        let w = write_bytes(t, &out, &buf[..n], offset);
-        if w < 0 {
-            return Err(w);
-        }
-        source.recv(&mut buf[..w as usize], false)?;
+        let mut buf = buffer(size).ok_or(-ENOMEM)?;
+        let mut came = false;
+        let moved = source.recv_given(&mut buf, |data, _| {
+            came = true;
+            if data.is_empty() {
+                return Ok(0);
+            }
+            match &out.kind {
+                // Часть датаграммы не передать: остаток снялся бы вместе с ней.
+                FileKind::Socket(to) if dgram => to.send_whole(data),
+                _ => match write_bytes(t, &out, data, offset) {
+                    w if w < 0 => Err(w),
+                    w => Ok(w as usize),
+                },
+            }
+        });
+        let w = match moved {
+            Err(e) if e == -EAGAIN && !came => return Ok(SPLICE_EMPTY),
+            r => r?.0 as u64,
+        };
         if let Some(o) = offset {
-            advance(t, &out, out_ptr, Some(o), w as u64)?;
+            advance(t, &out, out_ptr, Some(o), w)?;
         }
-        Ok(w)
+        Ok(w as i64)
     })();
     r.unwrap_or_else(|e| e)
 }
@@ -2171,17 +2477,7 @@ pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
         FileKind::Socket(_) => ("socket:", S_IFSOCK | 0o777),
         _ => ("anon_inode", 0o600),
     };
-    let file = Arc::new(OpenFile {
-        id: next_id(),
-        fds: AtomicU32::new(0),
-        kind,
-        pos: IrqMutex::new("file pos", 0),
-        turn: AsyncLock::new("file position"),
-        path: String::from(path),
-        mode: AtomicU32::new(mode),
-        ino: 0,
-        flags: AtomicU32::new(flags & !(O_CLOEXEC as u32)),
-    });
+    let file = opened(kind, path.into(), mode, 0, 0, u64::from(flags) & !O_CLOEXEC);
     t.proc
         .files
         .lock()
@@ -2295,11 +2591,6 @@ pub fn seek_in(f: &OpenFile, pos: &mut u64, off: i64, whence: u64) -> i64 {
         return -EINVAL;
     };
     *pos = new as u64;
-    if new == 0
-        && let FileKind::StoreDir(d) = &f.kind
-    {
-        *d.last.lock() = None;
-    }
     new
 }
 
@@ -2337,22 +2628,19 @@ pub fn stat_bytes(mode: u32, ino: u64, size: u64, times: fs::Times, links: u32) 
     b
 }
 
-/// Нынешний узел открытого файла; `None` — его удалили, заменили или (не
-/// каталог) переименовали. Путь — без перехода по ссылке: файл заменили ссылкой — это уже
-/// не он (аудит 2026-12-16, M11). Дескриптор ссылки не бывает.
+/// [`node_now`] глазами процесса.
 fn current_node(t: &Thread, f: &OpenFile) -> Option<(String, Node)> {
     let policy = &t.proc.policy;
-    let now = |tree: &mut fs::Tree| {
-        dir_now(&tree.seen_by(policy.generation, policy.binds.as_deref()), f)
-    };
-    let path = fs_with(t, now).ok()??;
-    let (canon, node) = fs_lookup(t, "/", &path, false).ok()?;
-    f.is_node(&node).then_some((canon, node))
+    fs_with(t, |tree| {
+        let look = tree.seen_by(policy.generation, policy.binds.as_deref());
+        node_now(&look, f).map(|(path, node)| (path, node.clone()))
+    })
+    .ok()?
 }
 
 fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
     if let Some((size, times)) = stored::open_stat(f) {
-        return stat_bytes(f.mode(), f.ino, size, times, 1);
+        return stat_bytes(f.mode(), f.ino, size, times, stored::links(f));
     }
     // Права и метки могли смениться после открытия.
     let now = match f.kind {
@@ -2362,7 +2650,7 @@ fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
     let times = match &f.kind {
         // Файл мог остаться без имени.
         FileKind::Mem(m) => m.times(),
-        FileKind::Dir(seen) => seen.times(now.as_ref().map(node_times)),
+        FileKind::Dir(seen) => seen.meta(now.as_ref()).1,
         _ => now.as_ref().map(node_times).unwrap_or_default(),
     };
     let size = match &f.kind {
@@ -2447,24 +2735,22 @@ pub fn statfs(t: &mut Thread, path_addr: u64, out: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
+    let path = tri!(absolute(t, AT_FDCWD, &path));
+    if let Some(p) = tri!(stored::place(t, &path, true)) {
         tri!(stored::stat(&p));
         let b = stored_statfs(stored::space_at(t, &p));
         let copied = t.proc.space.lock().write(out, &b);
         return if copied.is_ok() { 0 } else { -EFAULT };
     }
-    let full = match resolve(t, AT_FDCWD, &path, true) {
+    let full = match resolve(t, &path, true) {
         Ok((full, _)) => full,
-        Err(e) => match base_dir(t, AT_FDCWD, &path) {
-            Ok(base) => {
-                let full = fs::normalize(&base, &path);
-                if tri!(synthetic_meta(t, &full)).is_none() {
-                    return e;
-                }
-                full
+        Err(e) => {
+            let full = fs::normalize("/", &path);
+            if tri!(synthetic_meta(t, &full)).is_none() {
+                return e;
             }
-            Err(_) => return e,
-        },
+            full
+        }
     };
     let b = statfs_bytes(t, &full);
     if t.proc.space.lock().write(out, &b).is_ok() {
@@ -2500,19 +2786,17 @@ pub fn fstatat(t: &mut Thread, dirfd: i64, path_addr: u64, out: u64, flags: u64)
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return fstat(t, dirfd as u64, out);
     }
-    let full = match base_dir(t, dirfd, &path) {
-        Ok(base) => fs::normalize(&base, &path),
-        Err(e) => return e,
-    };
+    let path = tri!(absolute(t, dirfd, &path));
+    let full = fs::normalize("/", &path);
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || fs::wants_dir(&path);
     let b = if let Some(f) = tri!(synthetic_meta(t, &full)) {
         tri!(as_asked(&path, &f));
         file_stat(t, &f)
-    } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+    } else if let Some(p) = tri!(stored::place(t, &path, follow)) {
         let (mode, ino, size, times) = tri!(stored::stat(&p));
         stat_bytes(mode, ino, size, times, 1)
     } else {
-        match resolve(t, dirfd, &path, follow) {
+        match resolve(t, &path, follow) {
             Ok((_, n)) => stat_bytes(n.mode(), n.ino, n.size(), node_times(&n), n.links()),
             Err(e) => return e,
         }
@@ -2552,19 +2836,17 @@ pub fn statx(
             Err(e) => return e,
         }
     } else {
-        let full = match base_dir(t, dirfd, &path) {
-            Ok(base) => fs::normalize(&base, &path),
-            Err(e) => return e,
-        };
+        let path = tri!(absolute(t, dirfd, &path));
+        let full = fs::normalize("/", &path);
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || fs::wants_dir(&path);
         if let Some(f) = tri!(synthetic_meta(t, &full)) {
             tri!(as_asked(&path, &f));
             file_stat(t, &f)
-        } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+        } else if let Some(p) = tri!(stored::place(t, &path, follow)) {
             let (mode, ino, size, times) = tri!(stored::stat(&p));
             stat_bytes(mode, ino, size, times, 1)
         } else {
-            match resolve(t, dirfd, &path, follow) {
+            match resolve(t, &path, follow) {
                 Ok((_, n)) => stat_bytes(n.mode(), n.ino, n.size(), node_times(&n), n.links()),
                 Err(e) => return e,
             }
@@ -2626,10 +2908,8 @@ pub fn exists(t: &mut Thread, path: &str) -> i64 {
 }
 
 fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) -> i64 {
-    let full = match base_dir(t, dirfd, path) {
-        Ok(base) => fs::normalize(&base, path),
-        Err(e) => return e,
-    };
+    let path = &*tri!(absolute(t, dirfd, path));
+    let full = fs::normalize("/", path);
     if let Some(f) = tri!(synthetic_meta(t, &full)) {
         tri!(as_asked(path, &f));
         // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
@@ -2641,13 +2921,13 @@ fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) 
             0
         };
     }
-    if let Some(p) = tri!(stored::place(t, dirfd, path, follow)) {
+    if let Some(p) = tri!(stored::place(t, path, follow)) {
         if mode & 2 != 0 && t.proc.policy.data_read_only {
             return -EACCES;
         }
         return stored::access(&p, mode);
     }
-    match resolve(t, dirfd, path, follow) {
+    match resolve(t, path, follow) {
         Ok((_, n)) if mode & 1 != 0 && n.mode() & 0o111 == 0 && n.mode() & S_IFMT != S_IFDIR => -EACCES,
         // W_OK — по правилам записи, как потом у openat: проверка не обещает
         // записи, в которой откажут, и не отрицает той, что удастся, — по
@@ -2666,6 +2946,7 @@ fn fd_link(t: &Thread, path: &str) -> Option<Result<String, i64>> {
     let file = fd.parse::<u32>().ok().and_then(|n| get(t, n.into()));
     let Some(f) = file else { return Some(Err(-fs::ENOENT)) };
     let now = match f.kind {
+        _ if stored::open_stat(&f).is_some() || super::dbfile::is_shm(&f) => stored::name_now(t, &f),
         FileKind::Mem(_) | FileKind::Dir(_) => current_node(t, &f).map(|n| n.0),
         _ => Some(f.path.clone()),
     };
@@ -2689,19 +2970,17 @@ pub fn readlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, buf: u64, size: u6
         Ok(p) => p,
         Err(e) => return e,
     };
-    let full = match base_dir(t, dirfd, &path) {
-        Ok(base) => fs::normalize(&base, &path),
-        Err(e) => return e,
-    };
+    let path = tri!(absolute(t, dirfd, &path));
+    let full = fs::normalize("/", &path);
     let full = own_proc(t, &full);
     let target = if full == "/proc/self/exe" {
         exe_path(t)
     } else if let Some(f) = fd_link(t, &full) {
         tri!(f)
-    } else if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+    } else if let Some(p) = tri!(stored::place(t, &path, false)) {
         return stored::readlink(&p);
     } else {
-        match resolve(t, dirfd, &path, false) {
+        match resolve(t, &path, false) {
             Ok((
                 _,
                 Node {
@@ -2747,15 +3026,25 @@ pub fn put_dirent(out: &mut Vec<u8>, size: u64, name: &str, kind: u32, ino: u64,
     true
 }
 
-/// getdents64 каталога `/files`: имена берутся по одному, после последнего
+/// getdents64 каталога хранилища: имена берутся по одному, после последнего
 /// отданного, и список любой длины кучу не занимает.
 fn stored_dents(t: &Thread, f: &OpenFile, d: &stored::Dir, buf: u64, size: u64) -> i64 {
     let size = size.min(1 << 16);
+    let Some(dir) = d.now() else {
+        return -fs::ENOENT;
+    };
     let mut pos = f.pos.lock();
-    let mut last = d.last.lock().clone();
     let (mut index, mut out) = (*pos, Vec::new());
-    while let Some((name, dir, ino)) = stored::next_entry(f, index, last.as_deref()) {
-        let kind = if dir { S_IFDIR } else { S_IFREG };
+    let mut last = d.last.lock().clone().filter(|l| l.0 == index).map(|l| l.1);
+    // Место задала программа (`seekdir`): остаётся номер.
+    if last.is_none() && index > 2 {
+        last = stored::nth(&dir, index - 3);
+        if last.is_none() {
+            return 0;
+        }
+    }
+    while let Some((name, is_dir, ino)) = stored::next_entry(f, &dir, index, last.as_deref()) {
+        let kind = if is_dir { S_IFDIR } else { S_IFREG };
         if !put_dirent(&mut out, size, &name, kind, ino, index as i64 + 1) {
             if out.is_empty() {
                 return -EINVAL;
@@ -2771,7 +3060,7 @@ fn stored_dents(t: &Thread, f: &OpenFile, d: &stored::Dir, buf: u64, size: u64) 
         return -EFAULT;
     }
     *pos = index;
-    *d.last.lock() = last;
+    *d.last.lock() = last.map(|name| (index, name));
     out.len() as i64
 }
 
@@ -2926,11 +3215,10 @@ pub fn list_dir(
 }
 
 pub fn getcwd(t: &mut Thread, buf: u64, size: u64) -> i64 {
-    let cwd = t.proc.files.lock().cwd.clone();
-    if cwd.len() + 1 > size as usize {
+    let mut b = tri!(base_dir(t, AT_FDCWD)).into_bytes();
+    if b.len() + 1 > size as usize {
         return -34; // ERANGE
     }
-    let mut b = cwd.into_bytes();
     b.push(0);
     if t.proc.space.lock().write(buf, &b).is_ok() {
         b.len() as i64
@@ -2939,37 +3227,41 @@ pub fn getcwd(t: &mut Thread, buf: u64, size: u64) -> i64 {
     }
 }
 
-fn stored_chdir(t: &Thread, path: &str, inner: &stored::Place) -> i64 {
-    let (mode, ..) = tri!(stored::stat(inner));
-    if mode != stored::DIR_MODE {
-        return -fs::ENOTDIR;
-    }
-    let mut files = t.proc.files.lock();
-    files.cwd = fs::normalize(&files.cwd, path);
+pub fn chdir(t: &mut Thread, path_addr: u64) -> i64 {
+    let path = tri!(read_path(t, path_addr));
+    let path = tri!(absolute(t, AT_FDCWD, &path));
+    let dir = if let Some(p) = tri!(stored::place(t, &path, true)) {
+        let (dir, ino) = tri!(stored::dir(&p));
+        opened(FileKind::StoreDir(dir), p.name(), stored::DIR_MODE, ino, 0, 0)
+    } else {
+        let (canon, node) = tri!(resolve(t, &path, true));
+        if !matches!(node.kind, Kind::Dir) {
+            return -fs::ENOTDIR;
+        }
+        opened(FileKind::Dir(Seen::new(&node)), canon, node.mode(), node.ino, 0, 0)
+    };
+    set_cwd(t, dir)
+}
+
+/// Прежний каталог отпускается уже без замка таблицы.
+fn set_cwd(t: &Thread, dir: Arc<OpenFile>) -> i64 {
+    let old = core::mem::replace(&mut t.proc.files.lock().cwd, dir);
+    drop(old);
     0
 }
 
-pub fn chdir(t: &mut Thread, path_addr: u64) -> i64 {
-    let path = match read_path(t, path_addr) {
-        Ok(p) => p,
-        Err(e) => return e,
+/// `fchdir`: текущим становится открытый каталог.
+pub fn fchdir(t: &mut Thread, fd: u64) -> i64 {
+    let f = tri!(file(t, fd));
+    // Своё открытие, а не то же самое: блокировка `flock` кончается с
+    // дескриптором, текущий каталог её не продлевает.
+    let kind = match &f.kind {
+        FileKind::Dir(seen) => FileKind::Dir(seen.again()),
+        FileKind::StoreDir(d) => FileKind::StoreDir(d.again()),
+        FileKind::Fds => FileKind::Fds,
+        _ => return -fs::ENOTDIR,
     };
-    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
-        return stored_chdir(t, &path, &p);
-    }
-    match resolve(t, AT_FDCWD, &path, true) {
-        Ok((
-            canon,
-            Node {
-                kind: Kind::Dir, ..
-            },
-        )) => {
-            t.proc.files.lock().cwd = canon;
-            0
-        }
-        Ok(_) => -fs::ENOTDIR,
-        Err(e) => e,
-    }
+    set_cwd(t, opened(kind, f.path.clone(), f.mode(), f.ino, f.dir, 0))
 }
 
 /// Второй номер файла `fd`: первый свободный.
@@ -3001,7 +3293,11 @@ pub fn dup_to(
     if new == fd {
         return Ok(None);
     }
-    files.reserve(new as usize, &f)?;
+    // Под этим номером другой поток сейчас открывает файл.
+    if files.claimed.contains(&(new as u32)) {
+        return Err(-fs::EBUSY);
+    }
+    files.reserve(new as usize, f.path.capacity())?;
     let replaced = files.get(new);
     let eps = if replaced.is_some() {
         files.epoll_files()
@@ -3252,11 +3548,10 @@ fn data_refused(t: &Thread, path: &str) {
 /// на чтение, — `EACCES`.
 fn place_to_change(
     t: &Thread,
-    dirfd: i64,
     path: &str,
     follow: bool,
 ) -> Result<Option<stored::Place>, i64> {
-    let place = stored::place(t, dirfd, path, follow)?;
+    let place = stored::place(t, path, follow)?;
     if place.is_some() && t.proc.policy.data_read_only {
         data_refused(t, path);
         return Err(-EACCES);
@@ -3289,8 +3584,8 @@ fn is_synthetic_area(path: &str) -> bool {
 }
 
 pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
-    let path = tri!(path_arg(t, path_addr));
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+    let path = tri!(name_arg(t, dirfd, path_addr, [fs::EEXIST; 3]));
+    if let Some(p) = tri!(stored::place(t, &path, false)) {
         if t.proc.policy.data_read_only {
             // Как ниже: готовый каталог — `EEXIST`.
             if stored::stat(&p).is_ok() {
@@ -3301,10 +3596,10 @@ pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
         }
         return stored::mkdir(t, &p);
     }
-    let canon = tri!(new_path(t, dirfd, &path));
+    let canon = tri!(new_path(t, &path));
     // Каталог уже есть — EEXIST и на закрытом для записи месте, как в Linux:
     // `mkdir -p` по нему судит, что создавать нечего.
-    if fs_lookup(t, "/", &canon, false).is_ok() {
+    if resolve(t, &canon, false).is_ok() {
         return -fs::EEXIST;
     }
     if is_synthetic_area(&canon) || write_denied(t, &canon) {
@@ -3330,12 +3625,16 @@ pub fn unlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64) -> i64 {
     if flags & !AT_REMOVEDIR != 0 {
         return -EINVAL;
     }
-    let path = tri!(path_arg(t, path_addr));
-    if let Some(p) = tri!(place_to_change(t, dirfd, &path, false)) {
+    let odd = match flags & AT_REMOVEDIR {
+        0 => [fs::EISDIR; 3],
+        _ => [EINVAL, wsos_tmpfs::ENOTEMPTY, fs::EBUSY],
+    };
+    let path = tri!(name_arg(t, dirfd, path_addr, odd));
+    if let Some(p) = tri!(place_to_change(t, &path, false)) {
         return stored::unlink(t, &p, flags & AT_REMOVEDIR != 0);
     }
     // Ссылка в последнем компоненте не раскрывается: удаляется сама ссылка.
-    let (canon, node) = tri!(resolve(t, dirfd, &path, false));
+    let (canon, node) = tri!(resolve(t, &path, false));
     if is_synthetic_area(&canon) || write_denied(t, &canon) {
         return -EACCES;
     }
@@ -3347,6 +3646,9 @@ pub fn unlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64) -> i64 {
         tree.remove(&canon, flags & AT_REMOVEDIR != 0)
     }) {
         Ok(Ok(())) => {
+            if let Kind::Dir = node.kind {
+                dir_removed(&node);
+            }
             changes::emptied(t, &canon, len);
             0
         }
@@ -3393,10 +3695,10 @@ pub fn renameat(
     if flags & !RENAME_NOREPLACE != 0 {
         return -EINVAL; // RENAME_EXCHANGE, RENAME_WHITEOUT
     }
-    let old = tri!(path_arg(t, old_addr));
-    let new = tri!(path_arg(t, new_addr));
-    let from = tri!(place_to_change(t, olddir, &old, false));
-    let to = tri!(place_to_change(t, newdir, &new, false));
+    let old = tri!(name_arg(t, olddir, old_addr, [fs::EBUSY; 3]));
+    let new = tri!(name_arg(t, newdir, new_addr, [fs::EBUSY; 3]));
+    let from = tri!(place_to_change(t, &old, false));
+    let to = tri!(place_to_change(t, &new, false));
     if from.is_some() || to.is_some() {
         if let Some(from) = from.as_ref().filter(|_| fs::wants_dir(&new))
             && tri!(stored::stat(from)).0 != stored::DIR_MODE
@@ -3405,12 +3707,11 @@ pub fn renameat(
         }
         return stored::rename(t, from, to, flags & RENAME_NOREPLACE != 0);
     }
-    let base = tri!(base_dir(t, olddir, &old));
-    let (from, node) = tri!(fs_lookup(t, &base, &old, false));
+    let (from, node) = tri!(resolve(t, &old, false));
     if fs::wants_dir(&new) && !matches!(node.kind, Kind::Dir) {
         return -fs::ENOTDIR;
     }
-    let to = tri!(new_path(t, newdir, &new));
+    let to = tri!(new_path(t, &new));
     if is_synthetic_area(&from)
         || is_synthetic_area(&to)
         || write_denied(t, &from)
@@ -3425,10 +3726,14 @@ pub fn renameat(
     if from.strip_prefix(to.as_str()).is_some_and(|rest| rest.starts_with('/')) {
         return -wsos_tmpfs::ENOTEMPTY;
     }
+    let replaced = resolve(t, &to, false).ok().map(|r| r.1);
     match fs_with(t, |tree| {
         tree.rename(&from, &to, flags & RENAME_NOREPLACE != 0)
     }) {
         Ok(Ok(())) => {
+            if let Some(dir) = replaced.filter(|n| matches!(n.kind, Kind::Dir) && n.ino != node.ino) {
+                dir_removed(&dir);
+            }
             changes::name(t, &from);
             changes::name(t, &to);
             0
@@ -3439,11 +3744,11 @@ pub fn renameat(
 
 pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -> i64 {
     let target = tri!(path_arg(t, target_addr));
-    let path = tri!(path_arg(t, path_addr));
-    if tri!(stored::place(t, dirfd, &path, false)).is_some() {
+    let path = tri!(name_arg(t, dirfd, path_addr, [fs::EEXIST; 3]));
+    if tri!(stored::place(t, &path, false)).is_some() {
         return -EPERM; // ссылок в хранилище нет
     }
-    let canon = tri!(new_path(t, dirfd, &path));
+    let canon = tri!(new_path(t, &path));
     if target.is_empty() || fs::wants_dir(&path) {
         return -fs::ENOENT;
     }
@@ -3465,17 +3770,30 @@ pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -
 /// копируется в память, чтобы запись через любое имя была видна всем).
 /// Право записи проверяется у обоих имён: второе имя файла выпуска в `/tmp`
 /// открывалось бы на запись в обход него.
-pub async fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr: u64) -> i64 {
+pub async fn linkat(
+    t: &mut Thread,
+    (olddir, old_addr): (i64, u64),
+    (newdir, new_addr): (i64, u64),
+    flags: u64,
+) -> i64 {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    // Второе имя файла без имени (AT_EMPTY_PATH) Linux даёт только root:
+    // остальным — ENOENT, как на пустой путь.
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
     let old = tri!(path_arg(t, old_addr));
-    let new = tri!(path_arg(t, new_addr));
-    let from = tri!(stored::place(t, olddir, &old, false));
-    if from.is_some() || tri!(stored::place(t, newdir, &new, false)).is_some() {
+    let old = tri!(absolute(t, olddir, &old));
+    let new = tri!(name_arg(t, newdir, new_addr, [fs::EEXIST; 3]));
+    let from = tri!(stored::place(t, &old, follow));
+    if from.is_some() || tri!(stored::place(t, &new, false)).is_some() {
         return -EPERM;
     }
-    let (from, node) = tri!(resolve(t, olddir, &old, false));
-    let to = tri!(new_path(t, newdir, &new));
+    let (from, node) = tri!(resolve(t, &old, follow));
+    let to = tri!(new_path(t, &new));
     if matches!(node.kind, Kind::Dir) {
-        return match resolve(t, newdir, &new, false) {
+        return match resolve(t, &new, false) {
             Ok(_) => -fs::EEXIST,
             Err(_) => -EPERM,
         };
@@ -3493,7 +3811,15 @@ pub async fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new
         Kind::Symlink(_) => node.kind.clone(),
         _ => Kind::Mem(tri!(mem_of(t, &from, &node).await)),
     };
-    match fs_with(t, |tree| tree.insert(to.clone(), kind, node.mode())) {
+    let link = matches!(kind, Kind::Symlink(_)).then_some(node.ino);
+    match fs_with(t, |tree| {
+        let new = tree.insert(to.clone(), kind, node.mode());
+        // Второе имя самой ссылки — тот же узел.
+        if let (Ok(_), Some(ino)) = (&new, link) {
+            tree.set_link_ino(&to, ino);
+        }
+        new
+    }) {
         Ok(Ok(_)) => {
             changes::name(t, &to);
             0
@@ -3595,10 +3921,11 @@ pub async fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
     if (len as i64) < 0 {
         return -EINVAL;
     }
-    if let Some(p) = tri!(place_to_change(t, AT_FDCWD, &path, true)) {
+    let path = tri!(absolute(t, AT_FDCWD, &path));
+    if let Some(p) = tri!(place_to_change(t, &path, true)) {
         return stored::truncate_path(t, &p, len).await;
     }
-    let (canon, node) = tri!(resolve(t, AT_FDCWD, &path, true));
+    let (canon, node) = tri!(resolve(t, &path, true));
     if write_denied(t, &canon) {
         return -EACCES;
     }
@@ -3622,11 +3949,12 @@ pub fn fchmodat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, flags: u6
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return fchmod(t, dirfd as u64, mode);
     }
+    let path = tri!(absolute(t, dirfd, &path));
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+    if let Some(p) = tri!(stored::place(t, &path, follow)) {
         return stored::chmod(&p);
     }
-    let (canon, mut node) = tri!(resolve(t, dirfd, &path, follow));
+    let (canon, mut node) = tri!(resolve(t, &path, follow));
     if matches!(node.kind, Kind::Symlink(_)) {
         return -EOPNOTSUPP;
     }
@@ -3729,12 +4057,13 @@ pub fn utimens(
     };
     let (canon, node) = match path {
         Some(path) => {
+            let path = tri!(absolute(t, dirfd, &path));
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            if let Some(p) = tri!(place_to_change(t, dirfd, &path, follow)) {
+            if let Some(p) = tri!(place_to_change(t, &path, follow)) {
                 changes::note(t);
                 return stored::set_times_path(&p, |old| changed_times(old, mtime).mtime);
             }
-            tri!(resolve(t, dirfd, &path, follow))
+            tri!(resolve(t, &path, follow))
         }
         None => {
             let f = tri!(file(t, dirfd as u64));
@@ -3770,7 +4099,8 @@ pub fn utimens(
                     return 0;
                 }
                 (None, FileKind::Dir(seen)) => {
-                    seen.times(Some(changed_times(seen.times(None), mtime)));
+                    let (mode, times) = seen.meta(None);
+                    seen.meta.set(mode, changed_times(times, mtime));
                     return 0;
                 }
                 _ => return -fs::ENOENT,
@@ -3821,7 +4151,8 @@ pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
     if f.flags.load(Ordering::Relaxed) & O_PATH != 0 {
         return -EBADF;
     }
-    if stored::open_stat(&f).is_some() {
+    // Прав у файлов хранилищ нет.
+    if stored::open_stat(&f).is_some() || super::dbfile::is_shm(&f) {
         return 0;
     }
     // Файл переименован или удалён после открытия: путь дескриптора уже
@@ -3830,8 +4161,9 @@ pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
     let Some((canon, mut node)) = current_node(t, &f) else {
         // Удалённый каталог виден только через дескриптор.
         if let FileKind::Dir(seen) = &f.kind {
-            seen.times(Some(changed_times(seen.times(None), NewTime::Keep)));
-            f.mode.store((f.mode() & S_IFMT) | (mode as u32 & 0o7777), Ordering::Relaxed);
+            let (old, times) = seen.meta(None);
+            let mode = (old & S_IFMT) | (mode as u32 & 0o7777);
+            seen.meta.set(mode, changed_times(times, NewTime::Keep));
             return 0;
         }
         let (FileKind::Mem(m), Some(old)) = (&f.kind, f.mode_now()) else {

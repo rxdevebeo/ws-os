@@ -685,6 +685,13 @@ async fn write_as(
         let mut gate = Gate::default();
         let mut plan: Plan<Buf> = loop {
             let r = st.store.prepare(&mut gate, checkpoint);
+            if let Some(block) = gate.want_other.take() {
+                let mut item = [(block, crate::storage::empty_block())];
+                let read = st.disks.read(&mut item, true).await.is_ok();
+                let [(_, data)] = item;
+                gate.others.insert(block, read.then_some(data));
+                continue;
+            }
             let Some(block) = gate.want.take() else {
                 break r?;
             };

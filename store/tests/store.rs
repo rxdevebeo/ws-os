@@ -236,6 +236,64 @@ fn damage_of_any_block_is_noticed() {
     }
 }
 
+/// Зеркало: порча есть на одной половине, а целая копия — на другой.
+struct Halves {
+    source: Mem,
+    other: Mem,
+    asked: usize,
+}
+
+impl Disk for Halves {
+    fn blocks(&self) -> u64 {
+        self.source.blocks()
+    }
+    fn read(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        self.source.read(block, buf)
+    }
+    fn read_other(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        self.asked += 1;
+        self.other.read(block, buf)
+    }
+    fn write(&mut self, _: u64, _: &Block) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Испорченный узел дерева и страница данных читаются с другой копии, а нет
+/// её — ошибка, как прежде.
+#[test]
+fn a_bad_seal_is_read_from_the_other_half() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id, &[]).unwrap()).unwrap();
+        let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, 400 * BLOCK as u64).unwrap();
+        for p in 0..400 {
+            s.write_page(&mut d, f, p, &page(p.into(), BLOCK)).unwrap();
+        }
+        s.commit(&mut d, true).unwrap();
+        // Само монтирование — с целого диска: половину выбирают целиком.
+        let read = |disk: &mut dyn Disk| {
+            let mut s = mount(&mut d.clone());
+            let mut b = [0u8; BLOCK];
+            (0..400).try_for_each(|p| {
+                s.read_page(disk, f, p, &mut b)?;
+                assert!(b == page(p.into(), BLOCK), "page {p}");
+                Ok::<(), Error>(())
+            })
+        };
+        let mut source = d.clone();
+        source.data.values_mut().for_each(|b| b[77] ^= 1);
+        assert!(matches!(read(&mut source), Err(Error::Corrupt(_))));
+        let mut both = Halves { source, other: d.clone(), asked: 0 };
+        read(&mut both).unwrap();
+        assert!(both.asked > 400, "tree nodes too: {}", both.asked);
+    }
+}
+
 #[test]
 fn damaged_superblocks_are_neither_blank_nor_foreign() {
     let mut d = Mem::new(MIN_BLOCKS);

@@ -70,6 +70,10 @@ impl Upstream for Channel {
         taken.max(0) as u64 <= self.before.get()
     }
 
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
     fn reset(&self) {
         sys::call(Op::Reset, 0, self.fd().into(), &mut []);
     }

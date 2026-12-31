@@ -147,6 +147,12 @@ pub fn segments<'a>(file: &'a [u8], header: &Header, bias: u64) -> Result<Vec<Se
                     .and_then(|end| file.get(start..end))
             })
             .ok_or(Error::Format("segment outside file"))?;
+        // Общая страница у соседей бывает, общие байты — нет: данные одного
+        // легли бы поверх другого.
+        let clash = |s: &Segment| vaddr < s.vaddr + s.memsz && s.vaddr < mem_end;
+        if out.iter().any(clash) {
+            return Err(Error::Format("segments overlap"));
+        }
         out.push(Segment {
             index,
             vaddr,

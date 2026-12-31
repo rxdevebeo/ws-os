@@ -32,7 +32,6 @@ const O_CREAT: u64 = 0o100;
 const O_TRUNC: u64 = 0o1000;
 const O_DIRECTORY: u64 = 0o200000;
 const O_NOFOLLOW: u64 = 0o400000;
-const O_CLOEXEC: u64 = 0o2000000;
 /// Бит `O_TMPFILE` сверх `O_DIRECTORY`.
 const O_TMPFILE: u64 = 0o20000000;
 
@@ -122,24 +121,26 @@ fn find<R>(
     dirfd: i64,
     path: &str,
     follow: bool,
-    f: impl FnOnce(String, &Node) -> R,
+    f: impl FnOnce(String, &Node, u64) -> R,
 ) -> Option<Result<R, i64>> {
     if path.is_empty() {
         return None;
     }
     let mut from = None;
     let full = if path.starts_with('/') {
-        fs::normalize("/", path)
-    } else if dirfd == CWD {
-        fs::normalize(&proc.files.lock().cwd, path)
+        fs::join("/", path)
     } else {
-        let dir = Open::get(proc, dirfd as u64)?;
+        let dir = match dirfd {
+            CWD => Open(Some(proc.files.lock().cwd.clone())),
+            _ => Open::get(proc, dirfd as u64)?,
+        };
         if !matches!(dir.kind, FileKind::Dir(_)) {
             return None;
         }
-        fs::normalize(&from.insert(dir).path, path)
+        fs::join(&from.insert(dir).path, path)
     };
-    if files::may_be_synthetic(&full) {
+    // Шаг назад от имени бывает и из хранилища, и от файлов ядра.
+    if fs::has_up(&full) || files::may_be_synthetic(&full) {
         return None;
     }
     let policy = &proc.policy;
@@ -151,8 +152,8 @@ fn find<R>(
         if stored::leads(policy, tree, &full, follow) {
             return None;
         }
-        let found = tree.find_full(full, fs::wants_dir(path), follow);
-        Some(found.map(|(canon, n)| f(canon, n)))
+        let found = tree.find_in(full, fs::wants_dir(path), follow);
+        Some(found.map(|(canon, n, dir)| f(canon, n, dir)))
     })?
 }
 
@@ -174,7 +175,7 @@ fn stat_of(
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return open_stat(proc, dirfd as u64).map(Ok);
     }
-    let found = find(proc, dirfd, path, follows(flags, path), |_, n| Meta::of(n))?;
+    let found = find(proc, dirfd, path, follows(flags, path), |_, n, _| Meta::of(n))?;
     Some(found.map(|m| m.stat()))
 }
 
@@ -226,9 +227,11 @@ fn open_stat(proc: &Process, fd: u64) -> Option<[u8; 144]> {
     // Права и метки могли смениться после открытия.
     let now = || {
         fs::peek(policy.generation, policy.binds.as_ref(), |tree| {
-            let path = files::dir_now(tree, &f)?;
-            let (_, n) = tree.find("/", &path, false).ok()?;
-            f.is_node(n).then(|| (n.mode(), files::node_times(n)))
+            let now = files::node_now(tree, &f).map(|n| n.1);
+            match &f.kind {
+                FileKind::Dir(seen) => Some(seen.meta(now)),
+                _ => now.map(|n| (n.mode(), files::node_times(n))),
+            }
         })
     };
     let (size, times, mode) = match &f.kind {
@@ -240,11 +243,7 @@ fn open_stat(proc: &Process, fd: u64) -> Option<[u8; 144]> {
                 FileKind::Data(d) => d.bytes().len() as u64,
                 _ => 4096,
             };
-            let times = match &f.kind {
-                FileKind::Dir(seen) => seen.times(now.map(|n| n.1)),
-                _ => now.map(|n| n.1).unwrap_or_default(),
-            };
-            (size, times, now.map(|n| n.0))
+            (size, now.map(|n| n.1).unwrap_or_default(), now.map(|n| n.0))
         }
         _ => return None,
     };
@@ -261,7 +260,7 @@ pub(super) fn access(
 ) -> Option<i64> {
     let mut buf = [0; MAX_PATH];
     let path = read_path(mem, path, &mut buf)?;
-    let found = find(proc, dirfd, path, true, |canon, n| {
+    let found = find(proc, dirfd, path, true, |canon, n, _| {
         let runs = n.mode() & 0o111 != 0 || n.mode() & S_IFMT == S_IFDIR;
         if mode & 1 != 0 && !runs || mode & 2 != 0 && files::read_only(proc, &canon) {
             -EACCES
@@ -285,7 +284,7 @@ pub(super) fn readlink(
     }
     let mut buf = [0; MAX_PATH];
     let path = read_path(mem, path, &mut buf)?;
-    let target = find(proc, dirfd, path, false, |_, n| match &n.kind {
+    let target = find(proc, dirfd, path, false, |_, n, _| match &n.kind {
         Kind::Symlink(to) => Ok(to.to_string()),
         _ => Err(-EINVAL),
     })?;
@@ -306,22 +305,19 @@ pub(super) fn open(proc: &Process, mem: &Mem, dirfd: i64, path: u64, flags: u64)
     let mut buf = [0; MAX_PATH];
     let path = read_path(mem, path, &mut buf)?;
     let follow = flags & O_NOFOLLOW == 0 || fs::wants_dir(path);
-    let found = find(proc, dirfd, path, follow, |canon, n| {
+    let found = find(proc, dirfd, path, follow, |canon, n, dir| {
         let kind = match &n.kind {
-            Kind::Dir => FileKind::Dir(files::Seen::found(n.times)),
+            Kind::Dir => FileKind::Dir(files::Seen::found(n)),
             _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
             Kind::Symlink(_) => return Err(-fs::ELOOP),
             Kind::File(data) => FileKind::Data(Data::Static(data)),
             Kind::Mem(m) if m.damaged() => return Err(-EIO),
             Kind::Mem(m) => FileKind::Mem(m.clone()),
         };
-        Ok((kind, canon, n.mode(), n.ino))
+        Ok((kind, canon, (n.mode(), n.ino, dir)))
     })?;
     Some(match found.and_then(|r| r) {
-        Ok((kind, canon, mode, ino)) => {
-            let cloexec = flags & O_CLOEXEC != 0;
-            files::install_file(proc, kind, canon, mode, ino, flags, cloexec)
-        }
+        Ok((kind, canon, node)) => files::install_file(proc, kind, canon, node, flags),
         Err(e) => e,
     })
 }
@@ -438,7 +434,14 @@ pub(super) fn getdents(proc: &Process, mem: &Mem, fd: u64, buf: u64, size: u64) 
 }
 
 pub(super) fn getcwd(proc: &Process, mem: &Mem, buf: u64, size: u64) -> Option<i64> {
-    let mut cwd = proc.files.lock().cwd.clone().into_bytes();
+    let dir = Open(Some(proc.files.lock().cwd.clone()));
+    let policy = &proc.policy;
+    // Каталог перенесли или удалили — путь найдёт CPU 0.
+    let stands = fs::peek(policy.generation, policy.binds.as_ref(), |tree| files::dir_stands(tree, &dir))?;
+    if !stands {
+        return None;
+    }
+    let mut cwd = dir.path.clone().into_bytes();
     cwd.push(0);
     if cwd.len() as u64 > size {
         return Some(-ERANGE);

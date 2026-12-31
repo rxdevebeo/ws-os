@@ -57,7 +57,7 @@ pub fn created(t: &Thread, path: &str) {
 
 /// Файл `path` удалён или обрезан до нуля; в нём было `len` байт.
 pub fn emptied(t: &Thread, path: &str, len: u64) {
-    if !(path.ends_with("-shm") || side_file(path) && len == 0) {
+    if !side_file(path) || len != 0 {
         name(t, path);
     }
 }
@@ -75,11 +75,10 @@ pub fn wrote(t: &Thread, f: &OpenFile) {
 }
 
 /// Файл отображён `MAP_SHARED` с правом записи: дальше ядро записей не видит.
-/// Общая память SQLite (`-shm`) строится заново из журнала.
+/// Общая память SQLite в `/db` — не в счёт: её отличает [`wrote`], а имя
+/// `…-shm` в `/data` бывает и у обычного файла.
 pub fn mapped(t: &Thread, f: &OpenFile) {
-    if !f.path.ends_with("-shm") {
-        wrote(t, f);
-    }
+    wrote(t, f);
 }
 
 /// Вызов `nr` вернул `ret`: удачное соединение или отправка — в счёт.

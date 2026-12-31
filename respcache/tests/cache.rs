@@ -1,5 +1,5 @@
 use wsos_respcache::directives::{freshness, spare};
-use wsos_respcache::{Cache, Config, Freshness, Insert, Key, Lookup, Purge};
+use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge};
 
 const S: u64 = 1_000_000;
 const PLAIN: Freshness = Freshness {
@@ -161,6 +161,8 @@ const FRESH: Freshness = Freshness {
     swr_s: 5,
     ..PLAIN
 };
+
+const VARIED: Freshness = Freshness { varies: true, ..FRESH };
 
 /// Промах, запись, попадание.
 fn fill(c: &mut Cache<u32>, k: &Key, v: u32, frames: usize, now: u64) -> Insert<u32> {
@@ -436,6 +438,9 @@ fn a_spare_copy_is_only_for_errors() {
     assert_eq!(spare(200, &[]), copy);
     assert_eq!(spare(200, &[("Cache-Control", "no-cache, max-age=0")]), copy);
     assert_eq!(spare(200, &[("Vary", "accept-encoding")]), Some(Freshness { sie_s: 60, varies: true, ..PLAIN }));
+    for (age, age_s) in [("120", 120), ("0", 0), ("x", 0), ("99999999999", 365 * 24 * 3600)] {
+        assert_eq!(spare(200, &[("Age", age)]), Some(Freshness { age_s, ..kept }), "{age}");
+    }
     for (status, name, value) in [
         (404, "X", ""),
         (500, "X", ""),
@@ -686,7 +691,7 @@ fn variants_of_an_address() {
     };
     let gzip = c.split(&mut f, &k, 1);
     assert!(!c.filling(&k) && c.filling(&gzip));
-    assert!(matches!(c.insert(&f, &gzip, 1, 1, FRESH, 0), Insert::Stored { .. }));
+    assert!(matches!(c.insert(&f, &gzip, 1, 1, VARIED, 0), Insert::Stored { .. }));
     c.finish(f);
     assert_eq!(c.variant(&k, 1, 0), gzip);
     assert!(matches!(c.lookup(&gzip, 1), Lookup::Hit { value: 1, .. }));
@@ -694,7 +699,7 @@ fn variants_of_an_address() {
     let Lookup::Miss(f) = c.lookup(&brotli, 1) else {
         panic!("another set of codings is another answer")
     };
-    c.insert(&f, &brotli, 2, 1, FRESH, 1);
+    c.insert(&f, &brotli, 2, 1, VARIED, 1);
     c.finish(f);
     // Сброс пути — все варианты.
     let mut gone = c.purge(Purge::Path(b"/page"), None, 0);
@@ -1074,7 +1079,7 @@ fn a_new_version_removes_the_old_one() {
         panic!("a refresh expected")
     };
     let gzip = c.split(&mut f, &k, 1);
-    let Insert::Stored { evicted } = c.insert(&f, &gzip, 2, 1, FRESH, 2 * S) else {
+    let Insert::Stored { evicted } = c.insert(&f, &gzip, 2, 1, VARIED, 2 * S) else {
         panic!("stored expected")
     };
     assert_eq!(evicted, [1]);
@@ -1085,11 +1090,11 @@ fn a_new_version_removes_the_old_one() {
         let Lookup::Miss(mut f) = c.lookup(&other, 2 * S) else { panic!("miss expected") };
         c.split(&mut f, &other, 1);
         c.finish(f);
-        if c.variant(&k, 1, 2 * S) == k {
+        if c.variant(&k, 4, 2 * S) == k {
             break;
         }
     }
-    assert_eq!(c.variant(&k, 1, 2 * S), k, "the mark is gone");
+    assert_eq!(c.variant(&k, 4, 2 * S), k, "the mark is gone");
     assert_eq!(c.peek(&k, 3 * S), None, "the first version is back");
     assert!(stored(&mut c, &k, 3, 1, FRESH, 3 * S));
     assert_eq!(c.peek(&gzip, 3 * S), None);
@@ -1176,4 +1181,131 @@ fn a_removed_program_leaves_nothing() {
     c.finish(f);
     assert!(stored(&mut c, &owned(1, "/"), 5, 1, FRESH, 0));
     assert_eq!((c.owned(1), c.owned(2)), ((1, 1), (0, 0)));
+}
+
+/// Адрес `/page`, у которого идёт заполнение варианта для сжатий `set`, а
+/// пометку о сжатиях вытеснили другие адреса.
+fn unmarked(c: &mut Cache<u32>, set: u8) -> (Key, Key, Fill) {
+    let k = key("/page");
+    let Lookup::Miss(mut f) = c.lookup(&k, 0) else { panic!("miss expected") };
+    let variant = c.split(&mut f, &k, set);
+    for i in 0..1000 {
+        let other = key(&format!("/{i}"));
+        let Lookup::Miss(mut f) = c.lookup(&other, 0) else { panic!("miss expected") };
+        c.split(&mut f, &other, set);
+        c.finish(f);
+    }
+    // Клиент с другими сжатиями о вариантах уже не знает.
+    assert_eq!(c.variant(&k, 8, 0), k, "the mark is still there");
+    (k, variant, f)
+}
+
+/// Сохранённый вариант находится и без пометки: иначе он только занимал бы место.
+#[test]
+fn a_stored_variant_is_found_without_the_mark() {
+    let mut c = cache(8);
+    let (k, gzip, f) = unmarked(&mut c, 1);
+    let fresh = Freshness { sie_s: 60, ..VARIED };
+    assert!(matches!(c.insert(&f, &gzip, 1, 1, fresh, 0), Insert::Stored { .. }));
+    c.finish(f);
+    let found = c.variant(&k, 1, S);
+    assert_eq!(c.peek(&found, S), Some((1, 1, false)));
+    assert_eq!(c.lookup(&found, S), Lookup::Hit { value: 1, age_s: 1 });
+    let found = c.variant(&k, 1, 20 * S);
+    assert_eq!(c.fallback(&found, 20 * S), Some((1, 20)));
+}
+
+/// Второй запрос того же варианта ждёт первого, даже если пометки нет.
+#[test]
+fn a_variant_on_its_way_is_awaited_without_the_mark() {
+    let mut c = cache(8);
+    let (k, _, f) = unmarked(&mut c, 1);
+    let same = c.variant(&k, 1, 0);
+    assert_eq!(c.lookup(&same, 0), Lookup::Wait);
+    let other = c.variant(&k, 4, 0);
+    assert!(matches!(c.lookup(&other, 0), Lookup::Miss(_)));
+    // Сброс отменил запрос: ждать его незачем.
+    c.purge(Purge::All, None, 0);
+    let same = c.variant(&k, 1, 0);
+    assert!(matches!(c.lookup(&same, 0), Lookup::Miss(_)));
+    c.finish(f);
+}
+
+/// Прежняя версия, тело которой шло дольше, новую не заменяет — ни общая
+/// вариант, ни вариант общую. Порядок — по заголовкам ответов.
+#[test]
+fn a_late_body_does_not_replace_a_newer_answer() {
+    for (first, second) in [(VARIED, VARIED), (VARIED, FRESH), (FRESH, VARIED), (FRESH, FRESH)] {
+        for late in [false, true] {
+            let mut c = cache(8);
+            let (k, gzip, a) = unmarked(&mut c, 1);
+            // Второй запрос того же адреса: первого он не ждёт (срок ожидания).
+            let Lookup::Miss(mut b) = c.lookup(&k, S) else { panic!("miss expected") };
+            c.split(&mut b, &k, 1);
+            let mut put = |f: &Fill, v, fresh, received| {
+                c.insert_received(f, &gzip, v, 1, fresh, received, 3 * S)
+            };
+            if late {
+                assert!(matches!(put(&b, 2, second, S), Insert::Stored { .. }));
+                assert_eq!(put(&a, 1, first, 0), Insert::Outdated(1));
+            } else {
+                assert!(matches!(put(&a, 1, first, 0), Insert::Stored { .. }));
+                assert_eq!(put(&b, 2, second, S), Insert::Stored { evicted: vec![1] });
+            }
+            c.finish(a);
+            c.finish(b);
+            c.check().unwrap();
+            let found = c.variant(&k, 1, 3 * S);
+            assert_eq!(c.peek(&found, 3 * S), Some((2, 2, false)), "{first:?} {second:?} {late}");
+            assert_eq!(c.entries(), 1);
+        }
+    }
+}
+
+/// Варианты друг друга не отменяют: у каждого свой порядок.
+#[test]
+fn variants_keep_their_own_order() {
+    let mut c = cache(8);
+    let (k, gzip, a) = unmarked(&mut c, 1);
+    let Lookup::Miss(mut b) = c.lookup(&k, S) else { panic!("miss expected") };
+    let brotli = c.split(&mut b, &k, 4);
+    assert!(matches!(c.insert_received(&b, &brotli, 2, 1, VARIED, S, 2 * S), Insert::Stored { .. }));
+    assert!(matches!(c.insert_received(&a, &gzip, 1, 1, VARIED, 0, 2 * S), Insert::Stored { .. }));
+    assert_eq!(c.entries(), 2);
+}
+
+/// Ответ больше не зависит от сжатий: он один на всех, а варианты уходят. Не
+/// допущенный ничего не меняет, а ответ клиенту без сжатий о других не говорит.
+#[test]
+fn an_answer_without_vary_is_shared_again() {
+    let mut c = cache(4);
+    let k = key("/page");
+    let Lookup::Miss(mut f) = c.lookup(&k, 0) else { panic!("miss expected") };
+    let gzip = c.split(&mut f, &k, 1);
+    let lasting = Freshness { sie_s: 60, ..VARIED };
+    c.insert(&f, &gzip, 1, 1, lasting, 0);
+    c.finish(f);
+    let plain = c.variant(&k, 0, 0);
+    assert!(stored(&mut c, &plain, 2, 1, FRESH, 0));
+    assert_eq!(c.variant(&k, 4, 0), k.with_encodings(4));
+    assert_eq!(c.entries(), 2);
+
+    let busy = key("/busy");
+    assert!(stored(&mut c, &busy, 3, 2, Freshness { ttl_s: 100, ..PLAIN }, 0));
+    for _ in 0..8 {
+        c.lookup(&busy, S);
+    }
+    let Lookup::Miss(f) = c.lookup(&gzip, 20 * S) else { panic!("miss expected") };
+    assert!(matches!(c.insert(&f, &gzip, 4, 4, FRESH, 20 * S), Insert::Rejected { value: 4, .. }));
+    assert_eq!(c.variant(&k, 4, 20 * S), k.with_encodings(4));
+    assert_eq!(c.fallback(&gzip, 20 * S), Some((1, 20)));
+
+    assert!(matches!(c.insert(&f, &gzip, 5, 1, FRESH, 20 * S), Insert::Stored { .. }));
+    c.finish(f);
+    c.check().unwrap();
+    for set in [0, 1, 4, 15] {
+        let found = c.variant(&k, set, 21 * S);
+        assert_eq!(c.peek(&found, 21 * S), Some((5, 1, false)), "{set}");
+    }
+    assert_eq!(c.entries(), 2);
 }

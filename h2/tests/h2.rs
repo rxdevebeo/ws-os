@@ -567,6 +567,11 @@ fn control_floods_goaway() {
         assert!((0..2000).any(|_| c.recv(&f).is_err()), "{id} {inc}");
         assert_eq!(goaway(&frames(&mut c)), Some(code::ENHANCE_YOUR_CALM));
     }
+    // GOAWAY при открытом потоке соединения не кончает: повторы — из бюджета.
+    let mut c = started();
+    c.recv(&headers(1, &as_ref(&get("/")), true)).unwrap();
+    let f = frame(7, 0, 0, &[0; 8]);
+    assert!((0..2000).any(|_| c.recv(&f).is_err()));
     let mut c = started();
     for _ in 0..2000 {
         c.recv(&frame(8, 0, 0, &32_768u32.to_be_bytes())).unwrap();

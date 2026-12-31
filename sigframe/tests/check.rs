@@ -28,15 +28,21 @@ fn random_frames() {
 fn placement_edges() {
     use wsos_sigframe::{AltStack, USER_END, place};
     // Стек у нуля, у конца нижней половины и за ней.
-    assert_eq!(place(0, None, 512), None);
-    assert_eq!(place(4096 + 128, None, 512), None);
-    assert!(place(USER_END, None, 512).is_some());
-    assert_eq!(place(u64::MAX, None, 512), None);
+    assert_eq!(place(0, None, 0, 512), None);
+    assert_eq!(place(4096 + 128, None, 0, 512), None);
+    assert!(place(USER_END, None, 0, 512).is_some());
+    assert_eq!(place(u64::MAX, None, 0, 512), None);
     assert_eq!(AltStack::new(USER_END - 4096, 8192), None);
     assert_eq!(AltStack::new(u64::MAX, 2), None);
     let alt = AltStack::new(0x10000, 0x8000).unwrap();
-    let p = place(0x7fff_0000, Some(alt.top()), 512).unwrap();
+    let p = place(0x7fff_0000, Some(alt.top()), alt.sp(), 512).unwrap();
     assert!(p.fp_addr < alt.top() && p.frame > alt.sp());
+    // Наименьший стек вмещает кадр с FXSAVE, но не с состоянием AVX-512.
+    let alt = AltStack::new(0x10000, 2048).unwrap();
+    assert!(place(0x7fff_0000, Some(alt.top()), alt.sp(), 512).is_some());
+    assert_eq!(place(0x7fff_0000, Some(alt.top()), alt.sp(), 2696), None);
+    // Второй сигнал на том же стеке — тоже не ниже начала.
+    assert_eq!(place(alt.sp() + 600, None, alt.sp(), 512), None);
 }
 
 /// `rt_sigreturn` с неканоническим или верхним `rsp` — отказ (аудит 9 декабря

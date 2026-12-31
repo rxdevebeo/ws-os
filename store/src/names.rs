@@ -2,9 +2,10 @@
 //! `/db`. Перенос каталога переставляет одну запись, сколько бы имён в нём ни
 //! было: полные пути нигде не лежат, а их число и длина известны без обхода.
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, TryReserveError, btree_map};
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::ops::Bound;
@@ -20,7 +21,8 @@ const PATH: usize = crate::MAX_PATH + 16;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     dir: u64,
-    name: Box<str>,
+    /// Одно с [`Dir::name`].
+    name: Arc<str>,
 }
 
 /// Поиск по [`Key`] без копии имени.
@@ -75,12 +77,11 @@ struct Entry<N> {
 }
 
 /// Что известно о каталоге без обхода.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Dir {
     /// Каталог, в котором он лежит.
     up: u64,
-    /// Длина его имени.
-    name: u32,
+    name: Arc<str>,
     /// Имён внутри, на всю глубину.
     count: u64,
     /// Сумма длин путей внутри, от каталога, без первого `/`.
@@ -127,7 +128,7 @@ fn split(path: &str) -> (Option<&str>, &str) {
 
 impl<N> Names<N> {
     pub fn new() -> Self {
-        let top = Dir { up: NONE, name: 0, count: 0, bytes: 0, deep: 0 };
+        let top = Dir { up: NONE, name: Arc::default(), count: 0, bytes: 0, deep: 0 };
         Self {
             nodes: BTreeMap::new(),
             dirs: BTreeMap::from([(TOP, top)]),
@@ -221,8 +222,8 @@ impl<N> Names<N> {
             d.count += count;
             d.bytes += bytes;
             d.deep = d.deep.max(len);
-            bytes += count * (u64::from(d.name) + 1);
-            len += d.name as usize + 1;
+            bytes += count * (d.name.len() as u64 + 1);
+            len += d.name.len() + 1;
             dir = d.up;
         }
     }
@@ -232,7 +233,7 @@ impl<N> Names<N> {
         while let Some(d) = self.dirs.get_mut(&dir) {
             d.count -= count;
             d.bytes -= bytes;
-            bytes += count * (u64::from(d.name) + 1);
+            bytes += count * (d.name.len() as u64 + 1);
             dir = d.up;
         }
     }
@@ -247,14 +248,16 @@ impl<N> Names<N> {
             return false;
         }
         let mut id = 0;
+        let name: Arc<str> = name.into();
         if is_dir {
             id = self.next;
             self.next += 1;
-            let new = Dir { up: dir, name: name.len() as u32, count: 0, bytes: 0, deep: 0 };
+            let new = Dir { up: dir, name: name.clone(), count: 0, bytes: 0, deep: 0 };
             self.dirs.insert(id, new);
         }
-        self.nodes.insert(Key { dir, name: name.into() }, Entry { id, node });
-        self.grown(dir, 1, name.len() as u64, name.len());
+        let len = name.len();
+        self.nodes.insert(Key { dir, name }, Entry { id, node });
+        self.grown(dir, 1, len as u64, len);
         true
     }
 
@@ -292,11 +295,12 @@ impl<N> Names<N> {
         };
         let (count, bytes, _) = self.whole(entry.id, name.len());
         self.shrunk(dir, count, bytes);
+        let new: Arc<str> = new.into();
         if let Some(d) = self.dirs.get_mut(&entry.id).filter(|_| entry.id != 0) {
-            (d.up, d.name) = (up, new.len() as u32);
+            (d.up, d.name) = (up, new.clone());
         }
         let (count, bytes, len) = self.whole(entry.id, new.len());
-        self.nodes.insert(Key { dir: up, name: new.into() }, entry);
+        self.nodes.insert(Key { dir: up, name: new }, entry);
         self.grown(up, count, bytes, len);
         true
     }
@@ -335,11 +339,33 @@ impl<N> Names<N> {
         self.nodes.range::<dyn AsKey, _>((start, Bound::Unbounded))
     }
 
-    /// Следующее имя в каталоге `dir` после `after` (по порядку байт).
-    pub fn child(&self, dir: &str, after: Option<&str>) -> Option<(&str, &N)> {
-        let dir = self.dir(Some(dir)).ok()?;
-        let (key, entry) = self.after(dir, after).next()?;
-        (key.dir == dir).then_some((&*key.name, &entry.node))
+    /// Номер каталога `path`. Он свой у каждого каталога, при переносе не
+    /// меняется, а после удаления не достаётся другому.
+    pub fn dir_id(&self, path: &str) -> Option<u64> {
+        self.dir(Some(path)).ok()
+    }
+
+    /// Нынешний путь каталога номер `id`, который был по пути `was`: его или
+    /// каталог над ним могли перенести. `None` — каталога больше нет.
+    pub fn dir_path(&self, id: u64, was: &str) -> Option<String> {
+        if self.dir_id(was) == Some(id) {
+            return Some(was.into());
+        }
+        let mut names = Vec::new();
+        let mut dir = self.dirs.get(&id).filter(|_| id != TOP)?;
+        while dir.up != NONE {
+            names.push(&*dir.name);
+            dir = self.dirs.get(&dir.up)?;
+        }
+        names.reverse();
+        Some(names.join("/"))
+    }
+
+    /// Имена каталога номер `dir` после `after` по порядку байт: имя, номер
+    /// каталога (0 — не каталог), узел.
+    pub fn children(&self, dir: u64, after: Option<&str>) -> impl Iterator<Item = (&str, u64, &N)> + use<'_, N> {
+        let all = self.after(dir, after).take_while(move |(k, _)| k.dir == dir);
+        all.map(|(k, e)| (&*k.name, e.id, &e.node))
     }
 
     /// Последнее имя внутри каталога, самое глубокое: за ним его имён нет.
@@ -547,9 +573,29 @@ mod tests {
         n.remove("a/b/d");
         n.remove("a/b");
         assert_eq!(all(&n, "", "a/b/d"), paths[4..]);
-        assert_eq!(n.child("a", None), Some(("b!", &4)));
-        assert_eq!(n.child("a", Some("b!")), Some(("e", &5)));
-        assert_eq!(n.child("a", Some("e")), None);
+        let a = n.dir_id("a").unwrap();
+        let next = |after| n.children(a, after).next();
+        assert_eq!(next(None), Some(("b!", 0, &4)));
+        assert_eq!(next(Some("b!")), Some(("e", 0, &5)));
+        assert_eq!(next(Some("e")), None);
+        assert_eq!(n.children(99, None).next(), None);
+    }
+
+    #[test]
+    fn a_directory_is_found_by_its_number() {
+        let mut n = tree(&["a/", "a/d/", "a/d/e/", "a/d/x", "b/"]);
+        let [d, e] = ["a/d", "a/d/e"].map(|p| n.dir_id(p).unwrap());
+        assert_eq!((n.dir_id("a/d/x"), n.dir_id("a/q")), (None, None));
+        assert!(n.rename("a/d", "b/moved") && n.insert("a/d", 9, true) && n.insert("a/d/e", 9, true));
+        assert_eq!(n.dir_path(d, "a/d").as_deref(), Some("b/moved"));
+        assert_eq!(n.dir_path(e, "a/d/e").as_deref(), Some("b/moved/e"));
+        assert_eq!(n.children(d, None).map(|c| c.0).collect::<Vec<_>>(), ["e", "x"]);
+        assert_eq!(n.children(d, None).next().map(|c| c.1), Some(e));
+        // Удалённый каталог не находится, и номер его больше ничей.
+        assert!(n.remove("b/moved/e").is_some() && n.insert("b/moved/e", 9, true));
+        assert_eq!(n.dir_path(e, "b/moved/e"), None);
+        assert_eq!(n.dir_path(0, "a"), None);
+        check(&n);
     }
 
     #[test]
