@@ -162,6 +162,11 @@ pub fn marked(d: &mut Device, magic: &[u8; 8]) -> bool {
 pub struct Gate {
     pub blocks: BTreeMap<u64, Box<Block>>,
     pub want: Option<u64>,
+    /// Блоки, чья печать не сошлась, со второй половины зеркала; `None` — их
+    /// там нет.
+    pub others: BTreeMap<u64, Option<Box<Block>>>,
+    /// Какой из них нужен. Просит только том `/data`: зеркало есть у него.
+    pub want_other: Option<u64>,
     pub writes: Vec<(u64, Box<Block>)>,
 }
 
@@ -177,6 +182,19 @@ impl Disk for Gate {
             }
             None => {
                 self.want = Some(block);
+                Err(Error::Io)
+            }
+        }
+    }
+    fn read_other(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        match self.others.get(&block) {
+            Some(Some(b)) => {
+                *buf = **b;
+                Ok(())
+            }
+            Some(None) => Err(Error::Io),
+            None => {
+                self.want_other = Some(block);
                 Err(Error::Io)
             }
         }
