@@ -380,6 +380,9 @@ async fn write_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result
             let copied = t.proc.space.lock().read(from, &mut data);
             copied.map_err(|_| -EFAULT)?;
             let at = at.checked_add(done).ok_or(-EINVAL)?;
+            // До записи: она ждёт диск, и выход процесса обрывает её, когда
+            // часть данных уже в файле.
+            changes::note(t);
             Ok::<_, i64>((h.write(at, &data, Some(&t.proc.cpu)).await? as u64, n as u64))
         };
         match step.await {
@@ -457,9 +460,6 @@ async fn transfer(
     // Пустая запись в конец файла позицию не двигает.
     if at.is_none() && total > 0 {
         *f.pos.lock() = start + total;
-    }
-    if write && total > 0 {
-        changes::note(t);
     }
     if write && total > 0 && flags & O_DSYNC != 0 {
         h.sync().await?;

@@ -2449,12 +2449,13 @@ async fn run_thread(mut t: Thread) {
                         e.1 += total;
                     }
                 }
-                if let embassy_futures::select::Either::Second(()) = interrupted
-                    && !proc.exiting()
-                {
-                    // Начатое соединение идёт дальше и без вызова.
+                if let embassy_futures::select::Either::Second(()) = interrupted {
+                    // Начатое соединение идёт дальше и без вызова, отправленное
+                    // не вернуть — и когда процесс завершается.
                     changes::connected(&t, nr, 0);
-                    if written != 0 {
+                    if proc.exiting() {
+                        // Ответ уже некому читать.
+                    } else if written != 0 {
                         t.ctx.gprs.rax = written;
                         proc.io.done(nr, written as i64);
                     } else {

@@ -3076,8 +3076,12 @@ async fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
             // Право записи получает отображение файла: ядро записей в него не
             // увидит (`changes`).
             let opened = prot & 2 != 0 && changes::watched(&t.proc) && space.maps_lasting_file(now);
-            match space.protect(now, Prot::from_linux(prot)) {
-                Ok(()) if opened => changes::note(t),
+            let done = space.protect(now, Prot::from_linux(prot));
+            // `Fault` — дальше пропуск, но до него права уже новые.
+            if opened && matches!(done, Ok(()) | Err(VmError::Fault)) {
+                changes::note(t);
+            }
+            match done {
                 Ok(()) => {}
                 Err(VmError::Access) => return -EACCES,
                 Err(_) => return -ENOMEM,
