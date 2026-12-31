@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -135,8 +136,8 @@ static void *dup2_side(void *arg) {
 }
 
 static void dup2_read(void) {
-    file_a = filled("/tmp/races-a", 'a', PAGE);
-    file_b = filled("/tmp/races-b", 'b', PAGE);
+    file_a = filled("races-a", 'a', PAGE);
+    file_b = filled("races-b", 'b', PAGE);
     MUST((shared = dup(file_a)) >= 0);
     crew(dup2_side);
     close(shared), close(file_a), close(file_b);
@@ -211,7 +212,7 @@ static void hangup(void) { crew(hangup_side); }
 static void *append_side(void *arg) {
     char rec[RECORD];
     unsigned long n = 0;
-    int fd = open("/tmp/races-append", O_WRONLY | O_APPEND);
+    int fd = open("races-append", O_WRONLY | O_APPEND);
     MUST(fd >= 0);
     memset(rec, 'A' + (int)(long)arg, sizeof rec);
     for (; n < 20000 && running(); n++)
@@ -223,9 +224,9 @@ static void *append_side(void *arg) {
 
 static void append(void) {
     char rec[RECORD];
-    close(filled("/tmp/races-append", 0, 0));
+    close(filled("races-append", 0, 0));
     crew(append_side);
-    int fd = open("/tmp/races-append", O_RDONLY);
+    int fd = open("races-append", O_RDONLY);
     struct stat st;
     MUST(!fstat(fd, &st));
     if (st.st_size != (off_t)(atomic_load(&done) * RECORD))
@@ -234,19 +235,19 @@ static void append(void) {
         if (rec[0] < 'A' || rec[0] >= 'A' + THREADS || !all(rec, sizeof rec, rec[0]))
             FAIL("a torn record");
     close(fd);
-    unlink("/tmp/races-append");
+    unlink("races-append");
 }
 
 /* rename поверх файла: имя есть всегда, а за ним — целый файл. */
 static void *rename_side(void *arg) {
     char buf[2 * PAGE], tmp[32];
-    snprintf(tmp, sizeof tmp, "/tmp/races-new-%ld", (long)arg);
+    snprintf(tmp, sizeof tmp, "races-new-%ld", (long)arg);
     for (unsigned i = 0; running(); i++) {
         if ((long)arg < 2) {
             close(filled(tmp, 'a' + i % 26, 2 * PAGE));
-            MUST(!rename(tmp, "/tmp/races-name"));
+            MUST(!rename(tmp, "races-name"));
         } else {
-            int fd = open("/tmp/races-name", O_RDONLY);
+            int fd = open("races-name", O_RDONLY);
             if (fd < 0)
                 FAIL("the name is gone: %s", strerror(errno));
             ssize_t n = read(fd, buf, sizeof buf);
@@ -260,9 +261,9 @@ static void *rename_side(void *arg) {
 }
 
 static void rename_open(void) {
-    close(filled("/tmp/races-name", 'x', 2 * PAGE));
+    close(filled("races-name", 'x', 2 * PAGE));
     crew(rename_side);
-    unlink("/tmp/races-name");
+    unlink("races-name");
 }
 
 /* O_EXCL: из всех, кто создаёт одно имя, удаётся одному. */
@@ -273,7 +274,7 @@ static void *excl_side(void *arg) {
     int go = 1;
     while (go) {
         pthread_barrier_wait(&line);
-        int fd = open("/tmp/races-excl", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        int fd = open("races-excl", O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (fd >= 0) {
             atomic_fetch_add(&winners, 1);
             close(fd);
@@ -284,7 +285,7 @@ static void *excl_side(void *arg) {
         if (arg == 0) {
             if (atomic_exchange(&winners, 0) != 1)
                 FAIL("not one thread created the file");
-            MUST(!unlink("/tmp/races-excl"));
+            MUST(!unlink("races-excl"));
             atomic_fetch_add(&done, 1);
             atomic_fetch_add(&beat, 1);
             running();
@@ -460,6 +461,46 @@ static void pi_mutex(void) {
     pthread_mutex_unlock(&handed);
 }
 
+/* Слово мьютекса ядро читает целиком: хозяин меняет его без вызова, и половины
+ * двух значений — номер потока, которого нет (ESRCH) или который просит сам
+ * (EDEADLK). glibc после такого ответа засыпает навсегда. */
+static atomic_int pi_word;
+
+static void *nothing(void *arg) { return arg; }
+
+static void *pi_word_side(void *arg) {
+    if ((long)arg > 1)
+        return 0;
+    int me = (int)syscall(SYS_gettid);
+    while (running()) {
+        int was = 0;
+        if (arg) {
+            if (syscall(SYS_futex, &pi_word, FUTEX_TRYLOCK_PI_PRIVATE, 0, 0, 0, 0)) {
+                if (errno != EAGAIN)
+                    FAIL("trylock: %s", strerror(errno));
+                atomic_fetch_add(&done, 1);
+                continue;
+            }
+        } else if (!atomic_compare_exchange_strong(&pi_word, &was, me)) {
+            continue;
+        }
+        was = me;
+        if (!atomic_compare_exchange_strong(&pi_word, &was, 0))
+            MUST(!syscall(SYS_futex, &pi_word, FUTEX_UNLOCK_PI_PRIVATE, 0, 0, 0, 0));
+    }
+    return 0;
+}
+
+static void pi_torn(void) {
+    /* Номера потоков — больше байта: иначе половина слова не видна. */
+    for (int i = 0; i < 600; i++) {
+        pthread_t t;
+        MUST(!pthread_create(&t, 0, nothing, 0));
+        pthread_join(t, 0);
+    }
+    crew(pi_word_side);
+}
+
 /* Поток завершается с мьютексом: следующий узнаёт об этом (EOWNERDEAD), и
  * никто не ждёт умершего вечно. */
 static atomic_int clean;
@@ -599,7 +640,7 @@ static void *unmap_side(void *arg) {
 }
 
 static void unmap_read(void) {
-    source = filled("/tmp/races-source", 's', SPAN * PAGE);
+    source = filled("races-source", 's', SPAN * PAGE);
     arena = mmap(0, (SPAN + 2) * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     MUST(arena != MAP_FAILED);
     memset(arena, 'g', PAGE);
@@ -614,7 +655,7 @@ static void unmap_read(void) {
             FAIL("page %d holds something else: %#x", i / PAGE, (unsigned char)arena[i]);
     munmap(arena, (SPAN + 2) * PAGE);
     close(source);
-    unlink("/tmp/races-source");
+    unlink("races-source");
 }
 
 /* EPOLLONESHOT: дескриптор обслуживает один поток за раз, события не пропадают. */
@@ -776,7 +817,7 @@ static atomic_int inside;
 
 static void *lock_side(void *arg) {
     (void)arg;
-    int fd = open("/tmp/races-lock", O_RDWR);
+    int fd = open("races-lock", O_RDWR);
     MUST(fd >= 0);
     while (running()) {
         struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 10};
@@ -794,9 +835,9 @@ static void *lock_side(void *arg) {
 }
 
 static void file_lock(void) {
-    close(filled("/tmp/races-lock", 'l', PAGE));
+    close(filled("races-lock", 'l', PAGE));
     crew(lock_side);
-    unlink("/tmp/races-lock");
+    unlink("races-lock");
 }
 
 /* timerfd. Все читают один периодический таймер: каждое срабатывание сосчитано
@@ -874,6 +915,7 @@ static const struct {
     {"pipe-records", pipe_records}, {"futex-turns", futex_turns}, {"tlb", tlb},
     {"unmap-read", unmap_read}, {"epoll-oneshot", epoll_oneshot}, {"thread-exit", thread_exit},
     {"accept", accept_one},     {"file-lock", file_lock},
+    {"pi-word", pi_torn},
     {"pi-mutex", pi_mutex},     {"owner-dies", owner_dies},       {"timers", timers},
 };
 
@@ -882,6 +924,9 @@ int main(int argc, char **argv) {
     int ran = 0;
     if (argc > 1)
         seconds = atof(argv[1]);
+    /* Свой каталог — чтобы прогоны рядом не портили файлы друг другу. */
+    const char *dir = getenv("RACES_DIR");
+    MUST(!chdir(dir ? dir : "/tmp"));
     signal(SIGPIPE, SIG_IGN);
     MUST(!pthread_create(&dog, 0, watchdog, 0));
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {

@@ -2256,11 +2256,13 @@ async fn futex_call(
                     Deadline::Uptime(us)
                 })
             };
-            let mut word = [0u8; 4];
-            if t.proc.space.lock().read(addr, &mut word).is_err() {
-                return -EFAULT;
+            if !addr.is_multiple_of(4) {
+                return -EINVAL;
             }
-            if u32::from_le_bytes(word) != val {
+            let Ok(word) = t.proc.space.lock().read_word(addr) else {
+                return -EFAULT;
+            };
+            if word != val {
                 return -EAGAIN;
             }
             let wait = futex::enqueue(pid, addr, bitset);
@@ -2268,10 +2270,8 @@ async fn futex_call(
             // проверкой выше и постановкой в таблицу пробуждение могло пройти.
             // Повторная проверка после постановки: сменивший слово и будящий
             // либо увидит запись, либо мы увидим новое значение.
-            let mut again = [0u8; 4];
-            if t.proc.space.lock().read(addr, &mut again).is_err()
-                || u32::from_le_bytes(again) != val
-            {
+            let again = t.proc.space.lock().read_word(addr);
+            if again.ok() != Some(val) {
                 return if wait.finish() { 0 } else { -EAGAIN };
             }
             let t0 = time::uptime_us();
@@ -2295,11 +2295,13 @@ async fn futex_call(
                 return -EINVAL;
             }
             if cmd == FUTEX_CMP_REQUEUE {
-                let mut word = [0u8; 4];
-                if t.proc.space.lock().read(addr, &mut word).is_err() {
-                    return -EFAULT;
+                if !addr.is_multiple_of(4) {
+                    return -EINVAL;
                 }
-                if u32::from_le_bytes(word) != bitset {
+                let Ok(word) = t.proc.space.lock().read_word(addr) else {
+                    return -EFAULT;
+                };
+                if word != bitset {
                     return -EAGAIN;
                 }
             }
@@ -2338,9 +2340,7 @@ async fn futex_call(
 
 impl pi::Memory for super::vm::AddressSpace {
     fn word(&mut self, addr: u64) -> Option<u32> {
-        let mut b = [0u8; 4];
-        self.read(addr, &mut b).ok()?;
-        Some(u32::from_le_bytes(b))
+        self.read_word(addr).ok()
     }
 
     fn long(&mut self, addr: u64) -> Option<u64> {

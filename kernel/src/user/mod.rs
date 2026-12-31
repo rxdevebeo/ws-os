@@ -2602,7 +2602,7 @@ async fn run_thread(mut t: Thread) {
         let _ = proc
             .space
             .lock()
-            .write(t.clear_child_tid, &0u32.to_le_bytes());
+            .write_word(t.clear_child_tid, 0);
         futex::wake(proc.pid, t.clear_child_tid, 1, u32::MAX);
     }
     proc.threads.lock().retain(|th| th.tid != t.tid);

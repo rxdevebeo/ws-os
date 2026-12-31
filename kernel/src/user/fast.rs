@@ -725,6 +725,14 @@ impl Mem {
         })
     }
 
+    /// Слово, которое меняют потоки на других ядрах: одним чтением, адрес
+    /// кратен 4 (`AddressSpace::read_word`).
+    fn word(&self, va: u64) -> Option<u32> {
+        let mut value = 0;
+        vm::present_copy(self.0, va, 4, false, |phys, _, _| value = vm::load_word(phys))
+            .then_some(value)
+    }
+
     /// Как [`Self::read`], но большой кусок — мимо кэша: он ложится в буфер
     /// соединения, который только что прочитало другое ядро, и обычная запись
     /// забирала бы у него каждую строку (замер на AMD EPYC — 3 ГБ/с против 15).
@@ -1533,10 +1541,7 @@ fn futex(
             if addr % 4 != 0 {
                 return None;
             }
-            let word = |mem: &Mem| {
-                let mut b = [0u8; 4];
-                mem.read(addr, &mut b).then(|| u32::from_le_bytes(b))
-            };
+            let word = |mem: &Mem| mem.word(addr);
             let mut w = w;
             let mut wait = match w.as_mut().and_then(|w| w.state.take()) {
                 Some(wait) => wait,

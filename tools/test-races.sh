@@ -21,7 +21,7 @@ gcc -Wall -Wextra -Werror -O2 -pthread -static userland/c/races.c -o "$work/root
 read -ra names <<<"${RACES:-}"
 count=${#names[@]}
 ((count)) || count=$(grep -oE '^    \{"[a-z0-9-]+",|, *\{"[a-z0-9-]+",' userland/c/races.c | wc -l)
-timeout 300 "$work/root/bin/races" 1 "${names[@]}" >"$work/linux.log" || fail_linux=1
+RACES_DIR=$work timeout 300 "$work/root/bin/races" 1 "${names[@]}" >"$work/linux.log" || fail_linux=1
 [[ -z ${fail_linux:-} ]] && grep -qx "races done: $count" "$work/linux.log" ||
     { echo "FAIL races: на Linux: $(tail -2 "$work/linux.log")"; exit 1; }
 echo "ok   races на Linux: проверок $count"

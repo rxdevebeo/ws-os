@@ -98,6 +98,13 @@ fn prot_flags(prot: Prot) -> PageTableFlags {
     flags
 }
 
+/// Слово программы одним чтением; `phys` кратен 4.
+pub fn load_word(phys: u64) -> u32 {
+    // SAFETY: кадр программы через отображение памяти ядра; слово выровнено и
+    // целиком в странице, а меняют его только неделимо.
+    unsafe { AtomicU32::from_ptr(memory::phys_to_virt(phys) as *mut u32) }.load(Ordering::Acquire)
+}
+
 /// Копирование памяти программы с другого ядра (`user::fast`): обход
 /// таблицы `pml4` без блокировки пространства и без выделения страниц.
 /// Каждая страница `[va, va + len)` должна быть уже отображена и доступна
@@ -1554,6 +1561,30 @@ impl AddressSpace {
                     n,
                 )
             }
+        })
+    }
+
+    /// Слово программы, которое меняют её потоки на других ядрах. [`Self::read`]
+    /// копирует по байту и мог застать половину прежнего значения и половину
+    /// нового.
+    pub fn read_word(&mut self, va: u64) -> Result<u32, VmError> {
+        if !va.is_multiple_of(4) {
+            return Err(VmError::Fault);
+        }
+        let mut value = 0;
+        self.copy(va, 4, Some(Access::Read), |phys, _, _| value = load_word(phys))?;
+        Ok(value)
+    }
+
+    /// Пишет слово, которое ждут потоки программы на других ядрах, целиком.
+    pub fn write_word(&mut self, va: u64, value: u32) -> Result<(), VmError> {
+        if !va.is_multiple_of(4) {
+            return self.write(va, &value.to_le_bytes());
+        }
+        self.copy(va, 4, Some(Access::Write), |phys, _, _| {
+            // SAFETY: см. write; адрес кратен 4, и слово целиком в странице.
+            unsafe { AtomicU32::from_ptr(memory::phys_to_virt(phys) as *mut u32) }
+                .store(value, Ordering::Release);
         })
     }
 

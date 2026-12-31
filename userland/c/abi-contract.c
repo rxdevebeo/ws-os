@@ -530,6 +530,13 @@ static void locks(void) {
     close(b);
     require(unlink(path) == 0, "unlink lock fixture");
     puts("ABI flock ok");
+    /* Слово фьютекса ядро читает целиком, поэтому адрес кратен 4. */
+    static _Alignas(8) char words[8];
+    require(syscall(SYS_futex, words + 1, 128 /* WAIT_PRIVATE */, 1, NULL, NULL, 0) == -1 &&
+                errno == EINVAL,
+            "FUTEX_WAIT of an unaligned word");
+    require(syscall(SYS_futex, words + 4, 128, 1, NULL, NULL, 0) == -1 && errno == EAGAIN,
+            "FUTEX_WAIT of another value");
 }
 
 static volatile sig_atomic_t delivered;
