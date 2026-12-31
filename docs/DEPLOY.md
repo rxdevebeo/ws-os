@@ -29,6 +29,7 @@ fails, the previous version stays.
 | `--check URL` | Confirm after a 2xx, cancel without it. Redirects are followed. Your computer asks the page with `curl`: if there is no `curl` or the name does not resolve, nothing is deployed. Without `--check` the release confirms itself after 5 minutes without a fault |
 | `--exclusive` | With `--live`: stop the old version during the [migration](#migrations) |
 | `--same-rights` | Refuse if rights change; for CI and AI agents |
+| `--drop-settings` | Lose settings of the machine that the server has and the new manifest does not name, such as `ssh_allow`; without the option the deployment stops and prints them |
 | `--no-reboot` | Only store. Apply later with `ssh HOST release live` or `ssh HOST reboot`; after 6 hours it is cancelled |
 | `--hold` | Crashes do not cancel the trial, see [Operations](technical/OPERATIONS.md#a-captured-program-keeps-a-release-from-being-confirmed) |
 | `--kernel FILE` | With a [new kernel](#updating-the-system) |

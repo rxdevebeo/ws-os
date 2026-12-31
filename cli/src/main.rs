@@ -185,7 +185,7 @@ Deployment and operations (HOST: address or user@address of the SSH console):
   wsos deploy HOST --manifest M.toml --app DIR --base DIR [--site FAT.img]
               [--key KEY] [--no-reboot | --live [--exclusive]] [--check URL]
               [--work DIR] [--skip-native-check] [--same-rights] [--hold]
-              [--dir .wsos | --untested]
+              [--drop-settings] [--dir .wsos | --untested]
               [--kernel FILE | --image-kernel] [--config release|keep]
       build a release (base DIR, the app DIR as /app), sign it, upload it to
       the inactive slot and reboot into it. The base is uploaded only if the
@@ -208,6 +208,10 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       programs (outbound, ports, profile, seal_keep, budgets) and the
       app in the rules of wsos-out (out.toml) against the running release, and in a terminal asks if they grow. --same-rights:
       refuse any such change (for CI and agents).
+      The manifest replaces the running one as a whole. If it does not name a
+      setting of the machine that the server runs with (ssh_allow, audit, tpm,
+      encrypt, ssh_keys, the network, …), the deployment stops and prints the
+      lines to copy; --drop-settings: deploy without them.
       Native npm modules (.node) without a build for the libc of the base
       stop the deployment; --skip-native-check: deploy them anyway (unused
       or optional modules).
@@ -515,6 +519,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 "skip-native-check",
                 "image-kernel",
                 "same-rights",
+                "drop-settings",
                 "untested",
             ],
         )?),
@@ -1162,6 +1167,7 @@ fn deploy(a: &Args) -> Result<(), Failure> {
             c => c,
         },
         same_rights: a.on("same-rights"),
+        drop_settings: a.on("drop-settings"),
         tested: (!a.on("untested"))
             .then(|| PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR))),
         // В каталоге сеанса: он в выпуск не идёт, даже когда приложение — `.`.
@@ -1261,6 +1267,7 @@ fn update_on(
             hold: false,
             config: a.flag("config"),
             same_rights: true,
+            drop_settings: false,
             tested: (!a.on("untested")).then(|| dir.to_path_buf()),
             work: work.to_path_buf(),
         },

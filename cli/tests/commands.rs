@@ -2355,6 +2355,7 @@ case "$*" in
   *" release set --live") /bin/cat > "$WSOS_UPLOAD"; echo staged ;;
   *" release confirm") echo confirmed ;;
   *" fixture release --json") cat "$WSOS_STATE" 2>/dev/null || true ;;
+  *" fixture release manifest") cat "$WSOS_RUNNING" 2>/dev/null || echo ok ;;
   *) echo ok ;;
 esac
 "#,
@@ -2370,12 +2371,14 @@ esac
     let calls = dir.join("calls");
     let upload = dir.join("upload");
     let state = dir.join("state.txt");
+    let running = dir.join("running.toml");
     let path = format!("{}:/usr/bin:/bin", dir.join("bin").display());
     let envs = vec![
         ("PATH", path.as_str()),
         ("WSOS_CALLS", calls.to_str().unwrap()),
         ("WSOS_UPLOAD", upload.to_str().unwrap()),
         ("WSOS_STATE", state.to_str().unwrap()),
+        ("WSOS_RUNNING", running.to_str().unwrap()),
         ("XDG_CONFIG_HOME", cfg.to_str().unwrap()),
     ];
     let deploy_args = [
@@ -2447,6 +2450,22 @@ esac
         .flat_map(|name| fs::read(work.join(name)).unwrap())
         .collect();
     assert_eq!(fs::read(&upload).unwrap(), uploaded);
+
+    // Настройка машины, о которой новый манифест молчит: отказ до подписи.
+    fs::write(&running, "audit = true\nssh_allow = [\"203.0.113.0/24\"]\n").unwrap();
+    fs::remove_file(&upload).unwrap();
+    let out = wsos_env(dir, &deploy_args, &envs);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("\naudit = true\nssh_allow = [\"203.0.113.0/24\"]\n") && stderr.contains("--drop-settings"),
+        "{stderr}"
+    );
+    assert!(!upload.exists());
+    let agreed = [deploy_args.as_slice(), &["--drop-settings"]].concat();
+    let out = wsos_env(dir, &agreed, &envs);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    fs::remove_file(&running).unwrap();
 
     fs::write(
         dir.join("bad.toml"),

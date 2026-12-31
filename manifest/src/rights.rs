@@ -2,7 +2,7 @@
 //! сужает. Строки — для вывода `release set` и записи в защищённый журнал.
 //! Расширение — `+`, сужение — `-`, изменение без ясного направления — `~`.
 
-use crate::{Job, Manifest, Process, Program, Rule};
+use crate::{Job, Manifest, Process, Program, Rule, toml};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,6 +25,57 @@ pub fn code_only(running: Option<&[u8]>, new: &Manifest) -> Result<(), String> {
         return Err(String::from("the manifest changes settings"));
     }
     Err(format!("the manifest changes rights:\n  {}", diff.join("\n  ")))
+}
+
+/// Настройки самой машины: вход, сеть, шифрование, журнал. Манифест приложения
+/// о них не знает.
+const MACHINE: [&str; 21] = [
+    "volume",
+    "audit",
+    "ssh_allow",
+    "ssh_keys",
+    "http_allow",
+    "trusted_proxies",
+    "tpm",
+    "encrypt",
+    "release_target",
+    "ntp",
+    "ipv4_address",
+    "ipv4_gateway",
+    "ipv4_extra",
+    "ipv6_address",
+    "ipv6_gateway",
+    "ipv6_extra",
+    "slaac",
+    "slaac_router",
+    "dns",
+    "dhcp",
+    "acme_directory",
+];
+
+/// Строки настроек машины ([`MACHINE`] и частные сети), которые в работающем
+/// манифесте есть, а в новом не названы вовсе: манифест заменяется целиком, и
+/// первая выкатка приложения молча снимала бы то, с чем машину установили.
+/// Настройка, заданная иначе, — не потеря. `None` — работающий не разобрать.
+pub fn lost_settings(running: &str, new: &str) -> Option<Vec<String>> {
+    let (old, new) = (toml::parse(running).ok()?, toml::parse(new).ok()?);
+    let text = |line: usize| running.lines().nth(line - 1).unwrap_or("").trim().into();
+    let mut out = Vec::new();
+    let named = |key: &str| new[0].entries.iter().any(|e| e.key == key);
+    for e in &old[0].entries {
+        let on = |key| matches!(key, "dhcp" | "slaac");
+        // Значение, которое и так по умолчанию, не теряется.
+        let usual = e.value == toml::Value::Bool(on(&e.key));
+        if MACHINE.contains(&e.key.as_str()) && !named(&e.key) && !usual {
+            out.push(text(e.line));
+        }
+    }
+    let networks = old.iter().filter(|s| s.kind == "network");
+    for s in networks.filter(|s| !new.iter().any(|n| n.kind == s.kind && n.name == s.name)) {
+        out.push(text(s.line));
+        out.extend(s.entries.iter().map(|e| text(e.line)));
+    }
+    Some(out)
 }
 
 impl Manifest {

@@ -77,6 +77,7 @@ and job has [its own port](technical/EGRESS.md) there.
 | --- | --- |
 | The code has not run in `wsos dev` | `wsos dev test --quick`, or `--untested` |
 | Needs a reboot | The change [cannot be applied live](DEPLOY.md#live-or-through-a-reboot): leave out `--live` |
+| `does not have settings that … runs with` | Copy the printed lines to the top of `wsos.toml`, or [lose them](INSTALL.md#the-first-application) with `--drop-settings` |
 | Rights grow, `--same-rights` | A person looks at `wsos rights HOST --manifest wsos.toml` and deploys |
 | `the files or rules of wsos-out change` | A [code-only key](DEPLOY.md#what-a-code-only-key-cannot-change) cannot do that: a person signs the release with the working key |
 | `the release does not list the files of wsos-out` | It was built by an older `wsos`: build it again with the version of the server |

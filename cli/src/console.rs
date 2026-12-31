@@ -593,6 +593,8 @@ pub struct Deploy<'a> {
     pub config: Option<&'a str>,
     /// Отказаться, если выпуск меняет права программ (`--same-rights`).
     pub same_rights: bool,
+    /// Согласие потерять настройки машины, которых в новом манифесте нет.
+    pub drop_settings: bool,
     /// Каталог сеансов `wsos dev`, которые должны были проверить этот код
     /// (`tested`); `None` — `--untested`.
     pub tested: Option<PathBuf>,
@@ -606,8 +608,31 @@ fn kib(path: &Path) -> u64 {
 
 /// Работающий на сервере манифест; `None` — сервер его не показал.
 pub fn running_manifest(console: &Console) -> Option<wsos_manifest::Manifest> {
+    Some(running_text(console)?.1)
+}
+
+/// [`running_manifest`] и его текст.
+fn running_text(console: &Console) -> Option<(String, wsos_manifest::Manifest)> {
     let text = console.output(&["release", "manifest"]).ok()?;
-    wsos_manifest::Manifest::parse(&text).ok()
+    let manifest = wsos_manifest::Manifest::parse(&text).ok()?;
+    Some((text, manifest))
+}
+
+/// Отказ, если новый манифест молча теряет настройки машины `host`.
+fn keep_settings(host: &str, d: &Deploy, running: &str, new: &str) -> Result<(), String> {
+    let lost = wsos_manifest::rights::lost_settings(running, new).unwrap_or_default();
+    if lost.is_empty() || d.drop_settings {
+        return Ok(());
+    }
+    // Управляющие знаки чужого файла терминалу не показываются.
+    let plain = |l: &String| l.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let lines: Vec<String> = lost.iter().map(plain).collect();
+    Err(format!(
+        "{} does not have settings that {host} runs with, and a release replaces them all:\n\n{}\n\n\
+         not signed: copy the lines (keys go above the first section), or lose them with --drop-settings",
+        d.manifest.display(),
+        lines.join("\n")
+    ))
 }
 
 /// Что манифест `new` меняет в правах против работающего на сервере; `None`
@@ -777,7 +802,11 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         })?;
     }
     let console = Console::new(host);
-    let old = running_manifest(&console);
+    let old = running_text(&console);
+    if let Some((running, _)) = &old {
+        keep_settings(host, d, running, &text)?;
+    }
+    let old = old.map(|(_, m)| m);
     // До подписи и заливки: после них о порте было бы поздно спрашивать.
     let moved = match &old {
         Some(old) => console.after_port_change(old.ssh_port, new.ssh_port)?,

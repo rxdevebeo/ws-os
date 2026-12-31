@@ -111,8 +111,8 @@ audit = true
 ssh_allow = ["203.0.113.0/24"]        # your network; leave the line out to allow all
 ```
 
-The first deployment replaces this manifest with `wsos.toml` of the application. Repeat
-these lines there: see [The first application](#the-first-application).
+The first deployment replaces this manifest with `wsos.toml` of the application, so these
+lines must be there too: see [The first application](#the-first-application).
 
 On a machine with a TPM decide now whether to
 [encrypt the disks](SECRETS.md#encrypted-disks): the first boot formats them, and later
@@ -325,12 +325,13 @@ volume.
 
 ## The first application
 
-1. Compare the top of `wsos.toml` with `install.toml`: the new manifest replaces the
-   old one as a whole. `wsos init` writes `volume` and `audit`, and `ssh_allow` as a
-   comment, because it does not know your network. Fill it in, and add `tpm`, `encrypt`,
-   `ssh_keys` and `[network]` if `install.toml` has them. Without `ssh_allow` the console
-   opens to every address. The deployment prints `~ ssh_allow` or
-   `~ audit journal is turned off` if something was lost.
+1. Copy the settings of the machine from `install.toml` to the top of `wsos.toml`: the new
+   manifest replaces the old one as a whole. `wsos init` writes `volume` and `audit`, and
+   `ssh_allow` as a comment, because it does not know your network. Fill it in, and add
+   `tpm`, `encrypt`, `ssh_keys`, the addresses and `[network.NAME]` if `install.toml` has
+   them. If you forget one, the deployment stops before signing and prints the lines to
+   copy. `--drop-settings` deploys without them; without `ssh_allow` the console opens to
+   every address.
 2. From the project, through a reboot, because sites and TLS appear for the first
    time:
 
