@@ -46,7 +46,7 @@ mod files;
 use super::files::{FileKind, OpenFile};
 use super::poll::EventFd;
 use super::signal::ThreadSig;
-use super::socket;
+use super::socket::{self, Fifo};
 use super::trap::UserContext;
 use super::uaddr::Pages;
 use super::{Process, vm};
@@ -575,8 +575,8 @@ fn call(
         SYS_READLINKAT => files::readlink(proc, &mem, dirfd, g.rsi, g.rdx, g.r10),
         SYS_GETDENTS64 => files::getdents(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_GETCWD => files::getcwd(proc, &mem, g.rdi, g.rsi),
-        SYS_RECVFROM => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8, w),
-        SYS_READ => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, 0, 0, w),
+        SYS_RECVFROM => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8, Fifo::None, w),
+        SYS_READ => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, 0, 0, Fifo::Read, w),
         SYS_CLOCK_GETTIME => clock_gettime(&mem, g.rdi, g.rsi),
         SYS_NANOSLEEP => nanosleep(proc, sig, &mem, g.rdi, false, w),
         // Сон по часам, которые переводят, и по часам процессора — на CPU 0.
@@ -801,10 +801,12 @@ fn write_event(mem: &Mem, e: &EventFd, buf: u64, len: u64) -> Option<i64> {
 
 /// Соединение с входной точкой (`net::pipe`) или установленное TCP —
 /// только такие сокеты здесь; `true` — TCP, и сеть надо известить
-/// ([`touched`]).
-fn stream_socket(f: &OpenFile) -> Option<(&socket::Socket, bool)> {
+/// ([`touched`]). `end` — какой конец канала `pipe2` годится вызову: с другим
+/// отказывает CPU 0.
+fn stream_socket(f: &OpenFile, end: Fifo) -> Option<(&socket::Socket, bool)> {
     match &f.kind {
         FileKind::Socket(s) if !s.copies_directly() => None,
+        FileKind::Socket(s) if ![Fifo::None, end].contains(&s.fifo()) => None,
         FileKind::Socket(s) if s.is_pipe() => Some((s, false)),
         FileKind::Socket(s) if s.is_tcp() => Some((s, !s.is_boxed())),
         _ => None,
@@ -843,7 +845,7 @@ fn peek(
         return None;
     }
     let f = file(proc, fd)?;
-    let r = stream_socket(&f)
+    let r = stream_socket(&f, Fifo::None)
         .filter(|_| flags & MSG_DONTWAIT != 0 || f.nonblocking())
         .and_then(|(s, _)| match s.recv_from(out, true) {
             Ok((n, _)) => mem.write(buf, &out[..n]).then_some(n as i64),
@@ -883,6 +885,7 @@ fn recv(
     len: u64,
     flags: u64,
     addr: u64,
+    end: Fifo,
     mut w: Option<&mut Waiting>,
 ) -> Option<i64> {
     if flags & MSG_PEEK != 0 {
@@ -900,7 +903,7 @@ fn recv(
     };
     let f = wait.file.as_ref()?;
     let read = || {
-        let (s, tcp) = stream_socket(f)?;
+        let (s, tcp) = stream_socket(f, end)?;
         let r = s.recv_with((len as usize).min(MAX_COPY), |part, at| {
             mem.write(buf.wrapping_add(at as u64), part)
         });
@@ -989,10 +992,11 @@ fn write_log(
     Some(total as i64)
 }
 
-/// Соединение внутри машины: о нём всё известно без сети.
+/// Соединение внутри машины: о нём всё известно без сети. Канал `pipe2` — не
+/// сокет, ему отказывает CPU 0.
 fn pipe_of(f: &OpenFile) -> Option<&socket::Socket> {
     match &f.kind {
-        FileKind::Socket(s) if s.is_pipe() => Some(s),
+        FileKind::Socket(s) if s.is_pipe() && s.fifo() == Fifo::None => Some(s),
         _ => None,
     }
 }
@@ -1070,7 +1074,7 @@ fn write(proc: &Process, mem: &Mem, fd: u64, buf: u64, len: u64) -> Option<i64> 
     let r = match &f.kind {
         FileKind::EventFd(e) => write_event(mem, e, buf, len),
         FileKind::Log(stream) => write_log(proc, mem, &f, *stream, core::iter::once((buf, len))),
-        _ => send_file(mem, &f, buf, len, 0),
+        _ => send_file(mem, &f, buf, len, 0, Fifo::Write),
     };
     release(f);
     r
@@ -1090,7 +1094,7 @@ fn send(
         return None;
     }
     let f = file(proc, fd)?;
-    let r = send_file(mem, &f, buf, len, flags);
+    let r = send_file(mem, &f, buf, len, flags, Fifo::None);
     release(f);
     r
 }
@@ -1098,8 +1102,8 @@ fn send(
 /// Столько байт записи копируется под одной блокировкой соединения.
 const WRITE_PIECE: usize = 512 * 1024;
 
-fn send_file(mem: &Mem, f: &OpenFile, buf: u64, len: u64, flags: u64) -> Option<i64> {
-    let (s, tcp) = stream_socket(f)?;
+fn send_file(mem: &Mem, f: &OpenFile, buf: u64, len: u64, flags: u64, end: Fifo) -> Option<i64> {
+    let (s, tcp) = stream_socket(f, end)?;
     // Не больше места в канале или буфере отправки: лишнее всё равно не
     // запишется. Большая запись — кусками: блокировка соединения между ними
     // свободна, а программа получает один ответ на всё, что вошло.
@@ -1148,7 +1152,7 @@ fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i6
     let r = (|| {
         let to = match &f.kind {
             FileKind::Log(stream) => Err(*stream),
-            _ => Ok(stream_socket(&f)?),
+            _ => Ok(stream_socket(&f, Fifo::Write)?),
         };
         // Список частей — один снимок: программа может менять его на ходу.
         // Длиннее, чем шлёт rustls, — редкость.
@@ -1294,7 +1298,7 @@ fn epoll(
         if fits == 0 || !mem.writable(events, fits as usize * 12) {
             break None;
         }
-        let Some(out) = super::syscall::epoll_collect(ep, max.min(fits)) else {
+        let Some((out, _)) = super::syscall::epoll_collect(ep, max.min(fits)) else {
             break None;
         };
         if !out.is_empty() {

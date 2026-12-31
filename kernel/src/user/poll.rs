@@ -18,7 +18,7 @@ use super::files::{FileKind, OpenFile};
 use crate::sync::IrqMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 pub const EPOLLIN: u32 = 0x001;
@@ -337,6 +337,9 @@ pub struct Interest {
     /// (поколение растёт не при каждом изменении: место в буфере отправки
     /// после ACK не будит никого, если никто не ждал).
     pub reported: Option<(u64, u32)>,
+    /// Каким сбором и которым по счёту выдано последнее событие
+    /// ([`Epoll::undelivered`]).
+    pub given: (u32, u32),
     /// EPOLLONESHOT сработал: до `EPOLL_CTL_MOD` молчит совсем. Подписка без
     /// событий — другое: об ошибке и обрыве она сообщает.
     pub fired: bool,
@@ -362,6 +365,8 @@ pub struct Epoll {
     /// Фронтов у файлов внутри, замеченных снаружи: сам epoll о событиях своих
     /// файлов не узнаёт, пока его не просмотрят.
     fronts: AtomicU64,
+    /// Номер последнего сбора событий; меняется под `interests`.
+    collects: AtomicU32,
 }
 
 impl Epoll {
@@ -370,16 +375,20 @@ impl Epoll {
             interests: IrqMutex::new("epoll", Vec::new()),
             waiters: Waiters::new(),
             fronts: AtomicU64::new(0),
+            collects: AtomicU32::new(0),
         }
     }
 
     /// Готов ли хоть один файл: взгляд снаружи, из `poll` или другого epoll.
+    /// О подписке EPOLLET — только пока её фронт не выдан: иначе ждущий
+    /// `poll` просыпался бы, а `epoll_wait` ничего ему не давал.
     /// Просматриваются все и после первого готового: новое событие в любом —
     /// фронт для внешнего EPOLLET, и пропущенного никто не сообщит.
     fn look(&self, pass: &mut Pass) -> u32 {
         let (mut ready, mut front) = (false, false);
         for i in self.interests.lock().iter_mut().filter(|i| !i.fired) {
             let (g, r) = i.look(pass);
+            let r = if i.events & EPOLLET == 0 || i.fresh(g, r) { r } else { 0 };
             let before = i.watched.replace((g, r));
             ready |= r != 0;
             front |= r != 0 && before.is_none_or(|(was, had)| was != g || r & !had != 0);
@@ -388,6 +397,26 @@ impl Epoll {
             self.fronts.fetch_add(1, Ordering::Relaxed);
         }
         if ready { EPOLLIN } else { 0 }
+    }
+
+    /// Номер нового сбора событий; `interests` заняты вызывающим.
+    pub fn collect_number(&self) -> u32 {
+        let n = self.collects.load(Ordering::Relaxed).wrapping_add(1);
+        self.collects.store(n, Ordering::Relaxed);
+        n
+    }
+
+    /// События сбора `number` начиная с `from` до программы не дошли: их
+    /// выдаст следующий вызов.
+    pub fn undelivered(&self, number: u32, from: u32) {
+        for i in self.interests.lock().iter_mut() {
+            if i.given.0 == number && i.given.1 >= from {
+                i.fired = false;
+                i.reported = None;
+            }
+        }
+        // Другой поток мог за это время увидеть их выданными и уснуть.
+        self.waiters.wake_all();
     }
 
     fn generation(&self) -> u64 {
@@ -421,6 +450,7 @@ pub fn watch(
         events,
         data: fd,
         reported: None,
+        given: (0, 0),
         fired: false,
         quiet: None,
         waiting: None,
@@ -527,6 +557,15 @@ impl Interest {
         (g, r)
     }
 
+    /// EPOLLET: новый ли фронт — готовность `r` при поколении `g`. У сокета
+    /// каждое изменение меняет поколение, и [`Self::edge`] смотрит только на
+    /// него.
+    fn fresh(&self, g: u64, r: u32) -> bool {
+        let socket = matches!(self.file.kind, FileKind::Socket(_));
+        self.reported
+            .is_none_or(|(was, had)| was != g || !socket && r & !had != 0)
+    }
+
     /// EPOLLET: готовность, если она — новый фронт, иначе 0.
     pub fn edge(&mut self, pass: &mut Pass) -> u32 {
         let wanted = self.events | EPOLLERR | EPOLLHUP;
@@ -555,12 +594,9 @@ impl Interest {
         let (g, r) = seen(&self.file, wanted, pass);
         // Готовность запоминается и когда её нет: следующий переход «не готов →
         // готов» — фронт.
-        let before = self.reported.replace((g, r));
-        if before.is_none_or(|(was, had)| was != g || r & !had != 0) {
-            r
-        } else {
-            0
-        }
+        let fresh = self.fresh(g, r);
+        self.reported = Some((g, r));
+        if fresh { r } else { 0 }
     }
 
     fn register(&mut self, waker: &Waker, pass: &mut Pass) {
