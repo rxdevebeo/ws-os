@@ -347,6 +347,8 @@ pub struct Interest {
     pub quiet: Option<u64>,
     /// Ждущий, уже подписанный на сокет, и поколение при подписке.
     pub waiting: Option<(u64, Waker)>,
+    /// Поколение и готовность, какими их видел epoll снаружи ([`Epoll::look`]).
+    pub watched: Option<(u64, u32)>,
     /// Подписка на epoll: ребро графа вложенности.
     pub _nested: Option<Nested>,
     /// Куча ядра под подписку, записанная на процесс.
@@ -357,6 +359,9 @@ pub struct Epoll {
     pub interests: IrqMutex<Vec<Interest>>,
     /// Изменение списка интересов будит ждущих в epoll_wait.
     pub waiters: Waiters,
+    /// Фронтов у файлов внутри, замеченных снаружи: сам epoll о событиях своих
+    /// файлов не узнаёт, пока его не просмотрят.
+    fronts: AtomicU64,
 }
 
 impl Epoll {
@@ -364,7 +369,30 @@ impl Epoll {
         Self {
             interests: IrqMutex::new("epoll", Vec::new()),
             waiters: Waiters::new(),
+            fronts: AtomicU64::new(0),
         }
+    }
+
+    /// Готов ли хоть один файл: взгляд снаружи, из `poll` или другого epoll.
+    /// Просматриваются все и после первого готового: новое событие в любом —
+    /// фронт для внешнего EPOLLET, и пропущенного никто не сообщит.
+    fn look(&self, pass: &mut Pass) -> u32 {
+        let (mut ready, mut front) = (false, false);
+        for i in self.interests.lock().iter_mut().filter(|i| !i.fired) {
+            let (g, r) = i.look(pass);
+            let before = i.watched.replace((g, r));
+            ready |= r != 0;
+            front |= r != 0 && before.is_none_or(|(was, had)| was != g || r & !had != 0);
+        }
+        if front {
+            self.fronts.fetch_add(1, Ordering::Relaxed);
+        }
+        if ready { EPOLLIN } else { 0 }
+    }
+
+    fn generation(&self) -> u64 {
+        let fronts = self.fronts.load(Ordering::Relaxed);
+        self.waiters.generation().wrapping_add(fronts)
     }
 }
 
@@ -396,6 +424,7 @@ pub fn watch(
         fired: false,
         quiet: None,
         waiting: None,
+        watched: None,
         _nested: None,
         _heap: heap,
     });
@@ -425,12 +454,7 @@ pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
             if let Some(known) = pass.enter(ep) {
                 return known;
             }
-            let any = ep
-                .interests
-                .lock()
-                .iter_mut()
-                .any(|i| !i.fired && i.readiness(pass) != 0);
-            let r = if any { EPOLLIN } else { 0 };
+            let r = ep.look(pass);
             pass.set(ep, r);
             r
         }
@@ -450,20 +474,37 @@ pub fn generation(file: &OpenFile) -> u64 {
         FileKind::TimerFd(t) => t.generation(),
         FileKind::Inotify(i) => i.waiters.generation(),
         FileKind::Socket(s) => s.generation(),
-        FileKind::Epoll(ep) => ep.waiters.generation(),
+        FileKind::Epoll(ep) => ep.generation(),
         FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.generation(),
         _ => 0,
     }
 }
 
+/// Поколение и готовность. Поколение — первым: изменение после него видно в
+/// следующий раз. У epoll наоборот: своё поколение он узнаёт просмотром.
+fn seen(file: &OpenFile, wanted: u32, pass: &mut Pass) -> (u64, u32) {
+    let before = generation(file);
+    let r = readiness(file, pass) & wanted;
+    match &file.kind {
+        FileKind::Epoll(ep) => (ep.generation(), r),
+        _ => (before, r),
+    }
+}
+
 impl Interest {
-    /// Готовность к `events`. Молчащий сокет узнаётся по поколению.
+    /// Готовность к `events`.
     pub fn readiness(&mut self, pass: &mut Pass) -> u32 {
+        self.look(pass).1
+    }
+
+    /// Поколение и готовность к `events`. Молчащий сокет узнаётся по поколению.
+    fn look(&mut self, pass: &mut Pass) -> (u64, u32) {
         let wanted = self.events | EPOLLERR | EPOLLHUP;
         let FileKind::Socket(s) = &self.file.kind else {
-            return readiness(&self.file, pass) & wanted;
+            return seen(&self.file, wanted, pass);
         };
-        if self.quiet == Some(s.generation()) {
+        let now = s.generation();
+        if self.quiet == Some(now) {
             if CHECK_QUIET {
                 // Другое ядро меняет состояние под блокировкой, а будит после
                 // неё: поколение может отстать от данных на это время.
@@ -478,12 +519,12 @@ impl Interest {
                     r = s.readiness() & wanted;
                 }
             }
-            return 0;
+            return (now, 0);
         }
         let (g, r) = s.arm_ready();
         let r = r & wanted;
         self.quiet = (r == 0).then_some(g);
-        r
+        (g, r)
     }
 
     /// EPOLLET: готовность, если она — новый фронт, иначе 0.
@@ -511,8 +552,7 @@ impl Interest {
             self.reported = Some((g, r & wanted));
             return r & wanted;
         }
-        let g = generation(&self.file);
-        let r = readiness(&self.file, pass) & wanted;
+        let (g, r) = seen(&self.file, wanted, pass);
         // Готовность запоминается и когда её нет: следующий переход «не готов →
         // готов» — фронт.
         let before = self.reported.replace((g, r));

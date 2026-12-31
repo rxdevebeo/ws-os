@@ -1589,6 +1589,7 @@ async fn pselect6(t: &mut Thread, nfds: i64, sets: [u64; 3], ts: u64, sig: u64) 
 const EPOLL_CTL_ADD: u64 = 1;
 /// Куча ядра под подписку epoll (запись и доля роста вектора).
 pub const INTEREST_HEAP: u64 = 192;
+const _: () = assert!(size_of::<poll::Interest>() as u64 <= INTEREST_HEAP);
 const ELOOP: i64 = 40;
 const EPOLL_CTL_DEL: u64 = 2;
 const EPOLL_CTL_MOD: u64 = 3;
@@ -1672,6 +1673,7 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
                 fired: false,
                 quiet: None,
                 waiting: None,
+                watched: None,
                 _nested: nested,
                 _heap: heap,
             })

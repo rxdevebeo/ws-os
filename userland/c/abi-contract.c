@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -357,6 +358,34 @@ static void v6only(void) {
         close(client);
     }
     puts("ABI IPV6_V6ONLY hides IPv4");
+}
+
+// Внешний epoll следит за внутренним по фронту: событие в любом файле
+// внутреннего — фронт, даже если внутренний уже был готов.
+static void epoll_nested_edge(void) {
+    int inner = epoll_create1(0), outer = epoll_create1(0);
+    int first = eventfd(0, EFD_NONBLOCK), second = eventfd(0, EFD_NONBLOCK);
+    struct epoll_event in = {.events = EPOLLIN}, edge = {.events = EPOLLIN | EPOLLET}, observed;
+    uint64_t one = 1;
+    require(inner >= 0 && outer >= 0 && first >= 0 && second >= 0, "nested epoll files");
+    require(epoll_ctl(inner, EPOLL_CTL_ADD, first, &in) == 0 && epoll_ctl(inner, EPOLL_CTL_ADD, second, &in) == 0 &&
+                epoll_ctl(outer, EPOLL_CTL_ADD, inner, &edge) == 0, "nested epoll add");
+    require(epoll_wait(outer, &observed, 1, 0) == 0, "nested epoll empty");
+    require(write(first, &one, 8) == 8 && epoll_wait(outer, &observed, 1, 0) == 1, "nested epoll first edge");
+    require(epoll_wait(outer, &observed, 1, 0) == 0, "nested epoll reports an edge once");
+    require(write(second, &one, 8) == 8 && epoll_wait(outer, &observed, 1, 0) == 1,
+            "nested epoll edge while it is ready");
+    require(epoll_wait(outer, &observed, 1, 0) == 0, "nested epoll second edge once");
+    // Вычитан и снова готов до следующего внешнего ожидания.
+    require(read(first, &one, 8) == 8 && read(second, &one, 8) == 8 && epoll_wait(inner, &observed, 1, 0) == 0,
+            "nested epoll drained");
+    one = 1;
+    require(write(first, &one, 8) == 8 && epoll_wait(outer, &observed, 1, 1000) == 1,
+            "nested epoll edge after a drain nobody saw");
+    close(first);
+    close(second);
+    close(inner);
+    close(outer);
 }
 
 static void epoll_oneshot(void) {
@@ -1323,6 +1352,7 @@ int main(int argc, char **argv) {
     memory();
     mapping_rules(argv[0]);
     epoll_oneshot();
+    epoll_nested_edge();
     local_sockets();
     socket_options();
     v6only();
