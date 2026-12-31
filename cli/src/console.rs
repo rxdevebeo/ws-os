@@ -628,20 +628,27 @@ fn kib(path: &Path) -> u64 {
 
 /// Работающий на сервере манифест; `None` — сервер его не показал.
 pub fn running_manifest(console: &Console) -> Option<wsos_manifest::Manifest> {
-    Some(running_text(console)?.1)
+    wsos_manifest::Manifest::parse(&running_text(console)?).ok()
 }
 
-/// [`running_manifest`] и его текст.
-fn running_text(console: &Console) -> Option<(String, wsos_manifest::Manifest)> {
-    let text = console.output(&["release", "manifest"]).ok()?;
-    let manifest = wsos_manifest::Manifest::parse(&text).ok()?;
-    Some((text, manifest))
+/// Текст работающего манифеста: в нём бывают ключи, которых этот `wsos` не знает.
+fn running_text(console: &Console) -> Option<String> {
+    console.output(&["release", "manifest"]).ok()
 }
 
 /// Отказ, если новый манифест молча теряет настройки машины `host`.
-fn keep_settings(host: &str, d: &Deploy, running: &str, new: &str) -> Result<(), String> {
-    let lost = wsos_manifest::rights::lost_settings(running, new).unwrap_or_default();
-    if lost.is_empty() || d.drop_settings {
+fn keep_settings(host: &str, d: &Deploy, running: Option<&str>, new: &str) -> Result<(), String> {
+    if d.drop_settings {
+        return Ok(());
+    }
+    let Some(lost) = running.and_then(|r| wsos_manifest::rights::lost_settings(r, new)) else {
+        note!(
+            "{host} does not show its manifest: not checked whether {} loses settings of the machine (ssh_allow, ssh_port, the network)",
+            d.manifest.display()
+        );
+        return Ok(());
+    };
+    if lost.is_empty() {
         return Ok(());
     }
     // Управляющие знаки чужого файла терминалу не показываются.
@@ -649,7 +656,8 @@ fn keep_settings(host: &str, d: &Deploy, running: &str, new: &str) -> Result<(),
     let lines: Vec<String> = lost.iter().map(plain).collect();
     Err(format!(
         "{} does not have settings that {host} runs with, and a release replaces them all:\n\n{}\n\n\
-         not signed: copy the lines (keys go above the first section), or lose them with --drop-settings",
+         not signed: copy the lines (keys go above the first section, keys of a network under its [network.NAME]), \
+         or lose them with --drop-settings",
         d.manifest.display(),
         lines.join("\n")
     ))
@@ -826,11 +834,9 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         })?;
     }
     let console = Console::new(host);
-    let old = running_text(&console);
-    if let Some((running, _)) = &old {
-        keep_settings(host, d, running, &text)?;
-    }
-    let old = old.map(|(_, m)| m);
+    let running = running_text(&console);
+    keep_settings(host, d, running.as_deref(), &text)?;
+    let old = running.and_then(|r| wsos_manifest::Manifest::parse(&r).ok());
     // До подписи и заливки: после них о порте было бы поздно спрашивать.
     let moved = match &old {
         Some(old) => console.after_port_change(old.ssh_port, new.ssh_port)?,

@@ -209,8 +209,8 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       app in the rules of wsos-out (out.toml) against the running release, and in a terminal asks if they grow. --same-rights:
       refuse any such change (for CI and agents).
       The manifest replaces the running one as a whole. If it does not name a
-      setting of the machine that the server runs with (ssh_allow, audit, tpm,
-      encrypt, ssh_keys, the network, …), the deployment stops and prints the
+      setting of the machine that the server runs with (ssh_allow, ssh_port, tpm,
+      encrypt, ssh_keys, a key of the network, …), the deployment stops and prints the
       lines to copy; --drop-settings: deploy without them.
       Native npm modules (.node) without a build for the libc of the base
       stop the deployment; --skip-native-check: deploy them anyway (unused

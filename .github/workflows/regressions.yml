@@ -150,6 +150,14 @@ jobs:
             scenarios: acme
             bun: true
             tls: true
+          # Среды программ: Python и MariaDB исполняют только код выпуска.
+          - area: python
+            scenarios: python
+            python: true
+          - area: mariadb
+            scenarios: mariadb
+            bun: true
+            mariadb: true
           - area: races
             scenarios: races,user-kpti
     env:
@@ -164,6 +172,15 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends swtpm sbsigntool python3-virt-firmware
           sudo apparmor_parser -R /etc/apparmor.d/usr.bin.swtpm || true
+      - name: Python and the packages of the test
+        if: matrix.python
+        run: |
+          sudo apt-get install -y --no-install-recommends python3.12 python3.12-venv tzdata
+          /usr/bin/python3.12 -m venv ~/.cache/wsos/pylibs/venv
+          ~/.cache/wsos/pylibs/venv/bin/pip install -q --only-binary=:all: --require-hashes -r tools/pylibs/requirements.lock
+      - name: Libraries of MariaDB
+        if: matrix.mariadb
+        run: sudo apt-get install -y --no-install-recommends binutils libaio1t64 liburing2 libnuma1 libncurses6
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

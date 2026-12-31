@@ -307,6 +307,10 @@ struct RttEstimator {
     /// WSOS: the timeout while only data sent before is left, see
     /// [`Self::on_tail_progress`].
     tail_rto: Option<u32>,
+    /// WSOS: the timeout before [`Self::on_progress`] started it anew.
+    backed_off: Option<u32>,
+    /// WSOS: the timeout turned out to be shorter than the round trip.
+    was_early: bool,
     /// WSOS: the shortest sample: the path itself, without the queues that
     /// the connections build under load.
     min_rtt: u32,
@@ -327,6 +331,8 @@ impl Default for RttEstimator {
             max_seq_sent: None,
             rto_count: 0,
             tail_rto: None,
+            backed_off: None,
+            was_early: false,
             min_rtt: u32::MAX,
             hystart: hystart::HyStart::new(),
             pace: pace::Pace::new(),
@@ -398,6 +404,8 @@ impl RttEstimator {
         self.rto = self.estimated_rto();
 
         self.rto_count = 0;
+        self.backed_off = None;
+        self.was_early = false;
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -474,13 +482,30 @@ impl RttEstimator {
         }
     }
 
-    /// WSOS: the handshake is over. If its SYN went out more than once, there
-    /// is no sample, and the timeout stayed doubled: a peer that lost one
-    /// SYN|ACK waited 2, 4 and 8 s for the first data to be sent again.
-    fn on_handshake(&mut self) {
-        if !self.have_measurement {
-            self.rto = RTTE_INITIAL_RTO;
+    /// WSOS: the peer answered something sent more than once. That is no
+    /// sample (Karn's algorithm), and on a path that loses every fifth packet
+    /// there may be none for long: the timeout doubled to 16 s and more,
+    /// though every answer took 20 ms. It starts anew, but not below the
+    /// initial one: `on_early` takes that back.
+    fn on_progress(&mut self) {
+        // The report of a spurious timeout comes a whole timeout after the
+        // answer, right when the data sent on that answer would time out too:
+        // a quarter more lets the report be first.
+        let anew = self.estimated_rto().max(RTTE_INITIAL_RTO) / 4 * 5;
+        if !self.was_early && self.rto > anew {
+            self.backed_off = Some(self.rto);
+            self.rto = anew;
             self.rto_count = 0;
+        }
+    }
+
+    /// WSOS: the peer got both copies, the timeout was too early for the path:
+    /// until the next sample it only grows.
+    fn on_early(&mut self) {
+        self.was_early = true;
+        self.tail_rto = None;
+        if let Some(rto) = self.backed_off.take() {
+            self.rto = self.rto.max(rto);
         }
     }
 
@@ -804,7 +829,8 @@ pub fn set_state_hook(f: StateHook) -> Result<(), StateHook> {
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]
 pub struct TxBufferHooks {
-    pub alloc: fn(usize) -> Option<alloc::vec::Vec<u8>>,
+    /// `true` — у сокета нет начального буфера ([`Socket::set_tx_start`]).
+    pub alloc: fn(usize, bool) -> Option<alloc::vec::Vec<u8>>,
     pub free: fn(alloc::vec::Vec<u8>),
     /// Большой буфер приёма ([`Socket::set_rx_grow`]) и его возврат.
     /// `true` — сокет со своим пределом ([`Socket::set_rx_allowance`]).
@@ -2478,7 +2504,7 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     fn take_usual(&mut self, hooks: &TxBufferHooks, size: usize) -> Option<alloc::vec::Vec<u8>> {
         if self.tx_start == 0 {
-            return (hooks.alloc)(self.tx_lazy);
+            return (hooks.alloc)(self.tx_lazy, true);
         }
         let absent = self.tx_buffer.capacity() == 0;
         let room = self.tx_start - self.tx_buffer.len();
@@ -2490,7 +2516,7 @@ impl<'a> Socket<'a> {
             }
             self.tx_full_denied = true;
         }
-        if absent { (hooks.alloc)(self.tx_start) } else { None }
+        if absent { (hooks.alloc)(self.tx_start, false) } else { None }
     }
 
     /// WSOS: взять буфер отправки под запись `size` байт (0 — неизвестно
@@ -2971,6 +2997,15 @@ impl<'a> Socket<'a> {
         let twice = repr.sack_ranges[0].is_some_and(|(start, _)| TcpSeqNumber(start as i32) < ack);
         if twice && !self.resent_blindly && self.tail_probe.is_none() {
             self.reordering = (self.reordering * 2).min(MAX_REORDERING);
+        }
+        // After a timeout it means the timeout was early, unless this ACK also
+        // tells of new data: then the first answer was lost.
+        if twice && self.resent_blindly && self.tail_probe.is_none() && ack == self.local_seq_no {
+            self.rtte.on_early();
+            if let Timer::Retransmit { .. } = self.timer {
+                self.probe_armed = false;
+                self.timer.set_for_retransmit(now, self.rtte.retransmission_timeout());
+            }
         }
         if self.reordering > 2 {
             let most = usize::from(self.reordering) * self.remote_mss;
@@ -3782,7 +3817,7 @@ impl<'a> Socket<'a> {
 
             // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
-                self.rtte.on_handshake();
+                self.rtte.on_progress();
                 self.set_state(State::Established);
             }
 
@@ -3825,7 +3860,7 @@ impl<'a> Socket<'a> {
                 }
 
                 if repr.ack_number.is_some() {
-                    self.rtte.on_handshake();
+                    self.rtte.on_progress();
                     self.set_state(State::Established);
                 } else {
                     self.set_state(State::SynReceived);
@@ -4010,6 +4045,10 @@ impl<'a> Socket<'a> {
 
                     // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
+                    // Without SACK nothing would tell of an early timeout.
+                    if ack_len > 0 && self.remote_has_sack {
+                        self.rtte.on_progress();
+                    }
                     let end = ack_number + self.tx_buffer.len();
                     if ack_len > 0 && self.rtte.max_seq_sent.is_some_and(|sent| sent >= end) {
                         self.rtte.on_tail_progress();
@@ -7690,7 +7729,7 @@ mod test {
 
     fn set_test_hooks() {
         let _ = set_tx_buffer_hooks(TxBufferHooks {
-            alloc: |n| Some(alloc::vec![0; n]),
+            alloc: |n, _| Some(alloc::vec![0; n]),
             free: drop,
             alloc_rx: |n, _| (n < REFUSED_RX).then(|| alloc::vec![0; n]),
             free_rx: |_, _| (),
@@ -10547,6 +10586,7 @@ mod test {
     #[cfg(feature = "socket-tcp-cubic")]
     fn test_a_lost_syn_ack_does_not_slow_the_data() {
         let mut s = socket_syn_received_with_buffer_sizes(16384, 64);
+        s.remote_has_sack = true;
         s.set_congestion_control(CongestionControl::Cubic);
         s.congestion_controller.inner_mut().set_mss(1000);
         let window = s.congestion_controller.inner_mut().window();
@@ -10555,6 +10595,7 @@ mod test {
             seq_number: LOCAL_SEQ,
             ack_number: Some(REMOTE_SEQ + 1),
             max_seg_size: Some(BASE_MSS),
+            sack_permitted: true,
             ..RECV_TEMPL
         };
         recv!(s, time 0, Ok(syn_ack));
@@ -10578,8 +10619,44 @@ mod test {
             ..RECV_TEMPL
         };
         recv!(s, time 1100, Ok(data));
-        recv_nothing!(s, time 2099);
-        recv!(s, time 2100, Ok(data));
+        recv_nothing!(s, time 2349);
+        recv!(s, time 2350, Ok(data));
+    }
+
+    /// Every segment goes out twice, and each is answered: the timeout does
+    /// not add up from one to the next.
+    #[test]
+    fn test_answered_retransmits_start_the_timeout_anew() {
+        let mut s = sack_socket();
+        s.probe_used = true;
+        s.timer.set_for_retransmit(Instant::from_millis(1010), Duration::from_millis(990));
+        s.rtte.rto = 1000;
+        recv!(s, time 2000, Ok(sack_data(0, b"aaa")));
+        assert_eq!(s.rtte.rto, 2000);
+        recv!(s, time 4000, Ok(sack_data(0, b"aaa")));
+        assert_eq!(s.rtte.rto, 4000);
+        send!(s, time 4020, sack_ack(3, &[]));
+        assert_eq!(s.rtte.rto, 1250);
+        // The first answer was lost, the second tells of new data too.
+        s.resent_blindly = true;
+        send!(s, time 4021, sack_ack(9, &[(3, 6)]));
+        assert_eq!(s.rtte.rto, 1250);
+
+        recv!(s, time 4021, Ok(sack_data(9, b"ddd")));
+
+        // Both copies arrived: the way there and back is longer than that.
+        s.tail_probe = None;
+        send!(s, time 4022, sack_ack(9, &[(0, 3)]));
+        assert_eq!(s.rtte.rto, 4000);
+        let Timer::Retransmit { expires_at } = s.timer else {
+            panic!("{:?}", s.timer);
+        };
+        assert_eq!(expires_at, Instant::from_millis(8022));
+        send!(s, time 4030, sack_ack(12, &[]));
+        assert_eq!(s.rtte.rto, 4000);
+        // A sample settles it.
+        s.rtte.sample(20);
+        assert!(!s.rtte.was_early);
     }
 
     #[test]

@@ -148,6 +148,9 @@ expect 1 "may not ask DNS" "connect nodns api.test:18131"
 expect 1 "may not ask DNS about other.test" "connect client other.test:18131"
 [[ $(hits .) == "$before" ]] || fail "отказ, но запрос ушёл: $(tail -3 "$work/hits")"
 expect 1 "169.254.169.254:80: not allowed" "connect client meta.test:80"
+# Правило о подсети не ведёт на её широковещательный адрес.
+expect 1 "connection refused" "connect client 10.0.2.2:18140"
+expect 1 "10.0.2.255:18140: not allowed" "connect client 10.0.2.255:18140"
 echo "ok   connect: по адресу, по имени; отказы без соединения"
 
 out=$(console "probe client http://api.test:18131/health?x=1#frag")

@@ -69,6 +69,9 @@ class Recipe(PyApp):
     services = ("pg", "valkey")
     variants = ("p",)
     memory = 768
+    # strawberry_django всегда загружает django.contrib.gis, а тот сразу заводит
+    # обратный вызов ctypes.
+    keys = {"jit": True}
     health = "/login/"
 
     def build(self, b):
