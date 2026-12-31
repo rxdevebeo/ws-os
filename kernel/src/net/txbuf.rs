@@ -100,6 +100,37 @@ fn share_allows(grown: &IrqMutex<Grown>, len: usize, wide: bool) -> bool {
     crate::memory::heap_share_allows(out, len, if wide { 16 } else { 8 })
 }
 
+/// Запаса вместе с выданным — не больше.
+fn pool_limit() -> usize {
+    (crate::memory::heap_base() / 8) as usize
+}
+
+/// Буфер из запаса или новый. Под новый уступает место запас: буферы другой
+/// длины он иначе держал бы сверх доли, пока их не попросят снова.
+fn take(pool: &IrqMutex<Grown>, len: usize) -> Option<Vec<u8>> {
+    let mut extra = Vec::new();
+    let reused = pool.with(|g| {
+        g.out += len;
+        if let Some(i) = g.spare.iter().rposition(|b| b.len() == len) {
+            return Some(g.spare.swap_remove(i));
+        }
+        let held = g.spare.iter().map(Vec::len).sum::<usize>();
+        if held + g.out > pool_limit() {
+            extra = core::mem::take(&mut g.spare);
+        }
+        None
+    });
+    // Освобождение — вне блокировки.
+    drop(extra);
+    reused.or_else(|| {
+        let new = crate::memory::try_zeroed(len);
+        if new.is_none() {
+            pool.with(|g| g.out -= len);
+        }
+        new
+    })
+}
+
 fn alloc_large(len: usize, program: bool) -> Option<Vec<u8>> {
     let wide = len > crate::config::TX_GROW;
     let large = &LARGE[usize::from(program)];
@@ -108,26 +139,7 @@ fn alloc_large(len: usize, program: bool) -> Option<Vec<u8>> {
         metrics::TX_GROW_DENIED.inc();
         return None;
     }
-    let allowed = share_allows(large, len, wide);
-    let reused = large.with(|g| {
-        if !allowed {
-            return Err(());
-        }
-        g.out += len;
-        let i = g.spare.iter().rposition(|b| b.len() == len);
-        Ok(i.map(|i| g.spare.swap_remove(i)))
-    });
-    let buf = match reused {
-        Ok(Some(b)) => Some(b),
-        Ok(None) => {
-            let b = crate::memory::try_zeroed(len);
-            if b.is_none() {
-                large.with(|g| g.out -= len);
-            }
-            b
-        }
-        Err(()) => None,
-    };
+    let buf = share_allows(large, len, wide).then(|| take(large, len)).flatten();
     match buf {
         Some(_) if wide => metrics::TX_WIDENED.inc(),
         Some(_) => metrics::TX_GROWN.inc(),
@@ -137,7 +149,7 @@ fn alloc_large(len: usize, program: bool) -> Option<Vec<u8>> {
 }
 
 fn free_large(buf: Vec<u8>, program: bool) {
-    let limit = (crate::memory::heap_base() / 8) as usize;
+    let limit = pool_limit();
     let spare = if program { GROWN_SPARE } else { LARGE_SPARE };
     LARGE[usize::from(program)].with(|g| {
         g.out -= buf.len();
@@ -192,26 +204,7 @@ fn alloc_rx(len: usize, program: bool) -> Option<Vec<u8>> {
         metrics::RX_GROW_DENIED.inc();
         return None;
     }
-    let allowed = share_allows(grown, len, wide);
-    let reused = grown.with(|g| {
-        if !allowed {
-            return Err(());
-        }
-        g.out += len;
-        let i = g.spare.iter().rposition(|b| b.len() == len);
-        Ok(i.map(|i| g.spare.swap_remove(i)))
-    });
-    let buf = match reused {
-        Ok(Some(b)) => Some(b),
-        Ok(None) => {
-            let b = crate::memory::try_zeroed(len);
-            if b.is_none() {
-                grown.with(|g| g.out -= len);
-            }
-            b
-        }
-        Err(()) => None,
-    };
+    let buf = share_allows(grown, len, wide).then(|| take(grown, len)).flatten();
     match buf {
         Some(_) if wide => metrics::RX_WIDENED.inc(),
         Some(_) => metrics::RX_GROWN.inc(),
@@ -221,7 +214,7 @@ fn alloc_rx(len: usize, program: bool) -> Option<Vec<u8>> {
 }
 
 fn free_rx(buf: Vec<u8>, program: bool) {
-    let limit = (crate::memory::heap_base() / 8) as usize;
+    let limit = pool_limit();
     GROWN[usize::from(program)].with(|g| {
         g.out -= buf.len();
         let kept = g.spare.iter().map(Vec::len).sum::<usize>() + buf.len();
