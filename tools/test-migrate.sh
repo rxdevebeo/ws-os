@@ -49,8 +49,13 @@
 #   - программа с replace = "stop-first", оставленная от позапрошлого
 #     поколения, после SIGKILL ещё выходит: ни монопольная миграция, ни замена
 #     рядом с ней не начинаются, прежний выпуск работает снова.
-# ONLY=main, ONLY=exit, ONLY=safety — одна часть (и образ): части идут рядом в
-# разных копиях.
+#   - /data больше половины памяти файлов: снимок читается на место нынешних
+#     файлов, а не рядом с ними; содержимое то же и после перезагрузки.
+#   - задание пишет и в /db: базы возвращаются вместе с /data — после упавшей
+#     миграции, по rollback --data, по отмене пробной загрузки и если питание
+#     пропало между двумя дисками; подтверждение снимок /db удаляет.
+# ONLY=main, ONLY=exit, ONLY=safety, ONLY=large, ONLY=db — одна часть (и образ): части идут рядом
+# в разных копиях.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -71,16 +76,23 @@ export WSOS_SSH_DIR=$keys
 python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
 ssh-keygen -q -t ed25519 -N "" -C release -f "$work/release"
 cp "$work/release.pub" "$secrets/release/ed25519.pub"
-truncate -s 160M "$work/data.img"
+truncate -s 1G "$work/data.img"
 truncate -s 400M "$work/releases.img"
+db=
+if [[ -z ${ONLY:-} || $ONLY == db ]]; then
+    db='db = true'
+    truncate -s 256M "$work/db.img"
+    export DB_DISK=$work/db.img
+fi
 
 # app ВЕРСИЯ СХЕМА МИГРАЦИЯ → каталог. Миграция: ok — записать схему;
-# fail — записать «half» и упасть; none — только прочитать.
+# fail — записать «half» и упасть; none — только прочитать; big — как fail, но
+# сначала испортить большой файл.
 app() {
     local d=$work/app-$1
     mkdir -p "$d"
     cat >"$d/live.js" <<EOF
-import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "fs";
 const VERSION = "$1", SCHEMA = "$2";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const schema = () => { try { return readFileSync("/data/schema", "utf8"); } catch { return "none"; } };
@@ -95,6 +107,52 @@ Bun.serve({
     const u = new URL(req.url);
     if (u.pathname === "/race") return new Response(existsSync("/data/race") ? "race" : "one by one");
     if (u.pathname === "/schema") return new Response(schema());
+    if (u.pathname === "/fill") {
+      // 320 МиБ: рядом со второй копией в 512 МиБ не помещаются.
+      const f = openSync("/data/fill", "w"), part = new Uint8Array(1 << 20);
+      for (let i = 0; i < 320; i++) { part.fill(i % 251 + 1); writeSync(f, part); await sleep(0); }
+      closeSync(f);
+      // Почти одни дыры: память они занять не должны и после возврата.
+      const s = openSync("/data/holes", "w");
+      writeSync(s, "end", 400 << 20);
+      closeSync(s);
+      return new Response("filled");
+    }
+    if (u.pathname === "/sum") {
+      const f = openSync("/data/fill", "r"), part = new Uint8Array(1 << 20);
+      let sum = 0n, n;
+      while ((n = readSync(f, part)) > 0) { sum = Bun.hash(part.subarray(0, n), sum); await sleep(0); }
+      closeSync(f);
+      return new Response(sum + " " + statSync("/data/holes").size + " " + existsSync("/data/fresh"));
+    }
+    if (u.pathname === "/dbfill") {
+      // Страницы разные: возврат к чужим был бы виден в сумме.
+      const f = openSync("/db/base", "w"), part = new Uint8Array(1 << 20);
+      for (let i = 0; i < 24; i++) { crypto.getRandomValues(part.subarray(0, 65536)); part.fill(i + 1, 65536); writeSync(f, part, 0, part.length, i << 20); }
+      fsyncSync(f);
+      closeSync(f);
+      return new Response("filled");
+    }
+    if (u.pathname === "/dbbulk") {
+      const f = openSync("/db/bulk", "w"), part = new Uint8Array(1 << 20).fill(9);
+      for (let i = 0; i < 200; i++) { writeSync(f, part, 0, part.length); if (i % 8 === 7) fsyncSync(f); }
+      fsyncSync(f);
+      closeSync(f);
+      return new Response("filled");
+    }
+    if (u.pathname === "/dbflood") {
+      // До отказа; ответ — сколько МиБ вошло.
+      rmSync("/db/bulk", { force: true });
+      const f = openSync("/db/flood", "w"), part = new Uint8Array(1 << 20).fill(7);
+      let n = 0;
+      try { for (; n < 512; n++) { writeSync(f, part, 0, part.length); if (n % 8 === 7) fsyncSync(f); } } catch (e) { if (e.code !== "ENOSPC") throw e; }
+      closeSync(f);
+      rmSync("/db/flood");
+      return new Response(String(n));
+    }
+    if (u.pathname === "/dbsum") {
+      return new Response(Bun.hash(readFileSync("/db/base")) + " " + readdirSync("/db").sort().join(","));
+    }
     if (schema() !== SCHEMA) return new Response(VERSION + " on schema " + schema(), { status: 500 });
     if (VERSION.startsWith("bad")) return new Response(VERSION, { status: 500 });
     if (u.pathname === "/work") {
@@ -106,10 +164,28 @@ Bun.serve({
 });
 EOF
     cat >"$d/migrate.js" <<EOF
-import { readFileSync, writeFileSync } from "fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "fs";
 if ("$3" === "none") { console.log("schema", readFileSync("/data/schema", "utf8"), "is up to date"); process.exit(0); }
 console.log("migrating to schema $2");
-if ("$3" === "fail") { writeFileSync("/data/schema", "half"); console.log("migration failed"); process.exit(3); }
+if ("$3" === "big") {
+  const f = openSync("/data/fill", "r+");
+  writeSync(f, "damaged by the migration");
+  closeSync(f);
+  appendFileSync("/data/fill", "tail");
+  writeFileSync("/data/fresh", "new");
+}
+// Задания первой версии идут и при каждой загрузке: базу она не меняет.
+if ("$1" !== "v1" && existsSync("/db/base")) {
+  // Как миграция базы: страницы вразброс, новый файл, прежний под другим именем.
+  const f = openSync("/db/base", "r+"), page = new Uint8Array(4096).fill(0xee);
+  for (let i = 0; i < 2000; i++) writeSync(f, page, 0, 4096, (i * 7919 % 6144) * 4096);
+  fsyncSync(f);
+  closeSync(f);
+  writeFileSync("/db/fresh", "schema $2");
+  renameSync("/db/base", "/db/moved");
+  writeFileSync("/db/base", "schema $2");
+}
+if ("$3" === "fail" || "$3" === "big") { writeFileSync("/data/schema", "half"); console.log("migration failed"); process.exit(3); }
 await new Promise((r) => setTimeout(r, 2000));
 writeFileSync("/data/schema", "$2");
 EOF
@@ -135,6 +211,7 @@ profile = "bun"
 port = 3000
 instances = 2
 stop_timeout_s = 15
+$db
 
 [job.long]
 command = ["/bin/bun", "/app/long.js"]
@@ -146,6 +223,7 @@ timeout_s = 3600
 command = ["/bin/bun", "/app/migrate.js"]
 profile = "bun"
 before = "app"
+$db
 ${3:-}
 EOF
 }
@@ -163,6 +241,7 @@ ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o Us
 console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
+slow_get() { curl --silent --fail --max-time $((120 * slow)) "$app_url$1"; }
 # Без KVM программы поднимаются дольше: запросы ждут их дольше 30 с.
 export WSOS_GATEWAY_DRAIN_HOLD_MS=$((30000 * slow)) LOAD_TIMEOUT_S=$((60 * slow)) TIMEOUT=$((900 * slow))
 deploy() { # deploy ВЕРСИЯ СХЕМА МИГРАЦИЯ [ключи wsos deploy]
@@ -602,6 +681,132 @@ log_lacks "returning /data to snapshot" || fail "данные подтвержд
 grep -q "^migrate-" <<<"$(snapshots)" || fail "снимок миграции удалён без решения владельца"
 echo "ok   слот подтверждённого выпуска испорчен: данные на месте, программы ждут решения"
 
+fi
+
+if part db; then
+# --- Базы в /db возвращаются вместе с /data.
+db_snapshots() { console db </dev/null | grep -o 'snapshot migrate-[0-9a-z]*'; }
+[[ $(get /dbfill) == filled ]] || fail "база не записана"
+base_is=$(get /dbsum)
+[[ $base_is == *" base" ]] || fail "сумма базы: $base_is"
+same_db() { # same_db КОГДА
+    [[ $(get /dbsum) == "$base_is" && $(get /schema) == 1 && $(get /) == "$cur" ]] ||
+        fail "$1: $(get /dbsum || true) (было $base_is), схема $(get /schema || true), $(get / || true)"
+}
+out=$(deploy v3 2 fail --live --exclusive) && fail "упавшая миграция базы прошла: $out"
+grep -q "/data is back to the snapshot before the migration; the running release serves again" <<<"$out" || fail "/db, задание упало: $out"
+log_has "db: back to snapshot migrate-" || fail "/db не возвращалась: $(grep -a 'db:\|migrate:' "$log" | tail -5)"
+same_db "/db после неудачи"
+db_snapshots && fail "снимок /db остался"
+reboot_wait || fail "после возврата /db не поднялся"
+same_db "/db после неудачи и перезагрузки"
+echo "ok   /db: миграция упала, базы и /data — как до неё, и после перезагрузки"
+out=$(deploy v4 4 ok --live --exclusive) || fail "/db, v4: $out"
+[[ $(get /) == v4 && $(get /dbsum) == *" base,fresh,moved" ]] || fail "/db, v4: $(get / || true) $(get /dbsum || true)"
+db_snapshots >/dev/null || fail "нет снимка /db: $(console db </dev/null)"
+out=$(console release rollback --data </dev/null) || fail "/db, rollback --data: $out"
+grep -q "writes to /data and /db after" <<<"$out" || fail "/db, rollback --data: $out"
+console release rollback --data "$(awk '/^confirm:/ {print $NF}' <<<"$out")" </dev/null >/dev/null || fail "/db, rollback --data"
+same_db "/db после rollback --data"
+db_snapshots && fail "снимок /db остался после отката"
+echo "ok   /db: release rollback --data"
+out=$(MANIFEST_V=$work/mx.toml deploy v5 5 ok --no-reboot) || fail "/db, v5: $out"
+reboot_wait || fail "/db: v5 не поднялся"
+[[ $(get /) == v5 && $(get /dbsum) == *" base,fresh,moved" ]] || fail "/db, v5: $(get / || true) $(get /dbsum || true)"
+# Питание пропадает, когда /db уже у снимка, а /data ещё нет.
+console volume snapshot fault-between </dev/null >/dev/null || fail "volume snapshot fault-between"
+out=$(console release cancel </dev/null) && fail "/db: отмена удалась: $out"
+grep -q "test: /db is back, /data is not" <<<"$out" || fail "/db, release cancel: $out"
+console volume drop fault-between </dev/null >/dev/null || fail "volume drop fault-between"
+kill -9 $qemu
+wait $qemu 2>/dev/null || true
+boot || fail "/db: v5 не поднялся после обрыва: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
+[[ $(get /) == v5 ]] || fail "/db: проба после обрыва: $(get / || true)"
+out=$(console release cancel </dev/null) || fail "/db, release cancel: $out"
+grep -q "/db is back to the same snapshot" <<<"$out" || fail "/db, release cancel: $out"
+reboot_wait || fail "/db: после отмены прежний выпуск не поднялся"
+same_db "/db после отмены"
+db_snapshots && fail "снимок /db остался после отмены"
+echo "ok   /db: обрыв между двумя дисками, release cancel пробной загрузки"
+out=$(deploy v6 1 ok --live) || fail "/db, v6: $out"
+db_snapshots >/dev/null || fail "нет снимка /db перед совместимой: $(console db </dev/null)"
+console release confirm </dev/null >/dev/null || fail "/db, release confirm"
+wait_log "migrate: snapshot migrate-.* dropped: the release is confirmed" $((30 * slow)) || fail "снимок не удалён подтверждением"
+db_snapshots && fail "снимок /db пережил подтверждение"
+[[ $(get /dbsum) == *" base,fresh,moved" ]] || fail "/db после подтверждения: $(get /dbsum || true)"
+cur=v6
+# Место снимка нужно программам: совместимая миграция его отдаёт.
+room=$(slow_get /dbflood) || fail "/dbflood"
+[[ $(slow_get /dbbulk) == filled ]] || fail "большой файл в /db"
+out=$(deploy v7 1 ok --live) || fail "/db, v7: $out"
+cur=v7
+db_snapshots >/dev/null || fail "нет снимка /db перед v7: $(console db </dev/null)"
+[[ $(get /dbfill) == filled ]] || fail "запись в /db после снимка"
+held=$(slow_get /dbflood) || fail "/dbflood при снимке"
+log_has "db: WARNING: programs need the space of the migration snapshot" || fail "снимок не отдан: вошло $held МиБ, без него $room"
+db_snapshots && fail "отданный снимок остался"
+((held > room - 32)) || fail "место не вернулось: вошло $held МиБ, без снимка $room"
+out=$(console release rollback --data </dev/null) && fail "откат без снимка /db: $out"
+grep -q "/db has no snapshot migrate-.* any more" <<<"$out" || fail "/db, отказ отката: $out"
+console release confirm </dev/null >/dev/null || fail "/db, confirm v7"
+echo "ok   /db: снимок уступает место программам ($held из $room МиБ), откат с данными отказан"
+[[ $(get /dbfill) == filled ]] || fail "запись в /db после снимка"
+echo "ok   /db: подтверждение удаляет снимок"
+fi
+
+if part large; then
+# --- Две копии /data в память не помещаются.
+[[ $(slow_get /fill) == filled ]] || fail "большой файл не записан"
+whole=$(slow_get /sum)
+[[ $whole == *" false" ]] || fail "сумма большого файла: $whole"
+out=$(deploy v3 2 big --live --exclusive) && fail "упавшая миграция большого тома прошла: $out"
+grep -q "/data is back to the snapshot before the migration; the running release serves again" <<<"$out" ||
+    fail "большой том, задание упало: $out"
+wait_log "read in place of the current files" $((10 * slow)) || fail "снимок прочитан рядом с нынешними файлами"
+[[ $(get /schema) == 1 && $(get /) == "$cur" && $(slow_get /sum) == "$whole" ]] ||
+    fail "большой том после неудачи: $(get /schema || true) $(get / || true) $(slow_get /sum || true), было $whole"
+grep -q "^migrate-" <<<"$(snapshots)" && fail "снимки миграции остались: $(snapshots)"
+reboot_wait || fail "после возврата большого тома не поднялся"
+[[ $(get /schema) == 1 && $(slow_get /sum) == "$whole" ]] ||
+    fail "большой том после перезагрузки: $(get /schema || true) $(slow_get /sum || true), было $whole"
+echo "ok   /data больше половины памяти файлов: неудачная миграция возвращена, после перезагрузки то же"
+# Возврат, который оборвал сбой, оставил свой снимок.
+out=$(deploy v4 4 ok --live --exclusive) || fail "большой том, v4: $out"
+[[ $(get /) == v4 && $(get /schema) == 4 ]] || fail "большой том, v4: $(get / || true) $(get /schema || true)"
+console volume snapshot migrate-undone </dev/null >/dev/null || fail "volume snapshot"
+snap=$(grep -o '^migrate-[0-9a-f]\{12,\}' <<<"$(snapshots)")
+out=$(console release rollback --data "$snap" </dev/null) || fail "большой том, rollback --data: $out"
+grep -q "/data is back to the snapshot" <<<"$out" || fail "большой том, rollback --data: $out"
+[[ $(get /schema) == 1 && $(get /) == "$cur" && $(slow_get /sum) == "$whole" ]] || fail "большой том после отката: $(get /schema || true)"
+grep -q "^migrate-" <<<"$(snapshots)" && fail "снимки миграции остались: $(snapshots)"
+echo "ok   большой том: release rollback --data, снимок оборванного возврата убран"
+# Записи после возврата доходят до диска; отмена пробной загрузки.
+out=$(MANIFEST_V=$work/mx.toml deploy v5 5 ok --no-reboot) || fail "большой том, v5: $out"
+reboot_wait || fail "большой том: v5 не поднялся"
+[[ $(get /) == v5 && $(get /schema) == 5 ]] || fail "большой том, v5: $(get / || true) $(get /schema || true)"
+out=$(console release cancel </dev/null) || fail "большой том, release cancel: $out"
+grep -q "/data is back to snapshot migrate-.* (data_format 1)" <<<"$out" || fail "большой том, release cancel: $out"
+reboot_wait || fail "большой том: после отмены прежний выпуск не поднялся"
+[[ $(get /) == "$cur" && $(get /schema) == 1 && $(slow_get /sum) == "$whole" ]] || fail "большой том после отмены: $(get /schema || true)"
+echo "ok   большой том: release cancel пробной загрузки вернул данные и data_format"
+# Файлы из памяти отпущены, а снимок не прочёлся. Владелец его удаляет — данные
+# остаются как есть, и программы не должны увидеть вместо них пустой том.
+console volume snapshot fault-reload </dev/null >/dev/null || fail "volume snapshot fault-reload"
+out=$(deploy v6 6 big --live --exclusive) && fail "упавшая миграция прошла: $out"
+grep -q "/data is not back to the snapshot: test" <<<"$out" || fail "большой том, снимок не прочёлся: $out"
+get / >/dev/null && fail "программа запущена без файлов"
+leave reboot
+boot_only
+wait_log "programs held: .*/data is not back to its snapshot (test)" $((90 * slow)) || fail "после перезагрузки: $(grep -a 'migrate:' "$log" | tail -3)"
+snap=$(grep -o '^migrate-[0-9a-f]\{12,\}' <<<"$(snapshots)")
+leave volume drop "$snap"
+log_has "the files of /data are still on the disk: a reboot reads them again" || fail "снимок удалён: $(grep -a 'migrate:' "$log" | tail -3)"
+boot_only
+# Схему задание первой версии ставит при загрузке заново; след миграции — файлы.
+for ((i = 0; i < 60 * slow; i++)); do [[ $(get /) == "$cur" ]] && break; sleep 1; done
+sum=$(slow_get /sum) || fail "нет данных после удаления снимка: $(grep -a 'volume:\|ERROR' "$log" | tail -3)"
+[[ $sum == *" true" && $sum != "$whole" ]] || fail "данные после удаления снимка: $sum"
+echo "ok   большой том: возврат не удался, снимок удалён владельцем — программы видят данные, а не пустой том"
 fi
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"

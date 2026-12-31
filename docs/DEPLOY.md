@@ -99,7 +99,8 @@ the manifest: once such a release is confirmed, older ones do not start.
 ## Migrations
 
 A migration is a [job with `before`](JOBS-AND-HEALTH.md#before-a-program-migrations-and-setup).
-Before it the server makes a snapshot of `/data`.
+Before it the server makes a snapshot of `/data`, and of `/db` if the job has
+`db = true`.
 
 **Compatible**, the default: the old version works during the migration. Write it in
 two steps, so that the old code does not notice: first add columns and tables, and
@@ -109,19 +110,25 @@ remove old ones in a later release.
 requests for up to 30 s, the old version stops, the migration runs, the new version
 starts. Scheduled and console jobs that are still running stop too, also those that an
 earlier release began; if a program or a job does not end, the migration does not start
-and the old version serves again. After a failure code and data return together. The
-return reads the snapshot into memory next to the current files, so an exclusive
-migration starts only while `/data` takes no more than about 1/8 of the memory of the
-machine. With more data use a compatible migration.
+and the old version serves again. After a failure code and data return together.
+While `/data` takes less than about 1/9 of the memory of the machine, the replaced files
+stay in a snapshot `before-…`. A larger `/data` is read in their place: they are gone,
+requests wait longer, and the migration starts only if there is room for two snapshots.
 
 | What | Command |
 | --- | --- |
 | What a rollback with data would lose | `ssh HOST release rollback --data` |
-| Do it: code and `/data` as before the migration | `ssh HOST release rollback --data migrate-…` with the name from the previous answer |
+| Do it: code, `/data` and `/db` as before the migration | `ssh HOST release rollback --data migrate-…` with the name from the previous answer |
 
-- The snapshot lives until the release is confirmed and covers only `/data`, not
-  `/db`, `/files` or a database on another machine. There use only compatible
-  migrations, and make a backup first.
+- The snapshot lives until the release is confirmed. It does not cover `/files` or a
+  database on another machine. There use only compatible migrations, and make a
+  backup first.
+- The snapshot of `/db` holds the space of everything rewritten after it; `ssh HOST db`
+  shows it. If the programs run out of space after a compatible migration, the server
+  drops it and says so in the log: then a rollback with data is refused. After an
+  exclusive one the snapshot stays, and the programs get "no space".
+- `volume restore` returns only `/data`. To return `/db` too, use the commands above
+  while the release is not confirmed.
 - If the migration only reads, the snapshot is dropped at once: a rollback returns
   only the code. Any write, rename or connection keeps it.
 - `data_format = 2` at the top of the manifest forbids releases with a lower number

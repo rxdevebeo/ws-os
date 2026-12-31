@@ -160,6 +160,10 @@ fn returning_to_a_snapshot() {
                         step(&mut s, &mut d, &mut want, &mut r, wide);
                     }
                     s.commit(&mut d, r.below(2) == 0).unwrap();
+                    // Возврат на диске уже с первой фиксацией, какой бы она ни была.
+                    if r.below(2) == 0 {
+                        s = mount(&mut d);
+                    }
                     s.verify(&mut d).unwrap();
                     check(&mut s, &mut d, &want);
                     same(&mut s, &mut d, &snaps);

@@ -20,6 +20,7 @@
 //!   кроме `data_format`: он возвращается к значению до миграции — данные
 //!   снова в прежнем формате, и прежний выпуск на них запускается.
 
+use crate::dbstore::snapshots as db;
 use crate::sync::IrqMutex;
 use crate::volume::{self, Reply, Request};
 use alloc::format;
@@ -34,25 +35,43 @@ const RECORD: &str = "migrate";
 /// Начало имени снимка миграции.
 pub const PREFIX: &str = "migrate-";
 
-/// Задания `before`, которые пишут мимо снимка: в `/db` и `/files`.
-fn outside(m: &Manifest) -> String {
-    let names: Vec<&str> = m
-        .jobs
-        .iter()
-        .filter(|j| matches!(j.when, When::Before(_)))
-        .filter(|j| j.process.db || j.process.files)
-        .map(|j| j.process.name.as_str())
-        .collect();
+fn before(m: &Manifest) -> impl Iterator<Item = &wsos_manifest::Job> {
+    m.jobs.iter().filter(|j| matches!(j.when, When::Before(_)))
+}
+
+/// Задания `before`, которые пишут мимо снимка: в `/files`, а без снимка `/db`
+/// (`db`) — и туда.
+fn outside(m: &Manifest, db: bool) -> String {
+    let past = before(m).filter(|j| j.process.files || j.process.db && !db);
+    let names: Vec<&str> = past.map(|j| j.process.name.as_str()).collect();
     names.join(", ")
 }
 
 /// Что теряет возврат к снимку.
 pub fn loss_of(r: &Record) -> String {
+    lost_in(r, if r.db { "/data and /db" } else { "/data" })
+}
+
+/// Что теряет `volume restore`: он возвращает только `/data`.
+pub fn loss_of_data(r: &Record) -> String {
+    lost_in(r, "/data")
+}
+
+fn lost_in(r: &Record, place: &str) -> String {
     let commits = volume::generation().saturating_sub(r.generation);
     format!(
-        "writes to /data after {} UTC ({commits} volume commits) are lost",
+        "writes to {place} after {} UTC ({commits} volume commits) are lost",
         hms(r.created)
     )
+}
+
+/// Удаляет из `/db` снимки прежних миграций, новые — раньше.
+async fn drop_old_db() {
+    for name in db::list().iter().rev().filter(|n| n.starts_with(PREFIX)) {
+        if let Err(e) = db::drop_one(name).await {
+            log!("migrate", "WARNING: old snapshot {name} of /db not dropped: {e}");
+        }
+    }
 }
 
 fn hms(unix: u64) -> String {
@@ -129,6 +148,8 @@ const RETRY_MIN_MS: u64 = 10_000;
 const RETRY_MAX_MS: u64 = 600_000;
 /// Как часто смотреть, не удалил ли владелец снимок, мс.
 const OWNER_POLL_MS: u64 = 5_000;
+/// Сверх паузы — перед перезагрузкой из-за отказа диска: она может повториться.
+const REBOOT_PAUSE_MS: u64 = 60_000;
 
 /// Осталось ли от прежних проб то, что решают до запуска программ.
 pub fn unsettled() -> bool {
@@ -174,6 +195,9 @@ pub async fn settle_before_start() {
             if let Err(e) = save(None).await {
                 log!("migrate", "WARNING: {e}");
             }
+            if volume::abandoned() {
+                reread("the files of /data are still on the disk").await;
+            }
             break;
         }
         if fate == Fate::Lost && r.previous.as_deref() != Some(LOST) {
@@ -202,8 +226,9 @@ pub async fn settle_before_start() {
                 r.release
             )
         };
+        let db = if r.db { " (/db stays as it is)" } else { "" };
         hold(format!(
-            "{what}; volume drop {0} keeps /data as it is and starts the programs; to return /data: volume restore {0}, then volume drop {0}",
+            "{what}; volume drop {0} keeps the data as it is and starts the programs; to return /data{db}: volume restore {0}, then volume drop {0}",
             r.snapshot
         ));
         let until = crate::time::uptime_us() + pause * 1000;
@@ -211,8 +236,25 @@ pub async fn settle_before_start() {
             crate::timer::sleep_ms(OWNER_POLL_MS).await;
         }
         pause = (pause * 2).min(RETRY_MAX_MS);
+        // Том после отказа диска повторов не принимает.
+        if volume::stuck() || db::stuck() {
+            crate::timer::sleep_ms(REBOOT_PAUSE_MS).await;
+            reread("the data was not put back and cannot be until the volumes are mounted again").await;
+        }
     }
     release_hold();
+    // Запись о миграции удалена, а снимок `/db` остался: владелец удалил свой.
+    if stored().is_none() && db::list().iter().any(|n| n.starts_with(PREFIX)) {
+        crate::executor::spawn(drop_old_db());
+    }
+}
+
+/// Файлы `/data` из памяти уже отпущены, а возврат не закончен: запущенные
+/// программы увидели бы пустой том. Прочитать его снова может только загрузка.
+async fn reread(why: &str) {
+    log!("migrate", "WARNING: {why}: a reboot reads them again");
+    crate::boot::leave();
+    crate::boot::reboot_clean().await
 }
 
 /// Снимка записи на томе точно нет.
@@ -222,19 +264,27 @@ async fn gone(r: &Record) -> bool {
         .is_ok_and(|list| !list.iter().any(|s| s.name == r.snapshot))
 }
 
-/// Вернётся ли `/data` к снимку: он читается в память рядом с нынешними
-/// файлами. Не вернётся — монопольная миграция не начинается: её неудача
-/// оставила бы прежний код на новой схеме.
-pub fn returnable() -> Result<(), String> {
+/// Вернётся ли `/data` к снимку. Больше половины памяти файлов — возврату нужно
+/// место ещё одного снимка (`volume::archive`). Не вернётся — монопольная
+/// миграция не начинается: её неудача оставила бы прежний код на новой схеме.
+pub async fn returnable() -> Result<(), String> {
+    // Снимки прежних миграций перед новым удаляются.
+    room_to_return(0).await
+}
+
+/// `kept` — снимков прежних миграций, которые удалить не вышло.
+async fn room_to_return(kept: usize) -> Result<(), String> {
     let (now, left) = (crate::fs::kept_bytes(), crate::fs::mem_left());
-    if !volume::mounted() || now <= left {
+    if !volume::mounted() || now + now / 8 <= left {
         return Ok(());
     }
-    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
-    Err(format!(
-        "/data takes {} MiB of memory, and only {} MiB is left to return it to a snapshot: use a compatible migration or a machine with more memory",
-        mib(now),
-        left >> 20
+    let list = snapshots().await?;
+    let kept = kept + list.iter().filter(|s| !s.name.starts_with(PREFIX)).count();
+    if kept + 2 <= wsos_store::MAX_SNAPSHOTS {
+        return Ok(());
+    }
+    Err(String::from(
+        "/data this large needs room for two snapshots to be returned after a failure: drop one (volume drop NAME)",
     ))
 }
 
@@ -245,7 +295,7 @@ pub async fn prepare_trial(m: &Manifest, sha256: &[u8; 32]) -> bool {
     let exclusive = exclusive_in(m);
     let mut pause = RETRY_MIN_MS;
     loop {
-        if exclusive && let Err(e) = returnable() {
+        if exclusive && let Err(e) = returnable().await {
             hold(format!("the exclusive migration does not start: {e}"));
         } else {
             match prepare(m, sha256, exclusive).await {
@@ -300,38 +350,52 @@ async fn save(r: Option<&Record>) -> Result<(), String> {
 /// `Ok` без снимка. Ошибка — снимка нет (нет места, все места снимков
 /// заняты): решает вызывающий.
 pub async fn prepare(m: &Manifest, sha256: &[u8; 32], exclusive: bool) -> Result<(), String> {
-    let outside = outside(m);
+    let with_db = volume::mounted() && crate::dbstore::mounted() && before(m).any(|j| j.process.db);
+    let outside = outside(m, with_db);
     if !outside.is_empty() {
+        let (covered, past) = match with_db {
+            true => ("/data and /db", "/files"),
+            false => ("/data", "/db or /files"),
+        };
         log!(
             "migrate",
-            "WARNING: the snapshot covers only /data: what {outside} writes to /db or /files is not returned by a rollback (take a copy first: db export)"
+            "WARNING: the snapshot covers only {covered}: what {outside} writes to {past} is not returned by a rollback (take a copy first)"
         );
     }
     if !volume::mounted() {
         return Ok(());
     }
     let release = wsos_manifest::release::sha_short(sha256);
-    let name = format!("{PREFIX}{release}");
     let list = snapshots().await?;
     let previous = crate::release::in_effect();
-    if let Some(mut r) = stored().filter(|r| r.continues(&name, previous.as_deref()))
-        && list.iter().any(|s| s.name == name)
+    if let Some(mut r) = stored().filter(|r| r.continues(&release, previous.as_deref()))
+        && list.iter().any(|s| s.name == r.snapshot)
     {
         // Тот же выпуск снова (сброс посреди пробы): снимок — состояние до
         // первой попытки, его не переснимать.
-        if exclusive && !r.exclusive {
-            r.exclusive = true;
+        let lost = r.db && !db::list().contains(&r.snapshot);
+        if lost {
+            log!("migrate", "WARNING: /db has no snapshot {} any more: a rollback returns only /data", r.snapshot);
+        }
+        if exclusive && !r.exclusive || lost {
+            r.exclusive |= exclusive;
+            r.db &= !lost;
             save(Some(&r)).await?;
         }
+        db::spare(!r.exclusive);
         log!(
             "migrate",
-            "snapshot {name} from {} UTC kept: the state before the first attempt",
+            "snapshot {} from {} UTC kept: the state before the first attempt",
+            r.snapshot,
             hms(r.created)
         );
         return Ok(());
     }
-    for s in list.iter().filter(|s| s.name.starts_with(PREFIX)) {
+    // Новые — раньше: от старого может идти оставленный возвратом.
+    let mut kept = Vec::new();
+    for s in list.iter().rev().filter(|s| s.name.starts_with(PREFIX)) {
         if let Err(e) = volume::archive::drop_snapshot(&s.name).await {
+            kept.push(&s.name);
             log!(
                 "migrate",
                 "WARNING: old snapshot {} not dropped: {e}",
@@ -339,7 +403,29 @@ pub async fn prepare(m: &Manifest, sha256: &[u8; 32], exclusive: bool) -> Result
             );
         }
     }
-    volume::archive::pin(&name).await?;
+    drop_old_db().await;
+    let old = db::list();
+    // Снимок прежней попытки этого же выпуска держит снимок владельца.
+    let mut name = format!("{PREFIX}{release}");
+    for n in 2.. {
+        if !kept.contains(&&name) && !old.contains(&name) {
+            break;
+        }
+        name = format!("{PREFIX}{release}-{n}");
+    }
+    if exclusive && !kept.is_empty() {
+        room_to_return(kept.len()).await?;
+    }
+    db::spare(!exclusive);
+    if with_db {
+        db::take(&name).await.map_err(|e| format!("/db: {e}"))?;
+    }
+    if let Err(e) = volume::archive::pin(&name).await {
+        if with_db {
+            let _ = db::drop_one(&name).await;
+        }
+        return Err(e);
+    }
     let r = Record {
         snapshot: name.clone(),
         exclusive,
@@ -349,12 +435,14 @@ pub async fn prepare(m: &Manifest, sha256: &[u8; 32], exclusive: bool) -> Result
         created: crate::clock::now_unix_us() / 1_000_000,
         generation: volume::generation(),
         outside,
+        db: with_db,
         ..Record::default()
     };
     save(Some(&r)).await?;
     log!(
         "migrate",
-        "snapshot {name} before the migration ({} mode): kept until the release is confirmed",
+        "snapshot {name} of {} before the migration ({} mode): kept until the release is confirmed",
+        if with_db { "/data and /db" } else { "/data" },
         r.mode()
     );
     crate::audit::record("migrate", &format!("snapshot {name} ({})", r.mode()));
@@ -368,6 +456,7 @@ pub async fn made_compatible() {
         return;
     };
     r.exclusive = false;
+    db::spare(true);
     if let Err(e) = save(Some(&r)).await {
         log!("migrate", "WARNING: {e}");
     }
@@ -406,9 +495,18 @@ pub async fn forget(why: &str) {
 
 /// Удаляет ненужный снимок, затем запись о нём.
 async fn drop_done(r: &Record, why: &str) {
-    if !gone(r).await
-        && let Err(e) = volume::archive::drop_snapshot(&r.snapshot).await
-    {
+    let dropped = match gone(r).await {
+        true => Ok(()),
+        false => match volume::archive::drop_undone().await {
+            Ok(()) => volume::archive::drop_snapshot(&r.snapshot).await.map(drop),
+            e => e,
+        },
+    };
+    let dropped = match dropped {
+        Ok(()) if r.db => db::drop_one(&r.snapshot).await.map_err(|e| format!("/db: {e}")),
+        r => r,
+    };
+    if let Err(e) = dropped {
         log!(
             "migrate",
             "WARNING: snapshot {} not dropped: {e}",
@@ -435,6 +533,9 @@ pub async fn confirmed() {
 /// отметки повторная выкатка того же выпуска взяла бы этот снимок за
 /// состояние до неё, и её откат стёр бы записи между ними.
 pub async fn over() {
+    if record().is_some_and(|r| !r.exclusive) {
+        db::spare(true);
+    }
     let Some(mut r) = record().filter(|r| !r.over && !r.exclusive) else {
         return;
     };
@@ -458,7 +559,8 @@ pub async fn restore(why: &str) -> Result<String, String> {
     let r = record().ok_or("no migration snapshot on the volume")?;
     log!(
         "migrate",
-        "WARNING: returning /data to snapshot {} ({why}): {}",
+        "WARNING: returning {} to snapshot {} ({why}): {}",
+        if r.db { "/data and /db" } else { "/data" },
         r.snapshot,
         loss_of(&r)
     );
@@ -482,20 +584,36 @@ pub async fn restore(why: &str) -> Result<String, String> {
         ),
         (String::from(RECORD), done.render()),
     ];
+    // Раньше `/data`: с ним запись о миграции отмечается законченной, а до того
+    // сбой питания повторит возврат и здесь.
+    if r.db {
+        db::rewind(&r.snapshot).await.map_err(|e| format!("/db: {e}"))?;
+        #[cfg(feature = "migrate-fault-test")]
+        if faulty("fault-between").await {
+            return Err(String::from("test: /db is back, /data is not"));
+        }
+    }
     let mut text = volume::archive::restore_stopped(&r.snapshot, system).await?;
     crate::audit::record(
         "migrate",
         &format!("data returned to snapshot {}: {why}", r.snapshot),
     );
     if !r.outside.is_empty() {
+        let (back, past) = match r.db {
+            true => ("/data and /db are", "/files, and it has no snapshots"),
+            false => ("/data is", "/db or /files, and they have no snapshots"),
+        };
         let why = format!(
-            "WARNING: only /data is back: {} could write to /db or /files, and they have no snapshots; the old code may meet data it does not know",
+            "WARNING: only {back} back: {} could write to {past}; the old code may meet data it does not know",
             r.outside
         );
         log!("migrate", "{why}");
         crate::audit::record("migrate", &why);
         text.push_str(&why);
         text.push('\n');
+    }
+    if r.db {
+        text.push_str("/db is back to the same snapshot\n");
     }
     text.push_str(&format!(
         "/data is back to snapshot {} of {} UTC (data_format {format})\n",
@@ -558,6 +676,18 @@ pub fn refuse_cancel(rights: wsos_manifest::keys::Rights) -> Option<String> {
     ))
 }
 
+/// Снимка `/db` нет: место отдали программам или диск не подключён. Отказ —
+/// пока программы ещё работают.
+fn db_kept(r: &Record) -> Result<(), Refusal> {
+    if !r.db || db::list().contains(&r.snapshot) {
+        return Ok(());
+    }
+    Err(Code::NotFound.with(format!(
+        "/db has no snapshot {0} any more, and the previous code needs both: nothing is changed; ssh HOST volume restore {0} returns only /data",
+        r.snapshot
+    )))
+}
+
 /// Останавливает программы и возвращает данные к снимку. Снимка нет — отказ,
 /// пока программы ещё работают; не вернулось — отказ говорит, что они стоят.
 async fn stop_and_restore(why: &str) -> Result<String, Refusal> {
@@ -568,6 +698,7 @@ async fn stop_and_restore(why: &str) -> Result<String, Refusal> {
             r.snapshot
         )));
     }
+    db_kept(&r)?;
     let done = match crate::apps::stop_all().await {
         Ok(()) => restore(why).await,
         Err(e) => Err(e),
@@ -607,12 +738,14 @@ pub async fn rollback_data(confirm: Option<&str>) -> Result<String, Refusal> {
             r.snapshot,
             r.release,
             r.snapshot,
-            loss_of(&r)
+            loss_of_data(&r)
         )));
     }
+    db_kept(&r)?;
     match confirm {
         None => Ok(format!(
-            "release rollback --data returns the code to the release in effect and /data to snapshot {} of {} UTC: {}\nconfirm: release rollback --data {}\n",
+            "release rollback --data returns the code to the release in effect and {} to snapshot {} of {} UTC: {}\nconfirm: release rollback --data {}\n",
+            if r.db { "/data and /db" } else { "/data" },
             r.snapshot,
             hms(r.created),
             loss_of(&r),

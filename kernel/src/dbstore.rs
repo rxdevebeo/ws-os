@@ -20,6 +20,7 @@ pub mod archive;
 mod changes;
 mod groups;
 mod owed;
+pub mod snapshots;
 
 use crate::blk::{self, Device, Frame, Op};
 use crate::metrics;
@@ -30,6 +31,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use archive::NEW;
 use changes::{Change, Changes};
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -261,6 +263,8 @@ struct State {
     free: u64,
     blocks: u64,
     generation: u64,
+    /// Имена снимков, старые впереди.
+    snapshots: Vec<String>,
     /// Страниц под одним листом дерева.
     leaf: u64,
 }
@@ -703,32 +707,16 @@ pub fn init(nvme: crate::nvme::Selection) {
     let (total, _) = crate::memory::usage();
     // Страница кэша стоит куче около 128 байт.
     let limit = ((total / 8 / PAGE) as usize).min(heap / 4 / 128).max(1024);
-    let mut s = State {
-        dev: d.disk,
-        names: Names::new(),
-        inodes: BTreeMap::new(),
-        next_ino: 1,
-        changes: Changes::new(),
-        reap: VecDeque::new(),
-        areas: BTreeMap::new(),
-        pace: pace::Pace::new(),
-        map: BTreeMap::new(),
-        ring: VecDeque::new(),
-        limit,
-        zero: Arc::new(zero),
-        dirty: 0,
-        free: store.free(),
-        blocks: store.capacity().0,
-        generation: store.generation(),
-        leaf: store.fan(),
+    let mut s = match State::of(&store, d.disk, limit, Arc::new(zero)) {
+        Ok(s) => s,
+        Err(e) => {
+            log!(
+                "db",
+                "WARNING: cannot load the catalogue ({e:?}): {MOUNT} answers EIO"
+            );
+            return;
+        }
     };
-    if let Err(e) = s.load(&store) {
-        log!(
-            "db",
-            "WARNING: cannot load the catalogue ({e:?}): {MOUNT} answers EIO"
-        );
-        return;
-    }
     // Загрузка, оборванная перезагрузкой.
     let left = s.drop_new(usize::MAX);
     log!(
@@ -752,7 +740,37 @@ pub fn init(nvme: crate::nvme::Selection) {
     }
 }
 
+fn snapshots_of(store: &Store) -> Vec<String> {
+    store.snapshots().iter().map(|s| s.name.clone()).collect()
+}
+
 impl State {
+    /// Состояние, как на диске.
+    fn of(store: &Store, dev: Device, limit: usize, zero: Arc<Frame>) -> Result<Self, Error> {
+        let mut s = Self {
+            dev,
+            names: Names::new(),
+            inodes: BTreeMap::new(),
+            next_ino: 1,
+            changes: Changes::new(),
+            reap: VecDeque::new(),
+            areas: BTreeMap::new(),
+            pace: pace::Pace::new(),
+            map: BTreeMap::new(),
+            ring: VecDeque::new(),
+            limit,
+            zero,
+            dirty: 0,
+            free: store.free(),
+            blocks: store.capacity().0,
+            generation: store.generation(),
+            snapshots: snapshots_of(store),
+            leaf: store.fan(),
+        };
+        s.load(store)?;
+        Ok(s)
+    }
+
     /// Каталог из хранилища. Удалённое, чьё место не успели освободить, — в
     /// очередь на освобождение.
     fn load(&mut self, store: &Store) -> Result<(), Error> {
@@ -1232,6 +1250,9 @@ pub fn status() -> String {
         let waiting = s.inodes.values().filter(|i| i.gone).count();
         if waiting > 0 {
             let _ = writeln!(out, "  removed, space not returned yet: {waiting} files");
+        }
+        for name in &s.snapshots {
+            let _ = writeln!(out, "  snapshot {name}: holds the space of what changed since");
         }
         let _ = writeln!(
             out,
@@ -1972,6 +1993,10 @@ impl Handle {
                     }
                     waits += 1;
                     if waits > 3 && with(|s| s.reap.is_empty())? {
+                        if snapshots::yielded().await {
+                            waits = 0;
+                            continue;
+                        }
                         return Err(ENOSPC);
                     }
                     commit(Scope::Space).await?;
@@ -2180,7 +2205,7 @@ pub async fn commit(scope: Scope) -> Result<(), i64> {
 
 async fn committer() {
     let mut owed = Owed::new();
-    let mut reaping = false;
+    let (mut reaping, mut dropping) = (false, false);
     loop {
         let wanted = poll_fn(|cx| {
             let mut c = CTL.lock();
@@ -2191,18 +2216,19 @@ async fn committer() {
             Poll::Pending
         });
         // Место удалённых файлов возвращается сразу.
-        let pause = if reaping { 1 } else { PERIOD_MS };
+        let pause = if reaping || dropping { 1 } else { PERIOD_MS };
         let asked = matches!(
             embassy_futures::select::select(wanted, crate::timer::sleep_ms(pause)).await,
             embassy_futures::select::Either::First(())
         );
-        let idle = !asked && !reaping;
+        let idle = !asked && !reaping && !dropping;
         let (outcome, all, space, files) = {
             let mut c = CTL.lock();
             let all = core::mem::take(&mut c.all) || idle;
             let space = core::mem::take(&mut c.space) || idle;
             (c.next.take(), all, space, core::mem::take(&mut c.files))
         };
+        dropping = snapshots::work(&mut owed).await;
         let start = crate::time::uptime_us();
         let mut result = write_changes(all, &files, &mut owed).await;
         if space
@@ -2520,6 +2546,13 @@ async fn ensure(acts: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Erro
             return Ok(());
         }
     }
+    if snapshots::give(owed).await? {
+        reclaim(owed).await?;
+        write_plan(0, false, owed).await?;
+        if enough().await? {
+            return Ok(());
+        }
+    }
     Err(Error::NoSpace)
 }
 
@@ -2814,13 +2847,13 @@ async fn seal() -> Result<(), Error> {
         state(|s| s.free = free)?;
         return done;
     }
-    let (free, generation) = on_store(|s| {
+    let (free, generation, snapshots) = on_store(|s| {
         s.apply(u.next);
         if u.pin {
             archive::pin(s);
         }
-        (s.free(), s.generation())
+        (s.free(), s.generation(), snapshots_of(s))
     })
     .await?;
-    state(|s| (s.free, s.generation) = (free, generation))
+    state(|s| (s.free, s.generation, s.snapshots) = (free, generation, snapshots))
 }

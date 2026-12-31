@@ -31,9 +31,11 @@ pub struct Record {
     pub created: u64,
     /// Поколение тома при снимке.
     pub generation: u64,
-    /// Задания миграции с правом на `/db` или `/files`, через запятую: их
-    /// записи там снимок не вернёт.
+    /// Задания миграции с правом на `/files`, через запятую: их записи там снимок
+    /// не вернёт. У записи прежнего ядра — и с правом на `/db`.
     pub outside: String,
+    /// Снимок с тем же именем есть и в `/db`.
+    pub db: bool,
     /// Проба кончилась, дальше писал прежний выпуск: следующей пробе того же
     /// выпуска нужен новый снимок.
     pub over: bool,
@@ -77,10 +79,10 @@ impl Record {
         }
     }
 
-    /// Снимок `name` — состояние до первой попытки этой же пробы:
+    /// Снимок — состояние до первой попытки этой же пробы выпуска `release`:
     /// переснимать нельзя.
-    pub fn continues(&self, name: &str, active: Option<&str>) -> bool {
-        self.snapshot == name
+    pub fn continues(&self, release: &str, active: Option<&str>) -> bool {
+        self.release == release
             && !self.over
             && !self.done
             && self.previous.as_deref().is_none_or(|p| Some(p) == active)
@@ -106,7 +108,7 @@ impl Record {
         if !self.outside.is_empty() {
             t.push_str(&format!("outside {}\n", self.outside));
         }
-        for (on, line) in [(self.over, "over 1\n"), (self.done, "done 1\n")] {
+        for (on, line) in [(self.db, "db 1\n"), (self.over, "over 1\n"), (self.done, "done 1\n")] {
             if on {
                 t.push_str(line);
             }
@@ -127,6 +129,7 @@ impl Record {
                 "generation" => r.generation = value.parse().ok()?,
                 "format" => r.format = Some(value.parse().ok()?),
                 "outside" => r.outside = String::from(value),
+                "db" => r.db = value == "1",
                 "over" => r.over = value == "1",
                 "done" => r.done = value == "1",
                 _ => {}
@@ -165,7 +168,7 @@ mod tests {
     fn round_trip() {
         let mut r = b_after_a();
         r.outside = String::from("x, y");
-        r.over = true;
+        (r.over, r.db) = (true, true);
         assert_eq!(Record::parse(&r.render()), Some(r));
         assert_eq!(Record::parse(b""), None);
     }
@@ -248,13 +251,13 @@ mod tests {
     #[test]
     fn snapshot_is_kept_only_within_one_trial() {
         let mut r = b_after_a();
-        assert!(r.continues("migrate-b", Some("a")));
-        assert!(!r.continues("migrate-c", Some("a")));
-        assert!(!r.continues("migrate-b", Some("c")));
+        assert!(r.continues("b", Some("a")));
+        assert!(!r.continues("c", Some("a")));
+        assert!(!r.continues("b", Some("c")));
         r.over = true;
-        assert!(!r.continues("migrate-b", Some("a")));
+        assert!(!r.continues("b", Some("a")));
         r.over = false;
         r.done = true;
-        assert!(!r.continues("migrate-b", Some("a")));
+        assert!(!r.continues("b", Some("a")));
     }
 }

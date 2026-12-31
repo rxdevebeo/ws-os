@@ -4,12 +4,13 @@
 use super::names::{self, Capture};
 use super::open::Open;
 use super::slices::Slices;
-use super::{GENERATION, KERNEL_FILES, MOUNT, State, mib};
+use super::{GENERATION, KERNEL_FILES, Loaded, MOUNT, State, mib};
 use crate::blk::Frame;
 use crate::fs::MemFile;
 use crate::storage::Gate;
 use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -150,7 +151,10 @@ pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
     }
     if SWAP.load(Ordering::Acquire) == SWAP_ABANDONED {
         return match st.torn {
-            true => Err(Error::Io),
+            true => {
+                STUCK.store(true, Ordering::Release);
+                Err(Error::Io)
+            }
             false => match finish(st).await {
                 Ok(()) => commit_as(st, true).await,
                 Err(e) => Err(e),
@@ -194,12 +198,31 @@ async fn save_open(st: &mut State) -> Result<(), Error> {
     Ok(())
 }
 
-/// Хранилище вернули к снимку ([`Store::rewind`]): фиксирует это вместе с
-/// нынешними служебными файлами ядра. Файлы программ в памяти — прежние, и
-/// на диск они больше не попадут. Не вышло — на диске прежнее состояние, и до
-/// перезагрузки оно не меняется.
-pub(super) async fn rewound(st: &mut State) -> Result<(), Error> {
+/// Файлы программ на диск больше не попадут, и память держит только дерево.
+pub(super) async fn forget(st: &mut State) {
     let _turn = TURN.lock().await;
+    SWAP.store(SWAP_ABANDONED, Ordering::Release);
+    let system: Vec<u32> = KERNEL_FILES.lock().iter().map(|(_, m)| m.id()).collect();
+    let mut kept = BTreeMap::new();
+    let mut slices = Slices::new();
+    while let Some((id, file)) = st.files.pop_first() {
+        if system.contains(&id) {
+            kept.insert(id, file);
+        } else {
+            file.set_id(0);
+        }
+        slices.step().await;
+    }
+    st.files = kept;
+}
+
+/// Хранилище вернули к снимку ([`Store::rewind`]): фиксирует это вместе с
+/// нынешними служебными файлами ядра. Без `loaded` файлы программ в памяти —
+/// прежние, и на диск они больше не попадут; с ним — уже из снимка, и том
+/// работает дальше. Не вышло — на диске прежнее состояние, и до перезагрузки
+/// оно не меняется.
+pub(super) async fn rewound(st: &mut State, loaded: Option<Loaded>) -> Result<(), Error> {
+    let turn = TURN.lock().await;
     SWAP.store(SWAP_ABANDONED, Ordering::Release);
     // Номера файлов теперь — снимка: прежние ничего не значат.
     let mut slices = Slices::new();
@@ -207,9 +230,29 @@ pub(super) async fn rewound(st: &mut State) -> Result<(), Error> {
         file.set_id(0);
         slices.step().await;
     }
+    let files = loaded.map(|l| {
+        publish(&turn, l.system, true);
+        l.files
+    });
     let r = commit_as(st, true).await;
-    st.torn |= r.is_err();
-    r.map(|_| ())
+    if r.is_err() {
+        undo();
+        SWAP.store(SWAP_ABANDONED, Ordering::Release);
+        st.torn = true;
+        STUCK.store(true, Ordering::Release);
+        return r.map(|_| ());
+    }
+    let Some(files) = files else { return Ok(()) };
+    UNDO.lock().clear();
+    for (id, file) in files {
+        // Не помеченный файл следующая фиксация запишет заново.
+        if file.set_id(id) {
+            st.files.insert(id, file);
+        }
+        slices.step().await;
+    }
+    SWAP.store(0, Ordering::Release);
+    Ok(())
 }
 
 /// Суперблок отправлен, а диск о нём не ответил: какое состояние найдёт
@@ -222,6 +265,14 @@ pub(super) fn unsure() -> bool {
 
 pub(super) fn abandoned() -> bool {
     SWAP.load(Ordering::Acquire) == SWAP_ABANDONED
+}
+
+/// Фиксации подменённого тома отказал диск: до перезагрузки он не принимает и
+/// служебные файлы.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn stuck() -> bool {
+    STUCK.load(Ordering::Acquire)
 }
 
 /// Удалённое программами можно убрать и без остальных их изменений. Файлы,
@@ -350,7 +401,7 @@ async fn commit_capture(
     // Отсюда часть изменений уже в хранилище: без остальных их не записать.
     st.torn |= !kernel_only;
     st.half = true;
-    let r = carry(st, capture, !kernel_only && swapping()).await;
+    let r = carry(st, capture, swapping()).await;
     if let Some(u) = &mut st.unsealed {
         u.capture = Some(kernel_only);
     }

@@ -470,7 +470,7 @@ pub async fn apply_held(
     let alone = exclusive || crate::migrate::exclusive_in(target);
     if alone
         && crate::migrate::has_jobs(target)
-        && let Err(e) = crate::migrate::returnable()
+        && let Err(e) = crate::migrate::returnable().await
     {
         crate::fs::remove_generation(generation).await;
         staged.free();
@@ -617,7 +617,7 @@ pub async fn apply_held(
             Some(r) if apps::job_failed(generation).is_some() => alloc::format!(
                 "the migration may be partly applied: ssh HOST volume restore {} returns /data to the state before it ({})\n",
                 r.snapshot,
-                crate::migrate::loss_of(&r)
+                crate::migrate::loss_of_data(&r)
             ),
             _ => String::new(),
         };

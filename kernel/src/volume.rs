@@ -235,6 +235,28 @@ pub fn damaged() -> Vec<String> {
         .collect()
 }
 
+/// Файлы снимка, прочитанные в память, — для [`Request::Rewind`]; в дереве они
+/// уже есть.
+pub struct Loaded {
+    /// По номеру в снимке.
+    pub files: BTreeMap<u32, Arc<MemFile>>,
+    /// Служебные файлы ядра, которые меняются той же фиксацией.
+    pub system: Vec<(String, Arc<MemFile>)>,
+}
+
+/// Файл `path` с номером `id` не прочёлся: до удаления или новой записи он
+/// отвечает `EIO`.
+fn mark_damaged(id: u32, path: &str, m: &Arc<MemFile>, why: &str) {
+    log!(
+        "volume",
+        "ERROR: file {}: {why}: it answers EIO until it is deleted or written anew; the rest of the volume is mounted",
+        path.escape_debug()
+    );
+    m.set_damaged();
+    crate::metrics::VOL_DAMAGED_FILES.inc();
+    DAMAGED.lock().push((id, String::from(path), Arc::downgrade(m)));
+}
+
 /// Был ли файл с номером `id` испорчен при монтировании.
 fn was_damaged(id: u32) -> bool {
     DAMAGED.lock().iter().any(|(d, _, _)| *d == id)
@@ -897,11 +919,17 @@ pub enum Request {
     /// Закрепить зафиксированное состояние под именем.
     Snapshot(String),
     /// Сделать снимок `name` нынешним состоянием, а нынешнее оставить снимком
-    /// `before`. Программы остановлены, дальше — только перезагрузка.
+    /// `before`. Программы остановлены. Без `loaded` дальше — только
+    /// перезагрузка.
     Rewind {
         name: String,
         before: String,
+        loaded: Option<Loaded>,
     },
+    /// Отпустить файлы программ из памяти: сейчас их прочтут из снимка. До
+    /// удачного [`Request::Rewind`] с ними на диск идут только служебные файлы
+    /// ядра.
+    Forget,
     Drop(String),
     /// Каталог снимка.
     Open(String),
@@ -1514,16 +1542,7 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
             m.extend(r.len).map_err(|_| NO_MEMORY)?;
         }
         if let Some(why) = broken {
-            log!(
-                "volume",
-                "ERROR: file {}: {why}: it answers EIO until it is deleted or written anew; the rest of the volume is mounted",
-                path.escape_debug()
-            );
-            m.set_damaged();
-            crate::metrics::VOL_DAMAGED_FILES.inc();
-            DAMAGED
-                .lock()
-                .push((*id, path.clone(), Arc::downgrade(&m)));
+            mark_damaged(*id, path, &m, why);
         }
         // С диска — не изменения.
         m.freeze(false);
@@ -1736,6 +1755,17 @@ pub async fn sync() -> Result<(), i64> {
     synced(|c| c.ok).await
 }
 
+/// Файлов программ в памяти нет или они не те, что на диске, и до перезагрузки
+/// записываются только служебные файлы ядра.
+pub fn abandoned() -> bool {
+    commit::abandoned()
+}
+
+/// То же, и диск отказал: не записываются и они.
+pub fn stuck() -> bool {
+    commit::stuck()
+}
+
 /// То же для служебных файлов ядра: данные программ, которые том не принял,
 /// отзыву ключа или новым правилам не помеха.
 async fn sync_kernel() -> Result<(), i64> {
@@ -1818,6 +1848,9 @@ pub async fn admit(owner: &fs::DataOwner) {
 
 /// `fsync` программы с областью `owner`.
 pub async fn sync_for(owner: &fs::DataOwner) -> Result<(), i64> {
+    if abandoned() {
+        return Err(-5); // EIO: на диск это уже не попадёт
+    }
     if mounted() {
         owner.note_sync();
         // Массовая запись не обходит оплату своим `fsync`; короткие

@@ -66,6 +66,19 @@ type NodeKind = TreeKind<'static, MemFile>;
 /// Куда идёт выгрузка.
 pub trait Sink {
     async fn send(&mut self, data: &[u8]) -> Result<(), ()>;
+
+    /// Дыра файла, не длиннее страницы.
+    async fn hole(&mut self, len: usize) -> Result<(), ()> {
+        self.send(&[0; BLOCK][..len]).await
+    }
+}
+
+async fn put(out: &mut impl Sink, page: Option<&Block>, len: usize) -> Result<(), String> {
+    let sent = match page {
+        Some(data) => out.send(&data[..len]).await,
+        None => out.hole(len).await,
+    };
+    sent.map_err(|()| String::from("the receiver is gone"))
 }
 
 pub fn explain(error: Error) -> String {
@@ -78,7 +91,7 @@ pub fn explain(error: Error) -> String {
         Error::Unread(_) => crate::storage::unread(error),
         Error::Busy => String::from("the volume is busy, try again"),
         Error::Shared => String::from(
-            "both the present files and another snapshot continue from this one: drop the other first (volume restore left it as before-...)",
+            "both the present files and a newer snapshot continue from this one: drop the newer one first (volume shows the list; volume restore leaves before-...)",
         ),
         Error::NotFound => String::from("no such snapshot"),
         Error::Exists => String::from("the snapshot exists"),
@@ -255,9 +268,7 @@ impl Source {
         let mut left = self.contents.len(id);
         for page in self.early(id).await.into_iter().flatten() {
             let n = left.min(BLOCK as u64) as usize;
-            let data = page.as_deref().unwrap_or(&[0; BLOCK]);
-            let sent = out.send(&data[..n]).await;
-            sent.map_err(|()| "the receiver is gone")?;
+            put(out, page.as_deref(), n).await?;
             left -= n as u64;
         }
         let mut first = 0;
@@ -274,9 +285,7 @@ impl Source {
             first += pages.len() as u32;
             for page in &pages {
                 let n = left.min(BLOCK as u64) as usize;
-                let data = page.as_deref().unwrap_or(&[0; BLOCK]);
-                let sent = out.send(&data[..n]).await;
-                sent.map_err(|()| "the receiver is gone")?;
+                put(out, page.as_deref(), n).await?;
                 left -= n as u64;
             }
         }
@@ -582,6 +591,8 @@ struct Staged {
     /// Путь в томе → права с типом и содержимое.
     nodes: BTreeMap<String, (u32, NodeKind)>,
     system: Vec<(String, Arc<MemFile>)>,
+    /// Имена всех служебных файлов источника, и пропущенных тоже.
+    seen: BTreeSet<String>,
     files: u64,
     bytes: u64,
     /// Принимать служебные файлы `.wsos/` (`volume import --system`).
@@ -693,12 +704,17 @@ impl Staged {
             {
                 return Err(format!("system file {} is too long: {len} bytes", path.escape_debug()));
             }
-            if self.system.len() >= MAX_SYSTEM_FILES {
+            // Проверки смотрят на первый файл с именем, а останется последний.
+            if self.seen.contains(name) {
+                return Err(format!("{}: twice in the archive", path.escape_debug()));
+            }
+            if self.seen.len() >= MAX_SYSTEM_FILES {
                 return Err(format!(
                     "more than {MAX_SYSTEM_FILES} system files in the archive"
                 ));
             }
             let file = new()?;
+            self.seen.insert(String::from(name));
             if !NOT_IMPORTED.contains(&name) {
                 self.system
                     .try_reserve(1)
@@ -829,6 +845,12 @@ struct IntoFile<'a>(&'a MemFile, Option<String>);
 impl Sink for IntoFile<'_> {
     async fn send(&mut self, data: &[u8]) -> Result<(), ()> {
         append(self.0, data).map_err(|e| self.1 = Some(e))
+    }
+
+    /// Дыра остаётся дырой: файл из одних дыр занял бы памяти на всю длину.
+    async fn hole(&mut self, len: usize) -> Result<(), ()> {
+        let end = self.0.len() + len as u64;
+        self.0.extend(end).map_err(|_| self.1 = Some(no_memory()))
     }
 }
 
@@ -986,8 +1008,12 @@ impl Drop for Turn {
 }
 
 /// Есть ли в `/data` что терять. Каталоги областей ядро заводит само: пустые
-/// есть и на новой машине, куда возвращают копию.
+/// есть и на новой машине, куда возвращают копию. Файлов нет только в памяти
+/// ([`reload`] не закончен) — на диске они целы.
 fn has_files() -> bool {
+    if super::commit::abandoned() {
+        return true;
+    }
     let areas = format!("{MOUNT}/{}", fs::AREAS);
     fs::with(crate::apps::live(), |t| {
         t.list(MOUNT).iter().any(|(name, _)| name != fs::AREAS)
@@ -1362,13 +1388,158 @@ pub(crate) async fn restore_stopped(
         Reply::Snapshots(list) => list.len() < MAX_SNAPSHOTS,
         _ => false,
     };
+    let system = sealed(system)?;
+    // Файлы уже отпущены прошлой попыткой — копией их не вернуть.
+    if super::commit::abandoned() || !fits_twice(name).await? {
+        if !room {
+            return Err(String::from(
+                "/data is too large for a second copy in memory, and there is no room for a snapshot: drop one (volume drop NAME)",
+            ));
+        }
+        return reload(name, system).await;
+    }
     let mut staged = from_snapshot(name, None).await?;
-    staged.system = sealed(system)?;
+    staged.system = system;
     let mut text = replace_stopped(staged, "restore", room, false).await?;
     if !room {
         text.push_str("no room for a snapshot of the replaced files: they are gone\n");
     }
     Ok(text)
+}
+
+/// Имя, под которым [`reload`] на время оставляет заменённое состояние. Начало —
+/// как у снимка миграции: брошенный сбоем удалят вместе с ним.
+const UNDONE: &str = "migrate-undone";
+
+/// Поместится ли снимок в память рядом с нынешними файлами.
+async fn fits_twice(name: &str) -> Result<bool, String> {
+    let source = Source::open(name).await?;
+    let mut seen = BTreeSet::new();
+    let files = source.contents.names().iter().filter(|n| n.kind == Entry::File);
+    let bytes: u64 = files.filter(|n| seen.insert(n.id)).map(|n| source.contents.len(n.id)).sum();
+    // Запас — на то, что рядом записано после подсчёта.
+    Ok(bytes + bytes / 8 <= fs::mem_left())
+}
+
+/// Возврат к снимку, когда две копии файлов в памяти не помещаются: нынешние
+/// отпускаются, снимок читается на их место, а на диске он становится
+/// состоянием тома без записи данных. Ошибка посередине — файлов в памяти нет
+/// до перезагрузки или удачного повтора, а на диске прежние.
+async fn reload(name: &str, system: Vec<(String, Arc<MemFile>)>) -> Result<String, String> {
+    drop_undone().await?;
+    sync()
+        .await
+        .map_err(|e| format!("the volume cannot be committed (error {e})"))?;
+    ask(Request::Forget).await.map_err(explain)?;
+    let empty = |e| format!("cannot empty {MOUNT} (error {e})");
+    slices::free(swap(&Vec::new(), None).map_err(empty)?).await;
+    #[cfg(feature = "migrate-fault-test")]
+    if crate::migrate::faulty("fault-reload").await {
+        return Err(String::from("test"));
+    }
+    let source = Source::open(name).await?;
+    let (nodes, files, bytes) = read_whole(source).await?;
+    let count = files.len();
+    let old = swap(&nodes, None).map_err(|e| format!("cannot place the files (error {e})"))?;
+    slices::free(nodes).await;
+    slices::free(old).await;
+    // Список записанных файлов и его номер — той же фиксацией, что и они.
+    let writes = super::KERNEL_WRITES.lock().await;
+    let mut system = system;
+    let list = super::listing_with(&mut system).map_err(|_| no_memory())?;
+    ask(Request::Rewind {
+        name: String::from(name),
+        before: String::from(UNDONE),
+        loaded: Some(super::Loaded { files, system }),
+    })
+    .await
+    .map_err(|e| failed(explain(e), None))?;
+    if let Some(list) = list {
+        super::listed_now(list).await;
+    }
+    drop(writes);
+    log!("volume", "snapshot {name} read in place of the current files");
+    if let Err(e) = drop_undone().await {
+        log!("volume", "WARNING: {e}");
+    }
+    Ok(format!(
+        "restore: {count} files, {} KiB\nthe replaced files are gone: {MOUNT} is too large to keep both\n",
+        bytes / 1024
+    ))
+}
+
+/// Удаляет то, что оставил [`reload`]: от снимка миграции идут два состояния,
+/// и раньше него он не удаляется.
+pub(crate) async fn drop_undone() -> Result<(), String> {
+    match ask(Request::Snapshots).await.map_err(explain)? {
+        Reply::Snapshots(list) if list.iter().any(|s| s.name == UNDONE) => {
+            drop_snapshot(UNDONE).await.map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Все файлы программ снимка — как при загрузке тома: с номерами, метками и без
+/// несохранённых изменений. Не прочлось то, что при загрузке читалось, — ошибка:
+/// заменяемое состояние, где файл может быть цел, иначе удалили бы.
+async fn read_whole(mut source: Source) -> Result<(Nodes, BTreeMap<u32, Arc<MemFile>>, u64), String> {
+    let contents = source.contents.clone();
+    source.expect(|path| !path.starts_with(KERNEL_DIR));
+    let mut files: BTreeMap<u32, Arc<MemFile>> = BTreeMap::new();
+    let mut nodes = Nodes::new();
+    let mut bytes = 0;
+    for n in contents.names() {
+        if n.path.starts_with(KERNEL_DIR) || n.path == KERNEL_DIR.trim_end_matches('/') {
+            continue;
+        }
+        let kind = match &n.kind {
+            Entry::Dir => TreeKind::Dir,
+            Entry::Link(target) => TreeKind::Symlink(target.clone()),
+            Entry::File => {
+                // Файл с несколькими именами — один.
+                let file = match files.get(&n.id) {
+                    Some(file) => file.clone(),
+                    None => whole_file(&mut source, n).await?,
+                };
+                if files.insert(n.id, file.clone()).is_none() {
+                    bytes += file.len();
+                }
+                TreeKind::Mem(file)
+            }
+        };
+        nodes.try_reserve(1).map_err(|_| no_memory())?;
+        nodes.push((format!("{MOUNT}/{}", n.path), n.mode, kind));
+    }
+    Ok((nodes, files, bytes))
+}
+
+async fn whole_file(source: &mut Source, n: &super::upkeep::Name) -> Result<Arc<MemFile>, String> {
+    let file = MemFile::new(&[]).map_err(|_| no_memory())?;
+    let len = source.contents.len(n.id);
+    let read = if len > fs::mem_limit() {
+        file.set_unread(len);
+        Err(String::from("longer than files may be with the memory of this machine"))
+    } else {
+        let mut into = IntoFile(&file, None);
+        let read = source.file(n.id, &mut into).await;
+        // Не поместилось в память — не ошибка чтения снимка.
+        if let Some(why) = into.1 {
+            return Err(format!("{}: {why}", n.path.escape_debug()));
+        }
+        file.extend(len).map_err(|_| no_memory())?;
+        read
+    };
+    if let Err(why) = read {
+        if !file.damaged() && !super::was_damaged(n.id) {
+            return Err(format!("{}: {why}", n.path.escape_debug()));
+        }
+        super::mark_damaged(n.id, &n.path, &file, &why);
+    }
+    // С диска — не изменения.
+    file.freeze(false);
+    file.thaw(true);
+    file.set_times(source.contents.times(n.id));
+    Ok(file)
 }
 
 /// Вернуться ли к снимку без чтения файлов ([`Request::Rewind`]). Прежний
@@ -1405,6 +1576,7 @@ async fn rewind_stopped(source: Source) -> Result<String, String> {
     ask(Request::Rewind {
         name: _reading.0.clone(),
         before: before.clone(),
+        loaded: None,
     })
     .await
     .map_err(|e| failed(explain(e), Some(&before)))?;

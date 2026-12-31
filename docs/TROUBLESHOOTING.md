@@ -85,7 +85,7 @@ and job has [its own port](technical/EGRESS.md) there.
 | A signature is not accepted | Another key than in the image: `ssh HOST release key` |
 | `the kernel of the release is a test build` | Build it with `PROFILE=release tools/build.sh` |
 | `the private SSH host key of your computer is inside` | Build the kernel with `PROFILE=release WSOS_SSH_EMBED_HOST_KEY=0 tools/build.sh` |
-| `the exclusive migration does not start` | `/data` is too large to be returned after a failure: more than about [1/8 of the memory](DEPLOY.md#migrations). Make the migration compatible, or take a larger server |
+| `the exclusive migration does not start` | A large `/data` needs room for two snapshots to be [returned after a failure](DEPLOY.md#migrations): remove one with `ssh HOST volume drop NAME` |
 | `programs held: release … was confirmed, and the release disk does not hold it any more` | The slot of the release in effect is damaged, and its migration has changed `/data`. The server does not choose for you. To keep the data: `ssh HOST volume drop migrate-…`, then deploy that release again. To return the data to the state before the migration: `ssh HOST volume restore migrate-…`, then `volume drop migrate-…` |
 | `programs still stopping: …` | A program did not end in time, so its data was not replaced. After the reboot repeat the command |
 | `… is still stopping`, the release is cancelled | The old program or a job did not end within its time, and the new one cannot run beside it. Look at it with `ssh HOST ps`, then deploy again |

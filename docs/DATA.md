@@ -12,7 +12,7 @@ to get the data back.
 | Size | Up to a quarter of the machine's memory, together with `/tmp` | The disk | The disk, 128 MiB to 4 TiB | See `/data` |
 | Writing | Anything | A whole file from beginning to end, then read-only | Anything except `mmap`; the `-shm` file of SQLite works | Anything |
 | Turned on by | `volume = true` | `files = true` | `db = true` | always there |
-| Snapshots | Yes | No | No | No |
+| Snapshots | Yes | No | Only before a [migration](DEPLOY.md#migrations) | No |
 | Copies | `wsos backup` | `ssh HOST files export` | `ssh HOST db export` | none |
 
 Every program has its own `/data`, `/files` and `/db`; the others do not see
@@ -182,8 +182,8 @@ console.log("compact-once: done");
 
 It needs room in `/data` for one more copy without the free pages. A plain `VACUUM`
 needs two: a temporary one in `/tmp`, which is in memory and smaller, and one in `-wal`.
-Make a backup first. An exclusive job is refused on a running server when `/data` is
-large, see [Migrations](DEPLOY.md#migrations). Remove the job in the next release.
+Make a backup first. See [Migrations](DEPLOY.md#migrations). Remove the job in the next
+release.
 
 **A database in `/db`.** Run `VACUUM` at a quiet time. Writers wait until it ends, so
 give the application a `busy_timeout` longer than that. The disk needs room for two more
@@ -366,7 +366,7 @@ space until files change. Up to 16 are kept.
 
 Returning reboots the machine; the replaced files stay in a snapshot `before-…`.
 Before every migration the system makes a snapshot itself, see
-[Deploying](DEPLOY.md#migrations). Snapshots do not cover `/files` and `/db`, and do
+[Deploying](DEPLOY.md#migrations). These snapshots do not cover `/files` and `/db`, and do
 not help when the disk is lost.
 
 ## Backups

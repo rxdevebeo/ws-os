@@ -154,7 +154,7 @@ change of rights is never silent.
 | Change | Procedure |
 | --- | --- |
 | Code, manifest, rights | A signed release: written to a spare slot, tried, confirmed or rolled back automatically. Old releases with known vulnerabilities cannot come back (`release_epoch`) |
-| Data format | A migration job with a snapshot of `/data` taken before it; until the release is confirmed, code and `/data` can go back together. `/db` and `/files` have no snapshot ([details](docs/DEPLOY.md#migrations)) |
+| Data format | A migration job with a snapshot of `/data` and `/db` taken before it; until the release is confirmed, code and data can go back together. `/files` has no snapshot ([details](docs/DEPLOY.md#migrations)) |
 | Ordinary settings | `env set` from the console, applied on restart. Variables that load code or change trust (`LD_*`, `NODE_OPTIONS`, proxies, roots) are set only by the release |
 | Config files of applications | Only the files that the manifest names, with `wsos config edit` or `config set`: checked by the application's own command, then applied on restart; the previous file returns if the program does not come up. The program itself cannot write them |
 | Secrets | `secret set` over SSH; they never enter the image if the machine has a TPM |
@@ -233,7 +233,7 @@ Each procedure is recorded in the signed journal.
   the disk does not take the write, it lasts until the reboot: the answer and
   `status` say so.
 - `noexec NAME` forbids running files the program wrote, from the console.
-- `release rollback --data` returns code and `/data` to the snapshot made before
+- `release rollback --data` returns code, `/data` and `/db` to the snapshot made before
   a migration; per-program data comes back from volume snapshots.
 - On QEMU, KVM, Hyper-V and Azure, a machine that was cloned or restored from a snapshot
   with memory notices it (ACPI VMGENID), reseeds its random number generator, closes the

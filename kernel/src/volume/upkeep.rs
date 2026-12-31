@@ -41,6 +41,7 @@ pub(super) fn queued(request: &Request) -> bool {
             | Request::Join
             | Request::Snapshot(_)
             | Request::Rewind { .. }
+            | Request::Forget
             | Request::Drop(_)
     )
 }
@@ -96,8 +97,16 @@ pub(super) async fn serve(st: &mut State, request: Request) -> Result<Result<Rep
             snapshot(st, &name).await?;
             Reply::Done
         }
-        Request::Rewind { name, before } => {
-            rewind(st, &name, &before).await?;
+        Request::Rewind {
+            name,
+            before,
+            loaded,
+        } => {
+            rewind(st, &name, &before, loaded).await?;
+            Reply::Done
+        }
+        Request::Forget => {
+            commit::forget(st).await;
             Reply::Done
         }
         Request::Drop(name) => {
@@ -184,7 +193,12 @@ async fn snapshot(st: &mut State, name: &str) -> Result<(), Error> {
 
 /// Возврат к снимку без чтения файлов: блоки снимка уже на диске, пишутся
 /// суперблок и служебные файлы ядра — нынешние, одной фиксацией.
-async fn rewind(st: &mut State, name: &str, before: &str) -> Result<(), Error> {
+async fn rewind(
+    st: &mut State,
+    name: &str,
+    before: &str,
+    loaded: Option<super::Loaded>,
+) -> Result<(), Error> {
     let created = crate::clock::now_unix_us() / 1_000_000;
     rest(st).await?;
     let view = look(st, name).await?;
@@ -193,7 +207,7 @@ async fn rewind(st: &mut State, name: &str, before: &str) -> Result<(), Error> {
         crate::timer::sleep_ms(6_000).await;
     }
     st.store.rewind(view, before, created as i64)?;
-    commit::rewound(st).await
+    commit::rewound(st, loaded).await
 }
 
 async fn drop_step(st: &mut State) -> Result<Option<Reply>, Error> {
