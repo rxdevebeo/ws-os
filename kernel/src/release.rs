@@ -2459,9 +2459,10 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     drop(g);
     let saved = crate::volume::write_kernel_file(REVOKED_FILE, || hashes_text(&all)).await;
     if header_full && saved.is_err() {
-        return Err(Code::Failed.with(
-            "the revocation list on the release disk is full and the volume is not writable: nothing revoked",
-        ));
+        let trial = if cancelled { ", but the trial release is cancelled" } else { "" };
+        return Err(Code::Failed.with(alloc::format!(
+            "the revocation list on the release disk is full and the volume is not writable: nothing revoked{trial}"
+        )));
     }
     let msg = alloc::format!("{name} release key {fp} revoked");
     log!("release", "{msg}");
