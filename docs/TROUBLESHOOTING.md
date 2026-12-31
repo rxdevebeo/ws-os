@@ -17,6 +17,7 @@ In development: `wsos dev report`, and the log in `.wsos/run/console.log`.
 | Waiting for another program | `after`: that one does not listen | Look at that program |
 | No such file | The path in `command` is not in the release | `--app` is the directory that becomes `/app`; build the project before deploying |
 | Killed, code 159 | A system call outside the profile | Is `profile` right? See [Is my program compatible](RUNTIMES.md#is-my-program-compatible) |
+| `executable memory only from files of the release` in the log; Python says `MemoryError` or "permission denied" | A package compiles code while it runs, loads a library it wrote, or gives C a Python function | [`jit = true`](MANIFEST.md), if you trust the package: without the key the program runs only code of the release |
 | Not listening | It listens on another port or address | `127.0.0.1` and the number from `PORT` |
 | Error loading a `.node` or `.so` file | Built for another system | Install packages for Linux x86-64 and the right C library, see [Runtimes](RUNTIMES.md#common-to-all) |
 | Read-only file system, permission denied under `/app` | The program writes next to its code | `/data`, `/tmp` or `writable` |
@@ -77,7 +78,8 @@ and job has [its own port](technical/EGRESS.md) there.
 | --- | --- |
 | The code has not run in `wsos dev` | `wsos dev test --quick`, or `--untested` |
 | Needs a reboot | The change [cannot be applied live](DEPLOY.md#live-or-through-a-reboot): leave out `--live` |
-| `does not have settings that … runs with` | Copy the printed lines to the top of `wsos.toml`, or [lose them](INSTALL.md#the-first-application) with `--drop-settings` |
+| `does not have settings that … runs with` | Copy the printed lines to the top of `wsos.toml`, those of a network under its `[network.NAME]`, or [lose them](INSTALL.md#the-first-application) with `--drop-settings` |
+| `does not show its manifest: not checked whether …` | The server did not answer, or its kernel is too old. Compare the top of `wsos.toml` with the settings of the machine yourself: a release replaces them all |
 | Rights grow, `--same-rights` | A person looks at `wsos rights HOST --manifest wsos.toml` and deploys |
 | `files of the WS-OS programs change` | A [code-only key](DEPLOY.md#what-a-code-only-key-cannot-change) cannot do that: a person signs the release with the working key |
 | `the release does not list the files of the WS-OS programs` | It was built by an older `wsos`: build it again with the version of the server |
