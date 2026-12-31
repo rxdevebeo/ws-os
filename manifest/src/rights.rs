@@ -69,6 +69,13 @@ impl Manifest {
                     out.push(format!("+ job {}", n.process.name));
                     let none = new_process(&n.process, &mut out);
                     process_diff(&none, &n.process, &mut out);
+                    // Запуск по часам и запросы к базе — тоже права.
+                    if let Some(s) = &n.schedule {
+                        out.push(format!("+ schedule {}: {s}", n.process.name));
+                    }
+                    if let Some(sql) = n.sql {
+                        out.push(format!("+ sql {}: {}", n.process.name, sql.name()));
+                    }
                 }
                 Some(o) => {
                     unseen_job(o, n, &mut out);

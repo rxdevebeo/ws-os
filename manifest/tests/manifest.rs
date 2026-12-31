@@ -1983,6 +1983,10 @@ fn rights_diff_reports_job_add_remove_and_schedule() {
     assert_eq!(diff(app, &with_job), ["+ job cleanup", "+ profile cleanup: bun"]);
     assert_eq!(diff(&with_job, app), ["- job cleanup"]);
     let scheduled = format!("{with_job}schedule = \"0 3 * * *\"\n");
+    // Новое задание сразу говорит, что ходит по часам и пишет в базу.
+    assert!(diff(app, &scheduled).contains(&"+ schedule cleanup: 0 3 * * *".into()), "{:?}", diff(app, &scheduled));
+    let sql = format!("{with_job}sql = \"write\"\n");
+    assert!(diff(app, &sql).contains(&"+ sql cleanup: write".into()), "{:?}", diff(app, &sql));
     assert_eq!(
         diff(&with_job, &scheduled),
         ["~ schedule cleanup: none -> 0 3 * * *"]
