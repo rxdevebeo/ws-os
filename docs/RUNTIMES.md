@@ -12,7 +12,9 @@ What each runtime needs on WS-OS and what is different from ordinary Linux.
   written goes to `/data`, `/tmp` or a directory in `writable`.
 - **Listen on `127.0.0.1` and the port from `PORT`.** The gateway is in front.
 - **The visitor's address** is in `X-Forwarded-For`, the scheme in
-  `X-Forwarded-Proto`. The gateway sets them itself, so they can be trusted.
+  `X-Forwarded-Proto`. The gateway sets them itself, so they can be trusted. Other names
+  for the address, such as `CF-Connecting-IP`, `True-Client-IP` and `X-Real-IP`, do not
+  reach the program: a visitor can write anything there.
 - **A request with a body** may end the connection to the program. Some HTTP servers
   do not read a body that the program ignored and take it for the next request:
   `http.server` in Python does. The servers of Bun, Node.js, Go, PHP and Ruby are
