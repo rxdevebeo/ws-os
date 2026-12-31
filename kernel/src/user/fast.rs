@@ -587,7 +587,7 @@ fn call(
             nanosleep(proc, sig, &mem, g.rdx, g.rsi & TIMER_ABSTIME != 0, w)
         }
         SYS_GETPID => Some(i64::from(proc.pid)),
-        SYS_FCNTL => fcntl(proc, g.rdi, g.rsi, g.rdx),
+        SYS_FCNTL => fcntl(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
         SYS_WRITE => write(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
@@ -855,9 +855,10 @@ fn peek(
     r
 }
 
-/// Флаги дескриптора и открытого файла. Блокировки, `F_DUPFD` и смена флагов
-/// не у сокета (`O_APPEND`) — на CPU 0.
-fn fcntl(proc: &Process, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
+/// Флаги дескриптора и открытого файла, блокировки обычного файла
+/// ([`super::locks::fcntl_here`]). `F_DUPFD` и смена флагов не у сокета
+/// (`O_APPEND`) — на CPU 0.
+fn fcntl(proc: &Process, mem: &Mem, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
     match cmd {
         super::files::F_GETFD => proc.files.lock().cloexec(fd).map(i64::from),
         super::files::F_GETFL | super::files::F_SETFL => {
@@ -870,7 +871,14 @@ fn fcntl(proc: &Process, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
             release(f);
             r
         }
-        _ => None,
+        _ => {
+            let f = file(proc, fd)?;
+            let read = |b: &mut [u8]| mem.read(arg, b);
+            let write = |b: &[u8]| mem.write(arg, b);
+            let r = super::locks::fcntl_here(proc, fd, &f, cmd, read, write);
+            release(f);
+            r
+        }
     }
 }
 

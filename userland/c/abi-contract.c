@@ -466,6 +466,55 @@ static void blocked_locks(int a, int b) {
     puts("ABI blocked locks ok");
 }
 
+/* fcntl byte ranges, the way SQLite takes them. Repeated: the first calls of a
+   thread run on CPU 0, later ones on the CPU of the thread. */
+static void range_locks(const char *path) {
+    for (int round = 0; round < 300; round++) {
+        int a = open(path, O_RDWR), b = open(path, O_RDWR), r = open(path, O_RDONLY);
+        int w = open(path, O_WRONLY);
+        require(a >= 0 && b >= 0 && r >= 0 && w >= 0, "open for range locks");
+        struct flock l = {.l_type = F_WRLCK, .l_start = 100, .l_len = 10, .l_pid = 77};
+        require(fcntl(a, F_GETLK, &l) == 0 && l.l_type == F_UNLCK && l.l_start == 100 &&
+                    l.l_len == 10 && l.l_pid == 77,
+                "F_GETLK of a free range changes only l_type");
+        l = (struct flock){.l_type = F_WRLCK, .l_start = 100, .l_len = 10};
+        require(fcntl(a, F_SETLK, &l) == 0, "F_SETLK");
+        l = (struct flock){.l_type = F_RDLCK, .l_start = 109, .l_len = 1};
+        require(fcntl(b, F_OFD_SETLK, &l) == -1 && errno == EAGAIN, "F_SETLK conflicts with OFD");
+        l = (struct flock){.l_type = F_RDLCK, .l_start = 0, .l_len = 0};
+        require(fcntl(b, F_OFD_GETLK, &l) == 0 && l.l_type == F_WRLCK && l.l_start == 100 &&
+                    l.l_len == 10 && l.l_pid == getpid(),
+                "F_OFD_GETLK shows the process");
+        l = (struct flock){.l_type = F_RDLCK, .l_start = 110, .l_len = 0};
+        require(fcntl(b, F_OFD_SETLK, &l) == 0, "the next byte is free");
+        l = (struct flock){.l_type = F_WRLCK, .l_start = 200, .l_len = 5};
+        require(fcntl(a, F_GETLK, &l) == 0 && l.l_type == F_RDLCK && l.l_start == 110 &&
+                    l.l_len == 0 && l.l_pid == -1,
+                "F_GETLK shows an OFD lock");
+        l = (struct flock){.l_type = F_WRLCK};
+        require(fcntl(r, F_SETLK, &l) == -1 && errno == EBADF, "write lock, read-only file");
+        l = (struct flock){.l_type = F_RDLCK};
+        require(fcntl(w, F_SETLK, &l) == -1 && errno == EBADF, "read lock, write-only file");
+        l = (struct flock){.l_type = 9};
+        require(fcntl(a, F_SETLK, &l) == -1 && errno == EINVAL, "bad l_type");
+        l = (struct flock){.l_type = F_WRLCK, .l_start = -1};
+        require(fcntl(a, F_SETLK, &l) == -1 && errno == EINVAL, "negative start");
+        l = (struct flock){.l_type = F_WRLCK, .l_start = 5, .l_len = -5};
+        require(fcntl(a, F_SETLK, &l) == 0, "negative length");
+        require(fcntl(a, F_SETLK, (void *)8) == -1 && errno == EFAULT, "bad struct flock");
+        /* Closing any descriptor of the file drops the locks of the process. */
+        close(r);
+        l = (struct flock){.l_type = F_WRLCK, .l_start = 0, .l_len = 110};
+        require(fcntl(b, F_OFD_SETLK, &l) == 0, "close drops the locks of the process");
+        close(b);
+        l = (struct flock){.l_type = F_WRLCK};
+        require(fcntl(a, F_GETLK, &l) == 0 && l.l_type == F_UNLCK, "close drops the OFD locks");
+        close(a);
+        close(w);
+    }
+    puts("ABI range locks ok");
+}
+
 static void locks(void) {
     char path[] = "/tmp/wsos-abi-XXXXXX";
     int a = mkstemp(path);
@@ -476,6 +525,7 @@ static void locks(void) {
     require(flock(a, LOCK_UN) == 0 && flock(b, LOCK_EX | LOCK_NB) == 0, "flock after unlock");
     require(flock(b, LOCK_UN) == 0, "unlock");
     blocked_locks(a, b);
+    range_locks(path);
     close(a);
     close(b);
     require(unlink(path) == 0, "unlink lock fixture");
