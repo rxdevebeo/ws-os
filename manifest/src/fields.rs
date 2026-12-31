@@ -336,6 +336,7 @@ fields! {
         "Files of the release that only this program sees", like "/app/shop";
     "writable" list(Path, 1, 16, "1..16 directories of the release (\"/app/shop/cache\"), not nested, not in /data, /tmp, /proc, /sys, /dev, /run") Unset, Advanced 0,
         "Directories of the release the program may write to: a private copy, fresh on every start", like "/app/shop/cache";
+    "jit" bool() Bool(false), Advanced 0, "Let the program make executable memory and run libraries it wrote, for Numba, PyTorch or ctypes callbacks. Only with profile = \"python\"; the runtimes with an own JIT need no key";
     "noexec" bool() Bool(false), Advanced 0, "Never run code from files the program wrote to /data or /tmp";
     "machine_stats" bool() Bool(false), Expert 0, "Let the program read counters, the journal and address decisions of the whole machine";
 }

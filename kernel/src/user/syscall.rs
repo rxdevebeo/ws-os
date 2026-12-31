@@ -2626,6 +2626,21 @@ fn exec_denied(t: &Thread, prot: u64) -> bool {
     prot & PROT_EXEC != 0 && !t.proc.policy.profile.exec
 }
 
+/// [`exec_denied`], о котором программа Python говорит непонятно: причина и
+/// ключ манифеста — в логе.
+fn exec_refused(t: &Thread) -> i64 {
+    let policy = &t.proc.policy;
+    if policy.profile.name == "python" && super::denials::count(&policy.name, super::denials::Kind::Exec, None) {
+        log!(
+            "user",
+            "{}[{}]: executable memory only from files of the release: EACCES (jit = true allows it)",
+            t.proc.name,
+            t.proc.pid
+        );
+    }
+    -EACCES
+}
+
 /// `noexec` программы: записанный файл `path` не исполняется. Отказ — в лог и
 /// журнал.
 fn noexec_denied(t: &Thread, prot: u64, path: Option<&str>) -> bool {
@@ -2674,7 +2689,7 @@ async fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i6
     // когда известен источник.
     let from_release = t.proc.policy.profile.exec_files && flags & MAP_ANONYMOUS == 0;
     if exec_denied(t, prot) && !from_release {
-        return -EACCES;
+        return exec_refused(t);
     }
     let Some(len) = round_up(len) else {
         return -ENOMEM;
@@ -2710,7 +2725,7 @@ async fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i6
                 );
                 // Отображение, доступное и на запись, кодом не бывает.
                 if exec_denied(t, prot) && (written || prot & 2 != 0) {
-                    return -EACCES;
+                    return exec_refused(t);
                 }
                 if written && noexec_denied(t, prot, image.as_deref())
                 {
@@ -3012,7 +3027,7 @@ async fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
         return 0;
     }
     if exec_denied(t, prot) {
-        return -EACCES;
+        return exec_refused(t);
     }
     let Some(pages) = Pages::new(addr, len) else {
         return -ENOMEM;

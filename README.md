@@ -183,9 +183,9 @@ Each procedure is recorded in the signed journal.
 - **No new processes.** `fork`, `execve`, `ptrace` and `io_uring` are in no
   profile. Several processes are instances and jobs declared in the manifest.
 - **Memory protection.** No new executable memory for programs with the profiles `go`,
-  `native`, `tls` and `wsos`, and only files of the release as code with `cgo`. Runtimes with a
-  JIT (Bun, Node.js, PHP) and Python, Ruby and MariaDB may have memory that is writable
-  and executable at once. SMEP, SMAP and UMIP, a randomized
+  `native`, `tls` and `wsos`, and only files of the release as code with `cgo`, `python` and
+  `mariadb`. Runtimes with a JIT (Bun, Node.js, PHP, Ruby) and Python with `jit = true` may
+  have memory that is writable and executable at once. SMEP, SMAP and UMIP, a randomized
   kernel address on every boot, and speculative-execution mitigations chosen per
   CPU. On the measured servers they cost 1–3 % or less.
 
@@ -333,7 +333,8 @@ not start: Gitea needs the `git` program.
 The versions and the remarks for each application are on
 [ws-os.org](https://ws-os.org/en/development/#application-support).
 The recipes of the 116 applications of the full scenario are in
-[`tools/apps/recipes/`](tools/apps/recipes).
+[`tools/apps/recipes/`](tools/apps/recipes). The programs of
+the startup check have no recipe there.
 
 ## Limits
 

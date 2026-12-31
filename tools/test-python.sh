@@ -43,7 +43,12 @@ wait_log "job check: exited with code" 600 || fail "задание check не з
 tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.py: проверки не прошли"
 log_has "job check: exited with code 0" || fail "check.py: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
 checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
-((checks >= 13)) || fail "check.py: $checks проверок из 13"
+((checks >= 15)) || fail "check.py: $checks проверок из 15"
+# Код — только из файлов выпуска; свой создаёт лишь программа с jit = true.
+log_has "ok new code: memory refused, written file refused" || fail "Python запустил свой код: $(tr -d '\r' <"$log" | grep -a 'ok new code')"
+log_has "ok callbacks: refused" || fail "обратный вызов ctypes: $(tr -d '\r' <"$log" | grep -a 'ok callbacks')"
+log_has "executable memory only from files of the release" || fail "отказ в исполняемой памяти не назван"
+log_has "jit\[[0-9]*\]: executable memory ok" || fail "jit = true не действует: $(tr -d '\r' <"$log" | grep -a 'jit\[' | tail -3)"
 # Байт-код рядом с файлами выпуска ядро приняло бы за взлом.
 log_has "ok pause: dont_write_bytecode=True" || fail "Python пишет __pycache__: $(tr -d '\r' <"$log" | grep -a 'ok pause')"
 env_line=$(tr -d '\r' <"$log" | grep -ao '"version": "[^"]*"' | head -1)

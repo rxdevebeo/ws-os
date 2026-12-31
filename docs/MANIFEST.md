@@ -203,6 +203,10 @@ that. `cpu_percent` is for a hard cap.
 - `writable = ["/app/cache"]` is a private writable copy of a directory of the
   release, fresh on every start. For frameworks that insist on writing next to
   the code.
+- `jit = true` is for Python packages that compile code while they run, such as Numba and
+  PyTorch, that load a library they wrote, or that hand a Python function to C through
+  `ctypes` or `cffi` callbacks. Without it Python runs only files of the release as code:
+  the package gets an error (`MemoryError` for a callback), and the log names the key.
 - `noexec = true` forbids running code from files the program wrote. Turn it on
   whenever the application does not compile or download code.
 

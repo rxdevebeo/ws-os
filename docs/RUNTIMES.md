@@ -153,6 +153,8 @@ env = ["PYTHONPATH=/app/vendor", "PYTHONUNBUFFERED=1"]
 - One process per instance: no `gunicorn` with workers, no `uvicorn --workers`,
   no Celery `prefork` pool. Use `instances`, and `--pool threads` for Celery.
 - `subprocess` and `multiprocessing` do not work; threads do.
+- Packages that compile code while they run, such as Numba and PyTorch, and packages that
+  use `ctypes` or `cffi` callbacks need [`jit = true`](MANIFEST.md).
 - After a request with a body the gateway opens a new connection to the program.
   See [Common to all](#common-to-all).
 - **Django, FastAPI:** `init` starts them with `uvicorn`, one process per

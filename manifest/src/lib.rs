@@ -2447,10 +2447,17 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         .string("profile")?
         .ok_or(err(line, "profile is required (see profile.rs)"))?;
     let file_locks = keys.flag("file_locks")?;
-    let profile = Some(&pname)
+    let jit = keys.flag("jit")?;
+    let mut profile = Some(&pname)
         .filter(|n| fields::PROFILES.contains(&n.as_str()))
         .and_then(|n| Profile::named(n, file_locks))
         .ok_or(err(pline, "unknown profile"))?;
+    if jit {
+        if profile.name != "python" {
+            return Err(err(pline, "jit: only with profile = \"python\""));
+        }
+        profile.exec = true;
+    }
     let mut outbound = Vec::new();
     if let Some((list, oline)) = keys.list("outbound")? {
         for r in list {

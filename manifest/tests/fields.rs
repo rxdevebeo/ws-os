@@ -52,7 +52,7 @@ fn manifest(section: &str, key: &str, value: &str) -> (String, usize) {
                 add(&mut lines, "command", "[\"/bin/x\"]");
             }
             if !has(&lines, &["profile"]) {
-                add(&mut lines, "profile", "\"bun\"");
+                add(&mut lines, "profile", if key == "jit" { "\"python\"" } else { "\"bun\"" });
             }
             if key == "console" && value == "false" {
                 add(&mut lines, "schedule", "\"0 3 * * *\"");
@@ -260,7 +260,7 @@ fn a_weaker_release_is_not_shown_as_narrower() {
         "-outbound", "+outbound_conns_to", "-secrets", "+memory_mib", "+cpu_percent", "+threads", "+fds",
         "+kernel_heap_kib", "+outbound_kib_s", "+outbound_conns", "+outbound_conns_min", "+response_kib_s", "+tmp_mib",
         "+data_mib", "+data_files", "-files", "+files_mib", "+files_count", "-db", "+db_mib", "-data",
-        "+data_read_only", "+code", "-writable", "+noexec", "-machine_stats",
+        "+data_read_only", "+code", "-writable", "+noexec", "-jit", "-machine_stats",
     ];
     let of = |section: &str, name: &str| format!("{}{section}.{}", &name[..1], &name[1..]);
     let mut want: Vec<String> = own.iter().flat_map(|n| [of("program", n), of("job", n)]).collect();

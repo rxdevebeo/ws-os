@@ -11,6 +11,12 @@ before = "api"
 timeout_s = 600
 timezone = "Europe/Moscow"       # проверка timezone в check.py
 
+[job.jit]
+command = ["/usr/bin/python3.12", "-c", "import mmap; mmap.mmap(-1, 4096, prot=7); print('executable memory ok')"]
+profile = "python"
+jit = true
+before = "api"
+
 [program.api]
 command = ["/usr/bin/python3.12", "/app/serve.py", "api:app", "uvloop", "httptools"]
 profile = "python"

@@ -2,7 +2,7 @@
 # печатает "ok <имя>" или "FAIL <имя>: <ошибка>", в конце — "python check done".
 # Работает и на хосте (так снимается трасса для профиля python).
 #   check.py [каталог для файлов]  — по умолчанию /tmp
-import asyncio, errno, hashlib, json, os, sqlite3, sys, threading, time
+import asyncio, errno, hashlib, json, os, sqlite3, sys, tempfile, threading, time
 import concurrent.futures
 
 DIR = sys.argv[1] if len(sys.argv) > 1 else "/tmp"
@@ -54,6 +54,41 @@ def _():
     assert db.execute("pragma integrity_check").fetchone()[0] == "ok"
     db.close()
     return "wal, 2 readers"
+
+
+@check("callbacks")
+def _():
+    # Функция Python, которую зовёт C: libffi готовит для неё код.
+    import ctypes
+    kind = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+    row = (ctypes.c_int * 5)(5, 1, 4, 2, 3)
+    try:
+        order = kind(lambda a, b: a[0] - b[0])
+    except MemoryError:
+        return "refused"
+    ctypes.CDLL(None).qsort(row, 5, 4, order)
+    assert list(row) == [1, 2, 3, 4, 5], list(row)
+
+
+@check("new code")
+def _():
+    # Своя исполняемая память и записанный файл: на WS-OS без jit — отказ.
+    import mmap
+    told = []
+
+    def attempt(what, fd, **how):
+        try:
+            mmap.mmap(fd, 4096, **how).close()
+            told.append(what + " allowed")
+        except PermissionError:
+            told.append(what + " refused")
+
+    attempt("memory", -1, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    with tempfile.TemporaryFile(dir=DIR) as f:
+        f.write(bytes(4096))
+        f.flush()
+        attempt("written file", f.fileno(), flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC)
+    return ", ".join(told)
 
 
 @check("copy")

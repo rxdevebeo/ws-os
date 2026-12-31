@@ -611,13 +611,18 @@ fn process_diff(o: &Process, n: &Process, out: &mut Vec<String>) {
             "{sign} machine_stats {name}: counters, journal and bans of the machine"
         ));
     }
+    let jit = o.profile.name == n.profile.name && o.profile.exec != n.profile.exec;
+    if jit {
+        let (sign, what) = if n.profile.exec { ('+', "can") } else { ('-', "cannot") };
+        out.push(format!("{sign} jit {name}: it {what} make executable memory"));
+    }
     if o.noexec != n.noexec {
         let (sign, what) = if n.noexec { ('-', "cannot") } else { ('+', "can") };
         out.push(format!(
             "{sign} exec {name}: files it writes {what} run as code"
         ));
     }
-    if o.profile != n.profile {
+    if o.profile != n.profile && !jit {
         out.push(format!(
             "~ profile {name}: {} -> {}",
             o.profile.name, n.profile.name

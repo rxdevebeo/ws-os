@@ -56,6 +56,9 @@ fi
 
 out=$(get "$hog/root")
 [[ $out == *"denied"* || $out == *"not allowed"* ]] || fail "hog вошла под root без пароля: $out"
+# Регулярные выражения: JIT библиотеки без исполняемой памяти заменяет разбор.
+out=$(attempt "SELECT IF('wsos-42' REGEXP '^ws(os|x)-[0-9]+$' AND REGEXP_REPLACE('a1b22', '[0-9]+', '#') = 'a#b#', 1, (SELECT 1 UNION SELECT 2))")
+[[ $out == ok* ]] || fail "REGEXP: $out"
 echo "ok   hog: под root без пароля не войти"
 denied "denied" "SELECT * FROM shop.account"
 denied "denied" "CREATE TABLE hog.t (id INT)"

@@ -1026,6 +1026,8 @@ pub const PYTHON_QUIET: &[&str] = &[
     "alarm",
     // Распределитель памяти в расширениях на Rust выбирает узел NUMA.
     "mbind",
+    // libffi без исполняемой памяти ищет ей замену (обратные вызовы `ctypes`).
+    "memfd_create",
 ];
 
 /// Вызовы профиля `python`, которые после запечатывания завершают процесс.
@@ -2455,8 +2457,10 @@ impl Profile {
                     name,
                     allowed: Some(allowed),
                     file_locks,
-                    exec: !matches!(name, "tls" | "wsos" | "go" | "cgo" | "native"),
-                    exec_files: name == "cgo",
+                    exec: matches!(name, "bun" | "node" | "php" | "frankenphp" | "ruby"),
+                    // Интерпретатору Python и MariaDB хватает библиотек выпуска;
+                    // JIT регулярных выражений MariaDB заменяет обычный разбор.
+                    exec_files: matches!(name, "cgo" | "python" | "mariadb"),
                     quiet,
                 })
             }

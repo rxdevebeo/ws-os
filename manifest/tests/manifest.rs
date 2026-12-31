@@ -520,7 +520,12 @@ fn http_profile_has_only_its_own_calls() {
 fn python_profile_follows_admission_rules() {
     let p = Profile::named("python", false).unwrap();
     let nr = |n: &str| u64::from(profile::number(n).unwrap());
-    assert!(p.exec, "динамический загрузчик и расширения на C");
+    assert!(!p.exec && p.exec_files, "код — только из файлов выпуска");
+    let with = |profile: &str| {
+        Manifest::parse(&format!("[program.a]\ncommand = [\"/bin/a\"]\nprofile = \"{profile}\"\njit = true\n"))
+    };
+    assert!(with("python").unwrap().programs[0].process.profile.exec);
+    assert!(with("bun").is_err());
     for n in profile::NEVER {
         assert!(!p.contains(nr(n)), "{n}");
     }
@@ -552,6 +557,7 @@ fn python_profile_follows_admission_rules() {
         "pidfd_open",
         "alarm",
         "mbind",
+        "memfd_create",
     ];
     for n in profile::PYTHON_QUIET {
         assert!(
@@ -567,7 +573,7 @@ fn python_profile_follows_admission_rules() {
             assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{name}: {n}");
         }
     }
-    for n in ["memfd_create", "fanotify_init", "ptrace", "mount", "flock"] {
+    for n in ["fanotify_init", "ptrace", "mount", "flock"] {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Deny, "{n}");
     }
     assert_eq!(

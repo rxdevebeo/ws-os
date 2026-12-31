@@ -97,6 +97,7 @@ A program that runs all the time.
 | `data_read_only` | advanced | `false` | `true` or `false` | Only read the shared /data, /files and /db. Needs `data`. |
 | `code` | advanced | — | list: 1..16 paths of the release ("/app/shop"), each once, not in /data, /tmp, /proc, /sys, /dev, /run | Files of the release that only this program sees. Example: `code = ["/app/shop"]` |
 | `writable` | advanced | — | list: 1..16 directories of the release ("/app/shop/cache"), not nested, not in /data, /tmp, /proc, /sys, /dev, /run | Directories of the release the program may write to: a private copy, fresh on every start. Example: `writable = ["/app/shop/cache"]` |
+| `jit` | advanced | `false` | `true` or `false` | Let the program make executable memory and run libraries it wrote, for Numba, PyTorch or ctypes callbacks. Only with profile = "python"; the runtimes with an own JIT need no key. |
 | `noexec` | advanced | `false` | `true` or `false` | Never run code from files the program wrote to /data or /tmp. |
 | `files_sandbox` | advanced | `true` | `true` or `false` | Files of /files that the gateway sends cannot run in the browser as a page of the site: HTML, SVG and XML are only downloaded. Needs `files`. |
 | `instances` | advanced | `1` | 1..16 | Copies of the program; the gateway spreads requests over them. Needs `port`. |
@@ -161,6 +162,7 @@ A task: before a program starts, on a schedule or by a console command.
 | `data_read_only` | advanced | `false` | `true` or `false` | Only read the shared /data, /files and /db. Needs `data`. |
 | `code` | advanced | — | list: 1..16 paths of the release ("/app/shop"), each once, not in /data, /tmp, /proc, /sys, /dev, /run | Files of the release that only this program sees. Example: `code = ["/app/shop"]` |
 | `writable` | advanced | — | list: 1..16 directories of the release ("/app/shop/cache"), not nested, not in /data, /tmp, /proc, /sys, /dev, /run | Directories of the release the program may write to: a private copy, fresh on every start. Example: `writable = ["/app/shop/cache"]` |
+| `jit` | advanced | `false` | `true` or `false` | Let the program make executable memory and run libraries it wrote, for Numba, PyTorch or ctypes callbacks. Only with profile = "python"; the runtimes with an own JIT need no key. |
 | `noexec` | advanced | `false` | `true` or `false` | Never run code from files the program wrote to /data or /tmp. |
 | `sql` | advanced | — | "read" or "write" | The job is a database client for the console command sql: it gets the query on stdin and its output goes to that session, not to the log. read or write says what its database user may do: the database enforces it. Needs `console`. |
 | `mode` | advanced | — | "compatible" or "exclusive" | exclusive: the old version is stopped during the job and the volume returns to its snapshot on failure. Without the key: compatible. Needs `before`. |
