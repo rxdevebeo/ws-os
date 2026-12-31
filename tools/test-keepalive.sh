@@ -6,6 +6,8 @@
 #     без FIN — соединение закрывается за срок keep-alive, а не висит;
 #   - без настроек: проба после 60 с простоя (по умолчанию у исходящих не к
 #     этой машине), собеседник отвечает — соединение живо.
+#   - собеседник отвечает, но не подтверждает данные: соединение рвётся за
+#     срок ядра (config::TCP_UNACKED_S, здесь 15 с), а не висит.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/log.sh
@@ -19,7 +21,7 @@ export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 log=out/test-keepalive.log
 img=out/test-keepalive.img
-env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 MEMORY=2G CPU=max)
+env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 MEMORY=2G CPU=max WSOS_TCP_UNACKED_S=15)
 tools/content.sh >/dev/null
 env "${env[@]}" ROOTFS="$rootfs" MANIFEST=manifests/keepalive.toml OUT=$img tools/build.sh >/dev/null ||
     { echo "FAIL keepalive: сборка образа"; exit 1; }

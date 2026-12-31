@@ -54,6 +54,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Console session | 10 minutes without input, a day at most |
 | DNS questions of a program | 600 a minute |
 | Outgoing connection attempt | 75 s |
+| Sent data that the other side does not acknowledge | About 15 min, then the connection is closed |
 | An environment value set from the console | 4096 bytes |
 | Config file opened for editing | 64 KiB, 16 files for a program |
 

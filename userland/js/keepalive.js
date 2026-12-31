@@ -2,6 +2,7 @@
 // tools/test-keepalive.sh, tools/netlab.py keepalive).
 //   GET /open?id=I&host=H&port=P[&keep=S]  соединение к H:P; с keep —
 //                      socket.setKeepAlive(true, S * 1000)
+//   GET /send?id=I     строка в это соединение
 //   GET /state?id=I    "open|connecting|closed КОД МС" — МС от открытия до закрытия
 import net from "node:net";
 
@@ -13,7 +14,7 @@ Bun.serve({
     const q = (k) => u.searchParams.get(k);
     if (u.pathname === "/open") {
       const st = (socks[q("id")] = { t0: Date.now(), state: "connecting" });
-      const s = net.connect({ host: q("host"), port: Number(q("port")) });
+      const s = st.sock = net.connect({ host: q("host"), port: Number(q("port")) });
       s.on("connect", () => {
         st.state = "open";
         if (q("keep")) s.setKeepAlive(true, Number(q("keep")) * 1000);
@@ -23,6 +24,10 @@ Bun.serve({
         st.state = "closed";
         st.after = Date.now() - st.t0;
       });
+      return new Response("ok\n");
+    }
+    if (u.pathname === "/send") {
+      socks[q("id")].sock.write("hello\n");
       return new Response("ok\n");
     }
     if (u.pathname === "/state") {

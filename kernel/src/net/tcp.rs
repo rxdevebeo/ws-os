@@ -835,6 +835,10 @@ fn create_pool(count: usize, mut pool: Pool) {
     maintain();
 }
 
+/// [`config::TCP_UNACKED_S`].
+pub const UNACKED: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(config::TCP_UNACKED_S);
+
 fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize, start: Option<&TxStart>) -> PoolEntry {
     let rx_len = rx.len();
     let rx_buf = tcp::SocketBuffer::new(rx);
@@ -850,6 +854,7 @@ fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize, start: Option<&TxStart>) -> Poo
     } else {
         tcp::Socket::new(rx_buf, tcp::SocketBuffer::new(vec![0; tx]))
     };
+    socket.set_unacked_timeout(Some(UNACKED));
     // Без Nagle, как `tcp_nodelay on` у nginx: иначе хвост ответа длиннее
     // сегмента ждёт ACK, а клиент откладывает ACK (у Linux до 40 мс) — у
     // shop.js четверть запросов шла 27–48 мс при любой нагрузке. Программа,
@@ -1944,6 +1949,7 @@ pub fn connect_to(
     let rx = tcp::SocketBuffer::new(crate::memory::try_zeroed(rx)?);
     let tx = tcp::SocketBuffer::new(crate::memory::try_zeroed(tx)?);
     let mut socket = tcp::Socket::new(rx, tx);
+    socket.set_unacked_timeout(Some(UNACKED));
     socket.set_nagle_enabled(false);
     let remote = smoltcp::wire::IpEndpoint::from(to);
     net::with(|n| {

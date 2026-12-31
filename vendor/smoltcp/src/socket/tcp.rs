@@ -993,6 +993,10 @@ pub struct Socket<'a> {
     raise_probe: Option<MssProbe>,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
+    /// WSOS: see [`set_unacked_timeout`](Socket::set_unacked_timeout).
+    unacked_timeout: Option<Duration>,
+    /// WSOS: since when data or the FIN waits for an ACK with no progress.
+    unacked_since: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
     local_rx_last_seq: Option<TcpSeqNumber>,
     /// WSOS: where the blocks of the last SACK began ([`Self::sack_blocks`]).
@@ -1161,6 +1165,8 @@ impl<'a> Socket<'a> {
             raise_wait: MTU_RAISE_MIN,
             raise_probe: None,
             remote_last_ts: None,
+            unacked_timeout: None,
+            unacked_since: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             sack_sent: [None; 2],
@@ -1364,6 +1370,16 @@ impl<'a> Socket<'a> {
     ///     the specified duration between any two packets it sends.
     pub fn set_timeout(&mut self, duration: Option<Duration>) {
         self.timeout = duration
+    }
+
+    /// WSOS: how long data or the FIN may wait for an ACK with no progress, like
+    /// `tcp_retries2` in Linux. Unlike [`set_timeout`](Self::set_timeout), other
+    /// segments of the peer do not extend it: one that is alive but never
+    /// acknowledges would hold the connection and its buffers forever. A peer
+    /// that answers with a zero window is waited for. Checked when the socket
+    /// sends or resends, so it may end up to one RTO later.
+    pub fn set_unacked_timeout(&mut self, duration: Option<Duration>) {
+        self.unacked_timeout = duration
     }
 
     /// Set the ACK delay duration.
@@ -1677,6 +1693,7 @@ impl<'a> Socket<'a> {
         self.raise_wait = MTU_RAISE_MIN;
         self.raise_probe = None;
         self.remote_last_ts = None;
+        self.unacked_since = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
         // WSOS: loss recovery of the previous connection must not leak into
@@ -3848,6 +3865,9 @@ impl<'a> Socket<'a> {
         let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
+        if ack_len > 0 || new_remote_win_len == 0 {
+            self.unacked_since = None;
+        }
 
         self.congestion_controller
             .inner_mut()
@@ -4176,6 +4196,21 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// WSOS: [`set_unacked_timeout`](Self::set_unacked_timeout) is over.
+    fn unacked_too_long(&mut self, now: Instant) -> bool {
+        let waits = match self.state {
+            State::Established | State::CloseWait => !self.tx_buffer.is_empty(),
+            State::FinWait1 | State::Closing | State::LastAck => true,
+            _ => false,
+        };
+        if !waits {
+            self.unacked_since = None;
+            return false;
+        }
+        let since = *self.unacked_since.get_or_insert(now);
+        self.unacked_timeout.is_some_and(|t| now >= since + t)
+    }
+
     /// WSOS: after a timeout: resend what the peer has not reported, or, when
     /// it reported nothing, everything from the last ACK.
     fn resend_lost(&mut self) {
@@ -4426,7 +4461,8 @@ impl<'a> Socket<'a> {
             .pre_transmit(cx.now());
 
         // Check if any state needs to be changed because of a timer.
-        if self.timed_out(cx.now()) {
+        let unacked = self.unacked_too_long(cx.now());
+        if unacked || self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.expired = true;
@@ -12870,6 +12906,109 @@ mod test {
         send!(s, rst);
         s.reset();
         assert!(!s.was_reset());
+    }
+
+    /// Runs the socket from `from` to `to` in seconds; `reply` answers it once
+    /// a second.
+    fn run_unacked(
+        s: &mut TestSocket,
+        from: i64,
+        to: i64,
+        mut reply: impl FnMut(&mut TestSocket, i64),
+    ) {
+        for t in from..to {
+            let now = Instant::from_secs(t);
+            s.cx.set_now(now);
+            let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(()));
+            if s.state == State::Closed {
+                return;
+            }
+            reply(s, t);
+        }
+    }
+
+    #[test]
+    fn test_unacked_timeout_ignores_other_segments() {
+        // The peer talks, but its ACK does not move.
+        let mut s = socket_established();
+        s.set_unacked_timeout(Some(Duration::from_secs(300)));
+        s.send_slice(b"abcdef").unwrap();
+        let mut talked = 0;
+        run_unacked(&mut s, 0, 290, |s, t| {
+            let _ = send(
+                s,
+                Instant::from_secs(t),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + talked,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"x",
+                    ..SEND_TEMPL
+                },
+            );
+            talked += 1;
+            let _ = s.recv(|data| (data.len(), ()));
+        });
+        assert_eq!(s.state, State::Established);
+        run_unacked(&mut s, 290, 370, |_, _| ());
+        assert_eq!(s.state, State::Closed);
+        assert!(s.is_lost() && s.take_expired());
+    }
+
+    #[test]
+    fn test_unacked_timeout_starts_over_with_progress() {
+        let mut s = socket_established();
+        s.set_unacked_timeout(Some(Duration::from_secs(300)));
+        s.send_slice(b"abcdef").unwrap();
+        // One octet every 250 s: slow, but alive.
+        for n in 1..=6 {
+            run_unacked(&mut s, 250 * (n - 1), 250 * n, |_, _| ());
+            assert_eq!(s.state, State::Established);
+            let _ = send(
+                &mut s,
+                Instant::from_secs(250 * n),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1 + n as usize),
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        // Nothing to acknowledge: an idle connection has no limit.
+        run_unacked(&mut s, 1501, 9000, |_, _| ());
+        assert_eq!(s.state, State::Established);
+        // The time counts from the new data, not from the idle hours.
+        s.send_slice(b"g").unwrap();
+        run_unacked(&mut s, 9000, 9290, |_, _| ());
+        assert_eq!(s.state, State::Established);
+        // Neither does an unanswered FIN hold the socket.
+        s.close();
+        run_unacked(&mut s, 9290, 9380, |_, _| ());
+        assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_unacked_timeout_waits_for_a_zero_window() {
+        let mut s = socket_established();
+        s.set_unacked_timeout(Some(Duration::from_secs(300)));
+        s.send_slice(b"abcdef").unwrap();
+        let full = |s: &mut TestSocket, t| {
+            let _ = send(
+                s,
+                Instant::from_secs(t),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_len: 0,
+                    ..SEND_TEMPL
+                },
+            );
+        };
+        full(&mut s, 0);
+        run_unacked(&mut s, 0, 2000, full);
+        assert_eq!(s.state, State::Established);
+        // The peer is gone: the probes have no answer.
+        run_unacked(&mut s, 2000, 2400, |_, _| ());
+        assert_eq!(s.state, State::Closed);
     }
 
     #[test]

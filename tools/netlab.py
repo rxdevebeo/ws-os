@@ -587,6 +587,8 @@ class Conn:
 
 # Собеседник стенда для исходящих соединений гостя (keepalive).
 PEER, PEER_PORT = "198.51.100.200", 5432
+# WSOS_TCP_UNACKED_S сборки в tools/test-keepalive.sh.
+UNACKED_S = 15
 
 
 class Passive:
@@ -599,6 +601,7 @@ class Passive:
         self.seq = random.randrange(1 << 32)
         self.rcv_nxt = (isn + 1) & 0xFFFFFFFF
         self.alive = True
+        self.deaf = False  # отвечает, но данные не подтверждает
         self.probes = 0
         self.reset = False
         self.send(SYN | ACK, struct.pack("!BBH", 2, 4, 1460))
@@ -621,6 +624,9 @@ class Passive:
         # Проба smoltcp: байт 0 с номером на единицу меньше ожидаемого.
         if len(payload) == 1 and seq == (self.rcv_nxt - 1) & 0xFFFFFFFF:
             self.probes += 1
+            self.send(ACK)
+            return
+        if self.deaf:
             self.send(ACK)
             return
         if payload and seq == self.rcv_nxt:
@@ -691,6 +697,22 @@ def keepalive(lab):
     check(b.probes > 0 and ask("/state?id=b").startswith("open"),
           f"по умолчанию (без setKeepAlive): проба после 60 с простоя, собеседник ответил — открыто",
           f"по умолчанию: проб {b.probes}, состояние {ask('/state?id=b')}")
+    # «b» на связи, но данные программы не подтверждает: каждую секунду
+    # повторяет прежний ACK. Молчащим его не назвать, срок keep-alive не
+    # истекает; рвёт срок данных без подтверждения.
+    b.deaf = True
+    ask("/send?id=b")
+    t0, state = time.monotonic(), None
+    while time.monotonic() - t0 < UNACKED_S * 5:
+        lab.pump(1.0)
+        b.send(ACK)
+        state = ask("/state?id=b")
+        if state and state.startswith("closed"):
+            break
+    gone = time.monotonic() - t0
+    check(bool(state and state.startswith("closed") and "ETIMEDOUT" in state) and gone > UNACKED_S / 2,
+          f"собеседник отвечает, но данные не подтверждает — соединение закрыто через {gone:.0f} с ({state})",
+          f"данные без подтверждения держат соединение: {state} через {gone:.0f} с")
     return failures
 
 

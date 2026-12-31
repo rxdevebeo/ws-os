@@ -1052,6 +1052,7 @@ impl Socket {
         };
         let rx = stcp::SocketBuffer::new(rx);
         let mut socket = stcp::Socket::new(rx, stcp::SocketBuffer::new(Vec::new()));
+        socket.set_unacked_timeout(Some(tcp::UNACKED));
         socket.set_tx_lazy(TX_BUFFER);
         socket.set_tx_start(TX_START, budget.grown_tx());
         socket.set_nagle_enabled(!self.nodelay.load(Ordering::Relaxed));
