@@ -1814,6 +1814,11 @@ async fn settle_up(owner: &fs::DataOwner, waiting: bool) {
 /// Фиксация с данными `shares` заняла `us`: порция — по скорости диска,
 /// время — на счёт тех, чьих данных в ней много.
 fn account(shares: &[(Arc<fs::DataOwner>, u64)], us: u64) {
+    #[cfg(feature = "save-race-test")]
+    {
+        let race = shares.iter().find(|(o, _)| o.is("race")).map_or(0, |(_, n)| *n);
+        log!("volume", "save-race-test: a commit counts {race} pages");
+    }
     let total: u64 = shares.iter().map(|(_, n)| n).sum();
     PACE.lock().committed(total * BLOCK as u64, us, crate::time::uptime_us());
     for (owner, n) in shares {

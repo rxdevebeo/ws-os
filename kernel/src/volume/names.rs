@@ -418,6 +418,11 @@ async fn rounds(st: &State, names: &mut Changes, found: &mut Found) -> Result<()
         let r = found.learn(st, &now, &mut slices).await;
         names.merge(now);
         r?;
+        #[cfg(feature = "save-race-test")]
+        if fs::race_test("pause-names") {
+            log!("volume", "save-race-test: names are read");
+            crate::timer::sleep_ms(3000).await;
+        }
     }
     Ok(())
 }
@@ -672,6 +677,11 @@ pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Writes, Error> 
     }
     let mut gone = Vec::new();
     let erased = st.store.erase(&mut gone);
+    #[cfg(feature = "save-race-test")]
+    let erased = match !gone.is_empty() && fs::race_test("fault-erase") {
+        true => Err(Error::NoMemory),
+        false => erased,
+    };
     // И при ошибке: номер уже свободен, и повтор искал бы по нему файл,
     // которого в хранилище нет.
     for id in gone {

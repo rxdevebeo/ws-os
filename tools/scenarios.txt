@@ -24,6 +24,7 @@ volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
 volume-names  full   data     -          tools/test-volume-names.sh
+save-races    full   data     -          tools/test-save-races.sh
 files         full   data     -          tools/test-files.sh
 files-faults  full   data     -          tools/test-files-faults.sh
 kernel-heap   full   -        -          tools/test-kernel-heap.sh
@@ -85,6 +86,7 @@ swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh
 static        full   partial  -          tools/test-static.sh
 cache         full   partial  -          tools/test-cache.sh
+cache-room    full   partial  -          tools/test-cache-room.sh
 seal          quick  partial  P7         tools/test-seal.sh
 restart-port  quick  partial  P7         tools/test-restart-port.sh
 breach        full   cause    -          tools/test-breach.sh

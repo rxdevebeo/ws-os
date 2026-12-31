@@ -51,7 +51,7 @@ jobs:
           - area: log-wrap
             scenarios: log-wrap
           - area: log-files
-            scenarios: log-files
+            scenarios: log-files,save-races
           - area: tls
             scenarios: tls,h2
             bun: true
@@ -143,7 +143,7 @@ jobs:
             scenarios: gateway
             bun: true
           - area: sites
-            scenarios: cache,domains
+            scenarios: cache,cache-room,domains
             bun: true
             tls: true
           - area: acme
