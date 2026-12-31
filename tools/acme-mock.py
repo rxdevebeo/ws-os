@@ -11,7 +11,8 @@ PORT — HTTPS (сертификат на 10.0.2.2 и 127.0.0.1 от своег�
 OUTDIR/ca.pem); проверка HTTP-01 — GET http://127.0.0.1:HTTP_PORT/... с
 Host: имя. Журнал событий — OUTDIR/events (строки «validated NAME»,
 «issued NAMES», «badnonce», «invalid NAME»). Первый nonce отвергается
-(badNonce), чтобы клиент проверил повтор.
+(badNonce), чтобы клиент проверил повтор. Пока есть файл OUTDIR/expired,
+сертификаты выпускаются уже истёкшими: такой ядро не поставит.
 """
 import base64, datetime, hashlib, http.client, http.server, json, os, ssl, sys, threading, ipaddress
 from cryptography import x509
@@ -237,9 +238,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sans = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
             if sorted(sans) != sorted(o["names"]):
                 raise Problem(400, "badCSR", f"CSR names {sans} are not {o['names']}")
+            days = -1 if os.path.exists(os.path.join(outdir, "expired")) else 90
             builder = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, o["names"][0])]))
                        .issuer_name(ca_name).public_key(key).serial_number(x509.random_serial_number())
-                       .not_valid_before(now - datetime.timedelta(hours=1)).not_valid_after(now + datetime.timedelta(days=90))
+                       .not_valid_before(now - datetime.timedelta(days=2) if days < 0 else now - datetime.timedelta(hours=1))
+                       .not_valid_after(now + datetime.timedelta(days=days))
                        .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in o["names"]]), critical=False)
                        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False))
             leaf = builder.sign(ca_key, hashes.SHA256())

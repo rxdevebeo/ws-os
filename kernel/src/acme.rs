@@ -39,6 +39,8 @@ const MAX_SUBMITS_DAY: usize = 3;
 /// отвергает сертификат, исчерпал бы недельный предел УЦ.
 const SUBMITS_FILE: &str = "acme-submits";
 const REFUSED_FILE: &str = "acme-refused";
+/// Шаг часов меньше этого причиной отказа не был, мкс.
+const CLOCK_MATTERS_US: u64 = 60_000_000;
 /// Прочитан ли счёт прошлых загрузок: до этого не выпускать.
 static LOADED: AtomicBool = AtomicBool::new(false);
 const SIGHUP: u32 = 1;
@@ -332,7 +334,12 @@ pub fn network_changed() {
 
 /// Часы переведены: отказы до этого (сертификат «ещё не действует», TLS до УЦ
 /// не проверяется) — из-за них. Счёт отказов — заново, клиент повторяет сразу.
-pub fn clock_stepped() {
+/// Кроме малого шага: RTC идёт в целых секундах, и такой бывает почти при
+/// каждой загрузке — пауза, сохранённая на томе, кончалась бы с перезагрузкой.
+pub fn clock_stepped(by: i64) {
+    if by.unsigned_abs() < CLOCK_MATTERS_US {
+        return;
+    }
     let had = !core::mem::take(&mut STATE.lock().refused).is_empty();
     if had {
         crate::executor::spawn(save());
