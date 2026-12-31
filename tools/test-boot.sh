@@ -12,7 +12,7 @@
 #   7. куча ядра из обработчика прерывания — предупреждение в отладочной сборке;
 #   8. куча растёт до предела и отдаёт пустые куски (memory::heap_grow), а полная
 #      возвращает себе свободные блоки из списков классов (memory::reclaim);
-#   9. машина без экрана (UEFI): загрузчик пишет журнал в COM1, ядро загружается.
+#   9. машина без экрана (UEFI и BIOS): загрузчик пишет журнал в COM1, ядро загружается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -55,18 +55,22 @@ for what in "kernel base" "physical memory mapped at" "MMIO window at"; do
     fi
 done
 echo "ok   kaslr"
-# Машина без экрана: журнал загрузчика UEFI — в COM1 (vendor/bootloader/uefi).
-if [[ ${FIRMWARE:-uefi} == uefi ]]; then
-    code=0
-    IMG=out/test-boot.img timeout "$TIMEOUT" tools/qemu.sh -vga none </dev/null >out/test-headless.log 2>&1 || code=$?
-    for pattern in "No framebuffer" "UEFI bootloader started" "stage 1 complete"; do
-        if [[ $code -ne $QEMU_SUCCESS ]] || ! grep -aq -- "$pattern" out/test-headless.log; then
-            echo "FAIL headless: код выхода QEMU $code, нужна строка «$pattern», лог: out/test-headless.log"
+# Машина без экрана: журнал загрузчика — в COM1 (vendor/bootloader). У BIOS без
+# видеокарты нет и режимов VESA (аудит 2026-12-24, GB-5).
+headless() { # прошивка, образ, строка загрузчика
+    local code=0 log=out/test-headless-$1.log pattern
+    FIRMWARE=$1 IMG=$2 timeout "$TIMEOUT" tools/qemu.sh -vga none </dev/null >"$log" 2>&1 || code=$?
+    for pattern in "No framebuffer" "$3" "stage 1 complete"; do
+        if [[ $code -ne $QEMU_SUCCESS ]] || ! grep -aq -- "$pattern" "$log"; then
+            echo "FAIL headless-$1: код выхода QEMU $code, нужна строка «$pattern», лог: $log"
             exit 1
         fi
     done
-    echo "ok   headless"
-fi
+    echo "ok   headless-$1"
+}
+[[ ${FIRMWARE:-uefi} != uefi ]] || headless uefi out/test-boot.img "UEFI bootloader started"
+FIRMWARE=bios run boot-bios qemu-exit "stage 1 complete"
+headless bios out/test-boot-bios.img "BIOS boot"
 # Ядро платформы (PLATFORM=, kernel/Cargo.toml): только её драйверы.
 PLATFORM=hetzner run platform-hetzner qemu-exit \
     "drivers: built: virtio-net, virtio-disk, fbcon" "stage 1 complete"

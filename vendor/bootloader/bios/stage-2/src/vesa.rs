@@ -56,14 +56,17 @@ impl<'a> VesaInfo<'a> {
         &mut self,
         max_width: u16,
         max_height: u16,
-    ) -> Result<Option<VesaModeInfo>, u16> {
+    ) -> Option<VesaModeInfo> {
         let mut best: Option<VesaModeInfo> = None;
         for i in 0.. {
             let mode = match self.get_mode(i) {
                 Some(mode) => mode,
                 None => break,
             };
-            let mode_info = VesaModeInfo::query(mode, self.rest_of_buffer).unwrap();
+            // WSOS: a listed mode that the card does not describe is skipped.
+            let Ok(mode_info) = VesaModeInfo::query(mode, self.rest_of_buffer) else {
+                continue;
+            };
 
             if mode_info.attributes & 0x90 != 0x90 {
                 // not a graphics mode with linear frame buffer support
@@ -96,7 +99,7 @@ impl<'a> VesaInfo<'a> {
                 best = Some(mode_info);
             }
         }
-        Ok(best)
+        best
     }
 
     fn get_mode(&self, index: usize) -> Option<u16> {

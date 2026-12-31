@@ -169,9 +169,9 @@ extern "C" fn main(info: &mut BiosInfo) -> ! {
     log::info!("BIOS boot");
 
     let system_info = SystemInfo {
-        framebuffer: Some(RawFrameBufferInfo {
+        framebuffer: framebuffer_info.map(|framebuffer| RawFrameBufferInfo {
             addr: PhysAddr::new(info.framebuffer.region.start),
-            info: framebuffer_info,
+            info: framebuffer,
         }),
         rsdp_addr: detect_rsdp(),
         ramdisk_addr: match info.ramdisk.len {
@@ -189,7 +189,12 @@ fn init_logger(
     log_level: LevelFilter,
     frame_buffer_logger_status: bool,
     serial_logger_status: bool,
-) -> FrameBufferInfo {
+) -> Option<FrameBufferInfo> {
+    // WSOS: no screen, the log goes to COM1 only.
+    if info.region.len == 0 {
+        bootloader_x86_64_common::init_serial_logger(log_level, serial_logger_status);
+        return None;
+    }
     let framebuffer_info = FrameBufferInfo {
         byte_len: info.region.len.try_into().unwrap(),
         width: info.width.into(),
@@ -226,7 +231,7 @@ fn init_logger(
         serial_logger_status,
     );
 
-    framebuffer_info
+    Some(framebuffer_info)
 }
 
 /// Creates page table abstraction types for both the bootloader and kernel page tables.

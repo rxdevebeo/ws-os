@@ -70,7 +70,8 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 
 ## Hardware
 
-- x86-64, BIOS or UEFI; a TPM 2.0 is optional.
+- x86-64, BIOS or UEFI; a TPM 2.0 is optional. Firmware that switches on
+  5-level paging (57-bit addresses) is refused with a message.
 - Disks: virtio, NVMe, SATA (AHCI), SCSI of clouds. NVMe disks must be
   [named in the image](INSTALL.md#nvme-disks).
 - Azure (`Standard_B2ts_v2` with Intel and `Standard_D2as_v5` with AMD) hides IBRS and

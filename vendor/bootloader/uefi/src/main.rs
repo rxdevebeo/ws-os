@@ -54,6 +54,9 @@ const RAMDISK_FILE: BootFile = BootFile {
     tftp: cstr8!("ramdisk"),
 };
 
+/// WSOS: 57-bit addresses, five levels of page tables.
+const CR4_LA57: u64 = 1 << 12;
+
 #[entry]
 fn main() -> Status {
     let mut boot_mode = BootMode::Disk;
@@ -117,6 +120,16 @@ fn main() -> Status {
     }
 
     log::info!("UEFI bootloader started");
+
+    // WSOS: the loader and the kernel build four levels of page tables. Loaded
+    // into CR3 with five switched on, they would end in a triple fault.
+    let cr4: u64;
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack)) };
+    if cr4 & CR4_LA57 != 0 {
+        log::error!("The firmware uses 5-level paging, which is not supported: switch it off");
+        boot::stall(core::time::Duration::from_secs(5));
+        return Status::UNSUPPORTED;
+    }
 
     if let Some(framebuffer) = framebuffer {
         log::info!("Using framebuffer at {:#x}", framebuffer.addr);

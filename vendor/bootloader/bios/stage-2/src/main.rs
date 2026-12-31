@@ -7,7 +7,7 @@ use crate::{
         copy_to_protected_mode, enter_protected_mode_and_jump_to_stage_3, enter_unreal_mode,
     },
 };
-use bootloader_x86_64_bios_common::{BiosFramebufferInfo, BiosInfo, Region, hlt};
+use bootloader_x86_64_bios_common::{BiosFramebufferInfo, BiosInfo, PixelFormat, Region, hlt};
 use byteorder::{ByteOrder, LittleEndian};
 use core::{fmt::Write as _, slice};
 use disk::AlignedArrayBuffer;
@@ -132,19 +132,23 @@ fn start(disk_number: u16, partition_table_start: *const u8) -> ! {
     let max_width = 1280;
     let max_height = 720;
 
-    let mut vesa_info = vesa::VesaInfo::query(disk_buffer).unwrap();
-    let vesa_mode = vesa_info
-        .get_best_mode(max_width, max_height)
-        .unwrap()
-        .expect("no suitable VESA mode found");
-    writeln!(
-        screen::Writer,
-        "VESA MODE: {}x{}",
-        vesa_mode.width,
-        vesa_mode.height
-    )
+    // WSOS: a machine without a video card, or without a mode the later stages can
+    // draw in, boots without a screen: the log goes to COM1.
+    let vesa_mode = vesa::VesaInfo::query(disk_buffer)
+        .ok()
+        .and_then(|mut info| info.get_best_mode(max_width, max_height))
+        .filter(|mode| !mode.pixel_format.is_unknown());
+    match &vesa_mode {
+        Some(mode) => writeln!(
+            screen::Writer,
+            "VESA MODE: {}x{}",
+            mode.width,
+            mode.height
+        ),
+        None => writeln!(screen::Writer, "no suitable VESA mode found"),
+    }
     .unwrap();
-    vesa_mode.enable().unwrap();
+    let vesa_mode = vesa_mode.filter(|mode| mode.enable().is_ok());
 
     let mut info = BiosInfo {
         stage_4: Region {
@@ -166,16 +170,27 @@ fn start(disk_number: u16, partition_table_start: *const u8) -> ! {
         last_used_addr: config_file_start as u64 + config_file_len - 1,
         memory_map_addr: memory_map.as_mut_ptr() as u32,
         memory_map_len: memory_map.len().try_into().unwrap(),
-        framebuffer: BiosFramebufferInfo {
-            region: Region {
-                start: vesa_mode.framebuffer_start.into(),
-                len: u64::from(vesa_mode.height) * u64::from(vesa_mode.bytes_per_scanline),
+        framebuffer: match vesa_mode {
+            Some(mode) => BiosFramebufferInfo {
+                region: Region {
+                    start: mode.framebuffer_start.into(),
+                    len: u64::from(mode.height) * u64::from(mode.bytes_per_scanline),
+                },
+                width: mode.width,
+                height: mode.height,
+                bytes_per_pixel: mode.bytes_per_pixel,
+                stride: mode.bytes_per_scanline / u16::from(mode.bytes_per_pixel),
+                pixel_format: mode.pixel_format,
             },
-            width: vesa_mode.width,
-            height: vesa_mode.height,
-            bytes_per_pixel: vesa_mode.bytes_per_pixel,
-            stride: vesa_mode.bytes_per_scanline / u16::from(vesa_mode.bytes_per_pixel),
-            pixel_format: vesa_mode.pixel_format,
+            // WSOS: an empty region means that there is no screen.
+            None => BiosFramebufferInfo {
+                region: Region { start: 0, len: 0 },
+                width: 0,
+                height: 0,
+                bytes_per_pixel: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Rgb,
+            },
         },
     };
 
