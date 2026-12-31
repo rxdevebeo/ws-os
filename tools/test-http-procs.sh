@@ -8,11 +8,20 @@
 #     только то, что он уже вёл, и ни одно не висит;
 #   - живой полон, и соединение ждёт у остановленного: место у живого
 #     освободилось — ответ сразу, а не после перезапуска.
+# Кэш ответов у каждого процесса свой: сброс — от программы и с консоли —
+# выполняют все, кто работает, а упавшего команда не ждёт.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip http-procs: нет $BUN"; exit 0; }
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+keys=out/test-http-procs-ssh
+rm -rf "$keys"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=400 SMP=${SMP:-2} WSOS_HTTP_PROCS=2
 APP_PORT=3000 WSOS_INIT="/bin/bun /app/load.js" start_server http-procs
@@ -22,6 +31,46 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 [[ $(metric gw_http_starts) == 2 ]] || fail "процессов HTTP запущено: $(metric gw_http_starts), а не 2"
+console() {
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
+# cached ШАГ — запрос к одному адресу через оба процесса (соединения достаются
+# им по очереди); ШАГ: fill — положить в оба, purge — сбросить из программы,
+# fresh — у обоих ответ новый.
+cached() {
+    python3 -I - "$app_port" "$1" "$log.cached" <<'PY'
+import http.client, sys
+port, step, seen = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+conns = [http.client.HTTPConnection("127.0.0.1", port, timeout=20) for _ in range(2)]
+def get(c, path):
+    c.request("GET", path)
+    r = c.getresponse()
+    return r.read().decode(), r.getheader("x-cache")
+for c in conns:
+    c.connect()
+    assert get(c, "/")[0], "соединение не досталось процессу"
+path = "/cached?ttl=600&k=procs"
+if step == "purge":
+    assert get(conns[0], "/purge?path=/cached*")[0] == "purged\n", "сброс из программы"
+answers = [get(c, path) for c in conns]
+again = [get(c, path) for c in conns]
+assert [a[0] for a in again] == [a[0] for a in answers] and all(a[1] == "hit" for a in again), f"не из кэша: {again}"
+assert answers[0][0] != answers[1][0], f"оба соединения у одного процесса: {answers}"
+now = {a[0] for a in answers}
+if step != "fill":
+    old = set(open(seen).read().split("|"))
+    assert not now & old, f"{step}: процесс отдал сброшенный ответ: было {old}, стало {now}"
+open(seen, "w").write("|".join(now))
+PY
+}
+cached fill || fail "кэш у каждого процесса"
+cached purge || fail "сброс кэша из программы"
+out=$(console purge '/cached*')
+[[ $out == "purged 2" ]] || fail "сброс с консоли: $out, а не из двух кэшей"
+cached fresh || fail "сброс кэша с консоли"
+entries=$(metric gw_cache_entries)
+((entries >= 2)) || fail "записей в двух кэшах: $entries"
 python3 -I - "$app_port" "$url/metrics" <<'PY' || fail "смерть одного процесса из двух"
 import socket, sys, threading, time, urllib.request
 port, metrics = int(sys.argv[1]), sys.argv[2]
@@ -90,6 +139,11 @@ for n in range(9):
     assert get(victim, "/") == 200
 print(f"оборвано вместе с процессом: {dead_total}")
 PY
+# Один процесс упал и ждёт запуска: сброс его не ждёт.
+cached fill || fail "кэш после падений"
+curl --silent --max-time 10 "http://127.0.0.1:$app_port/test/kill-http" >/dev/null || true
+out=$(console purge '/cached*')
+[[ $out == "purged 1" ]] || fail "сброс при одном живом процессе: $out"
 moved=$(grep -ao 'given to others: [0-9]*' "$log" | awk '{n += $NF} END {print n + 0}')
 ((moved > 0)) || fail "ни одно непринятое соединение не перешло живому процессу"
 curl --silent --fail --max-time 10 "http://127.0.0.1:$app_port/" >/dev/null || fail "ответ в конце"
@@ -161,3 +215,5 @@ assert starts() == before, "процесс перезапущен раньше �
 print(f"живой вёл {len(living) + 1}, ждавшее получило ответ через {took:.2f} с")
 PY
 echo "ok   http-procs: падений 9, перешло живому: $moved"
+
+rm -rf "$keys"

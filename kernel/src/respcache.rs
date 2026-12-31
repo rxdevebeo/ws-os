@@ -1,6 +1,8 @@
 //! Кэш ответов глазами ядра. Ответы хранит и отдаёт процесс HTTP
 //! (`httpd/src/cache.rs`); здесь — его бюджет, команды сброса от программ и
-//! консоли и последнее состояние, которое он сообщил.
+//! консоли и последнее состояние, которое он сообщил. Процессов бывает
+//! несколько (`gateway::ring3::PROCS`), у каждого свой кэш: команду выполняют
+//! все, кто работает, состояние — сумма.
 //!
 //! Инвалидация — событием от приложения: запись в `/sys/wsos/cache`
 //! (`purge /путь`, `prefix /начало`, `all`; со словом `soft` впереди — прежний
@@ -10,6 +12,7 @@
 //! управляющий процесс, он и консоль — чьи угодно; файл недоступен снаружи
 //! машины.
 
+use crate::gateway::ring3::PROCS;
 use crate::sync::IrqMutex;
 use crate::{config, metrics, time};
 use alloc::collections::VecDeque;
@@ -33,6 +36,8 @@ struct Command {
     owner: Option<u16>,
     soft: bool,
     what: What,
+    /// Процессы, которые её ещё не взяли: бит — место процесса.
+    left: u8,
 }
 
 enum What {
@@ -41,20 +46,32 @@ enum What {
     Prefix(String),
 }
 
-static COMMANDS: IrqMutex<VecDeque<Command>> =
-    IrqMutex::new("response cache commands", VecDeque::new());
+static COMMANDS: IrqMutex<Commands> = IrqMutex::new(
+    "response cache commands",
+    Commands {
+        list: VecDeque::new(),
+        running: 0,
+    },
+);
+
+struct Commands {
+    list: VecDeque<Command>,
+    /// Работающие процессы: команда — им. У остальных кэша нет.
+    running: u8,
+}
+
 /// Последняя отданная команда.
 static TICKET: AtomicU32 = AtomicU32::new(0);
 /// Команды, итога которых ждут. Порядок замков: [`COMMANDS`], затем этот.
 static WAITED: IrqMutex<Vec<Waited>> = IrqMutex::new("response cache purged", Vec::new());
 
-/// Команды одной записи: номера подряд, сколько ответов сброшено и все ли
-/// выполнены.
+/// Команды одной записи: номера подряд, сколько ответов сброшено и какие
+/// процессы ещё не выполнили все.
 struct Waited {
     first: u32,
     last: u32,
     purged: usize,
-    done: bool,
+    left: u8,
 }
 
 /// Ждущий ушёл (дождался, срок, обрыв сеанса) — запись снимается.
@@ -65,20 +82,23 @@ impl Drop for Waiting {
         WAITED.lock().retain(|w| w.last != self.0);
     }
 }
-/// Состояние и доли программ: порт, записи, страницы.
-static STATE: IrqMutex<(CacheState, Vec<[u32; 3]>)> = IrqMutex::new(
+/// Состояние кэша каждого процесса и доли программ в нём: порт, записи,
+/// страницы.
+static STATE: IrqMutex<[(CacheState, Vec<[u32; 3]>); PROCS]> = IrqMutex::new(
     "response cache state",
-    (
-        CacheState {
-            entries: 0,
-            pages: 0,
-            in_use: 0,
-            share: 0,
-            purged: 0,
-            evicted: 0,
-        },
-        Vec::new(),
-    ),
+    [const {
+        (
+            CacheState {
+                entries: 0,
+                pages: 0,
+                in_use: 0,
+                share: 0,
+                purged: 0,
+                evicted: 0,
+            },
+            Vec::new(),
+        )
+    }; PROCS],
 );
 
 /// Включает кэш с бюджетом `mib` (0 — выключен). Один раз за загрузку: подмена
@@ -93,7 +113,7 @@ pub fn init(mib: u32) {
     }
     let pages = mib * (1024 * 1024 / PAGE as u32);
     PAGES.store(pages, Ordering::Relaxed);
-    metrics::GW_CACHE_BUDGET.set(pages.into());
+    metrics::GW_CACHE_BUDGET.set(u64::from(pages) * PROCS as u64);
     log!(
         "gateway",
         "response cache: {mib} MiB ({pages} frames), objects up to {} KiB",
@@ -102,7 +122,7 @@ pub fn init(mib: u32) {
     crate::gateway::ring3::settings_changed();
 }
 
-/// Бюджет, байт.
+/// Бюджет каждого процесса, байт.
 pub fn budget() -> u64 {
     u64::from(PAGES.load(Ordering::Relaxed)) * PAGE as u64
 }
@@ -146,6 +166,7 @@ fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
             owner,
             soft,
             what,
+            left: 0,
         });
     }
     Ok(out)
@@ -194,13 +215,14 @@ fn enqueue(text: &str, owner: Option<u16>, wait: bool) -> Result<Option<Waiting>
     }
     let waiting = {
         let mut queue = COMMANDS.lock();
-        let own = queue.iter().filter(|c| c.owner == owner).count();
+        let running = queue.running;
+        let own = queue.list.iter().filter(|c| c.owner == owner).count();
         let full = match owner {
             Some(_) => {
                 own + parsed.len() > QUEUE_PER_OWNER
-                    || queue.len() + parsed.len() > QUEUE - QUEUE_RESERVE
+                    || queue.list.len() + parsed.len() > QUEUE - QUEUE_RESERVE
             }
-            None => queue.len() + parsed.len() > QUEUE,
+            None => queue.list.len() + parsed.len() > QUEUE,
         };
         if full {
             return Err("too many purges in progress");
@@ -208,7 +230,11 @@ fn enqueue(text: &str, owner: Option<u16>, wait: bool) -> Result<Option<Waiting>
         let first = TICKET.load(Ordering::Relaxed).wrapping_add(1);
         for mut c in parsed {
             c.ticket = TICKET.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            queue.push_back(c);
+            c.left = running;
+            // Некому выполнять — и сбрасывать нечего.
+            if running != 0 {
+                queue.list.push_back(c);
+            }
         }
         let last = TICKET.load(Ordering::Relaxed);
         // До того, как команду увидит процесс HTTP: он мог бы ответить раньше.
@@ -217,7 +243,7 @@ fn enqueue(text: &str, owner: Option<u16>, wait: bool) -> Result<Option<Waiting>
                 first,
                 last,
                 purged: 0,
-                done: false,
+                left: running,
             });
             Waiting(last)
         })
@@ -235,13 +261,17 @@ pub fn forget_owner(owner: u16) {
     }
     {
         let mut queue = COMMANDS.lock();
-        queue.retain(|c| c.owner != Some(owner));
-        queue.push_back(Command {
-            ticket: TICKET.fetch_add(1, Ordering::Relaxed) + 1,
-            owner: Some(owner),
-            soft: false,
-            what: What::All,
-        });
+        let running = queue.running;
+        queue.list.retain(|c| c.owner != Some(owner));
+        if running != 0 {
+            queue.list.push_back(Command {
+                ticket: TICKET.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+                owner: Some(owner),
+                soft: false,
+                what: What::All,
+                left: running,
+            });
+        }
     }
     crate::gateway::ring3::purge();
 }
@@ -257,7 +287,7 @@ pub async fn purge(text: &str) -> Result<usize, &'static str> {
         let done = WAITED
             .lock()
             .iter()
-            .find(|w| w.last == waiting.0 && w.done)
+            .find(|w| w.last == waiting.0 && w.left == 0)
             .map(|w| w.purged);
         if let Some(n) = done {
             return Ok(n);
@@ -267,11 +297,16 @@ pub async fn purge(text: &str) -> Result<usize, &'static str> {
     Err("the HTTP process does not answer")
 }
 
-/// Следующая команда — процессу HTTP.
-pub fn next_command(out: &mut Put<'_>) -> bool {
-    let Some(c) = COMMANDS.lock().pop_front() else {
+/// Следующая команда — процессу HTTP места `slot`. Снимается с очереди, когда
+/// её взяли все.
+pub fn next_command(slot: usize, out: &mut Put<'_>) -> bool {
+    let mut queue = COMMANDS.lock();
+    let Some(at) = queue.list.iter().position(|c| c.left & (1 << slot) != 0) else {
         return false;
     };
+    let c = &mut queue.list[at];
+    c.left &= !(1 << slot);
+    let taken = c.left == 0;
     let path = match &c.what {
         What::All => "",
         What::Path(p) | What::Prefix(p) => p,
@@ -285,24 +320,30 @@ pub fn next_command(out: &mut Put<'_>) -> bool {
         path: path.as_bytes(),
     }
     .put(out);
+    let gone = taken.then(|| queue.list.remove(at));
+    // Память команды освобождается вне замка.
+    drop(queue);
+    drop(gone);
     true
 }
 
-/// Процесс HTTP выполнил команду `ticket`. Выполняет он их по порядку, и
-/// команда позже последней ждущего значит, что его прежние тоже позади — их
-/// взял процесс, который упал вместе с кэшем.
-pub fn purged(ticket: u32, n: u64) {
+/// Процесс HTTP места `slot` выполнил команду `ticket`. Выполняет он их по
+/// порядку: команда позже последней ждущего значит, что его прежние позади.
+pub fn purged(slot: usize, ticket: u32, n: u64) {
     let reached = |own: u32| ticket.wrapping_sub(own) as i32 >= 0;
-    for w in WAITED.lock().iter_mut().filter(|w| reached(w.first) && !w.done) {
+    let bit = 1 << slot;
+    for w in WAITED.lock().iter_mut().filter(|w| reached(w.first) && w.left & bit != 0) {
         if !reached(w.last) || ticket == w.last {
             w.purged = w.purged.saturating_add(n as usize);
         }
-        w.done = reached(w.last);
+        if reached(w.last) {
+            w.left &= !bit;
+        }
     }
 }
 
-/// Новое состояние кэша от процесса HTTP.
-pub fn report(buf: &[u8]) -> Option<()> {
+/// Новое состояние кэша от процесса HTTP места `slot`.
+pub fn report(slot: usize, buf: &[u8]) -> Option<()> {
     let g = &mut Get(buf);
     let state = CacheState::get(g)?;
     // Программ с портом в манифесте немного: лишнее — не от нашего процесса.
@@ -310,19 +351,43 @@ pub fn report(buf: &[u8]) -> Option<()> {
     while let (Some(port), Some(entries), Some(pages)) = (g.u32(), g.u32(), g.u32()) {
         owners.push([port, entries, pages]);
     }
-    metrics::GW_CACHE_ENTRIES.set(state.entries.into());
-    metrics::GW_CACHE_FRAMES.set(state.in_use.into());
     metrics::GW_CACHE_PURGED.add(state.purged.into());
     metrics::GW_CACHE_EVICTED.add(state.evicted.into());
-    *STATE.lock() = (state, owners);
+    set_state(slot, (state, owners));
     Some(())
 }
 
-/// Процесс HTTP запускается заново: его кэш пуст.
-pub fn forget() {
-    *STATE.lock() = Default::default();
-    metrics::GW_CACHE_ENTRIES.set(0);
-    metrics::GW_CACHE_FRAMES.set(0);
+fn set_state(slot: usize, new: (CacheState, Vec<[u32; 3]>)) {
+    let mut all = STATE.lock();
+    let old = core::mem::replace(&mut all[slot], new);
+    let sum = |f: fn(&CacheState) -> u32| all.iter().map(|s| u64::from(f(&s.0))).sum();
+    metrics::GW_CACHE_ENTRIES.set(sum(|s| s.entries));
+    metrics::GW_CACHE_FRAMES.set(sum(|s| s.in_use));
+    drop(all);
+    drop(old);
+}
+
+/// Процесс HTTP места `slot` сейчас запустится: команды — и ему. До запуска, а
+/// не после: он мог бы успеть сохранить ответ, о сбросе которого не узнает.
+pub fn started(slot: usize) {
+    COMMANDS.lock().running |= 1 << slot;
+}
+
+/// Процесса HTTP места `slot` нет, и его кэша тоже: команд от него не ждут.
+pub fn stopped(slot: usize) {
+    let bit = 1 << slot;
+    {
+        let mut queue = COMMANDS.lock();
+        queue.running &= !bit;
+        queue.list.retain_mut(|c| {
+            c.left &= !bit;
+            c.left != 0
+        });
+        for w in WAITED.lock().iter_mut() {
+            w.left &= !bit;
+        }
+    }
+    set_state(slot, Default::default());
 }
 
 /// `/sys/wsos/cache` программе с портом `owner`: только своё.
@@ -331,24 +396,23 @@ pub fn own_text(owner: u16) -> String {
         return String::from("off\n");
     }
     let all = STATE.lock();
-    let own = all.1.iter().find(|o| o[0] == u32::from(owner));
-    let [_, entries, pages] = own.copied().unwrap_or_default();
-    alloc::format!(
-        "entries {entries}\nframes {pages}\nshare {}\n",
-        all.0.share
-    )
+    let own = all.iter().flat_map(|s| &s.1).filter(|o| o[0] == u32::from(owner));
+    let (entries, pages) = own.fold((0, 0), |(e, p), o| (e + u64::from(o[1]), p + u64::from(o[2])));
+    let share: u64 = all.iter().map(|s| u64::from(s.0.share)).sum();
+    alloc::format!("entries {entries}\nframes {pages}\nshare {share}\n")
 }
 
 /// Состояние для `/sys/wsos/cache` и консоли.
 pub fn text() -> String {
     use core::fmt::Write as _;
     let mut s = String::new();
-    let budget = PAGES.load(Ordering::Relaxed);
+    let budget = u64::from(PAGES.load(Ordering::Relaxed)) * PROCS as u64;
     if budget == 0 {
         return String::from("off\n");
     }
-    let state = STATE.lock().0;
-    let (entries, frames) = (state.entries, state.pages);
+    let (entries, frames) = STATE.lock().iter().fold((0, 0), |(e, p), s| {
+        (e + u64::from(s.0.entries), p + u64::from(s.0.pages))
+    });
     let hits = metrics::GW_CACHE_HITS.get();
     let stale = metrics::GW_CACHE_STALE.get();
     let misses = metrics::GW_CACHE_MISSES.get()

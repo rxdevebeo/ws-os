@@ -72,7 +72,7 @@ pub struct Slot {
 }
 
 /// Процессов HTTP. `WSOS_HTTP_PROCS=N` при сборке — `N`.
-const PROCS: usize = match option_env!("WSOS_HTTP_PROCS") {
+pub const PROCS: usize = match option_env!("WSOS_HTTP_PROCS") {
     Some(n) => crate::smp::parse_u64(n) as usize,
     None => 1,
 };
@@ -756,7 +756,7 @@ async fn supervise_one(i: usize) {
     let slot = &SLOTS[i];
     let mut pause_ms = 0;
     loop {
-        crate::respcache::forget();
+        crate::respcache::started(i);
         let started = time::uptime_us();
         match crate::user::spawn_http(i) {
             Ok(proc) => {
@@ -786,6 +786,7 @@ async fn supervise_one(i: usize) {
             }
             Err(e) => log!("gateway", "HTTP process does not start: {e:?}"),
         }
+        crate::respcache::stopped(i);
         if time::uptime_us() - started > 60_000_000 {
             pause_ms = 0;
         }
@@ -961,16 +962,16 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         }
         Op::Local => return (local(proc, a as u16), 0),
         Op::Cache => {
-            let known = crate::respcache::report(buf).is_some();
+            let known = crate::respcache::report(proc.http_slot(), buf).is_some();
             return (if known { 0 } else { -EINVAL }, 0);
         }
         Op::Purge => {
             let mut p = Put::new(buf);
-            let more = crate::respcache::next_command(&mut p);
+            let more = crate::respcache::next_command(proc.http_slot(), &mut p);
             return (more.into(), p.len());
         }
         Op::Purged => {
-            crate::respcache::purged(fd as u32, a);
+            crate::respcache::purged(proc.http_slot(), fd as u32, a);
             return (0, 0);
         }
         _ => {}
