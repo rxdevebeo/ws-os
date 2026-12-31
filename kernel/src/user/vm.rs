@@ -1067,16 +1067,22 @@ impl AddressSpace {
     }
 
     /// Отображает страницу: `entry` — кадр и флаги. `extra` — сколько кадров
-    /// вызывающий уже взял сверх учтённых; таблицы входят в предел памяти.
+    /// вызывающий уже взял сверх учтённых; таблицы входят в предел памяти и в долю.
     fn map(&mut self, va: u64, entry: u64, extra: u64) -> Result<(), VmError> {
         let mut left = match self.page_limit {
             0 => u64::MAX,
             limit => limit.saturating_sub(self.pages + extra),
         };
         let mut taken = 0;
+        let mut unfair = false;
         let service = self.service;
         let mapped = self.tables().map(&mut Physical, va, entry, || {
             if left == 0 {
+                return None;
+            }
+            // Страница общего файла доли не занимает, а таблицы под неё — да.
+            if self.over_share() {
+                unfair = true;
                 return None;
             }
             let frame = zeroed_frame(service)?;
@@ -1094,7 +1100,9 @@ impl AddressSpace {
                 Ok(())
             }
             Err(MapError::NoMemory) => {
-                if left == 0 {
+                if unfair {
+                    crate::metrics::USER_MEMORY_UNFAIR.inc();
+                } else if left == 0 {
                     crate::metrics::USER_MEMORY_DENIED.inc();
                 }
                 Err(VmError::NoMemory)
