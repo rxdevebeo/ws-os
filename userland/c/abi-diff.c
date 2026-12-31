@@ -142,6 +142,7 @@ static void epoll_sequence(void) {
     fds[7] = eventfd(2, EFD_NONBLOCK | EFD_SEMAPHORE);
     fds[8] = epoll_create1(0);
     fds[9] = -1;
+    int event9 = 0; // на месте 9 — копия eventfd
     char text[200];
     static char data[4096];
     int edge[FDS] = {0};
@@ -180,6 +181,9 @@ static void epoll_sequence(void) {
                 uint64_t v = below(8) ? below(5) : UINT64_MAX - below(3);
                 line("eventfd fd%d += %lld = %s", k, (long long)v, err(write(fd, &v, 8)));
             } else {
+                // Больше 8 байт в eventfd: старые ядра Linux пишут первые 8,
+                // новые отвечают EINVAL — сравнивать не с чем.
+                if (k == 9 && event9 && n > 8) n = 8;
                 line("write fd%d %zu = %s", k, n, err(write(fd, data, n)));
             }
             break;
@@ -207,6 +211,7 @@ static void epoll_sequence(void) {
         case 11:
             if (below(3) == 0 && fds[9] < 0 && k < 8) {
                 fds[9] = dup(fd);
+                event9 = k == 6 || k == 7;
                 line("dup fd%d to fd9 = %s", k, fds[9] < 0 ? err(-1) : "ok");
             } else if (below(3) == 0 && (k == 4 || k == 5)) {
                 int how = below(3);
