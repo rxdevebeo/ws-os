@@ -23,6 +23,10 @@ if len(sys.argv) > 5:
     addr["wsosb"] = sys.argv[5]
 # (имя, TLS, путь, вид, параметры[, по IPv6])
 H1, H2 = ["--h1"], []
+# Окна приёма Chrome: 6 МиБ на поток и 15 МиБ на соединение (у h2load — по
+# степени двойки: 2^22 и 2^24). С окном h2load по умолчанию (1 ГиБ) сервер
+# не ждал бы клиента никогда.
+H2_WINDOW = ["-w22", "-W24"]
 # Тело загрузки; приложение (POST /echo) читает его целиком и считает SHA-256.
 UPLOAD = "/tmp/up.bin"
 SCEN = [
@@ -40,6 +44,11 @@ SCEN = [
     ("статика 1 МиБ, HTTPS, c4", True, "/asset/1024", "h2load", H1 + ["-t2", "-c4"]),
     ("статика 1 МиБ, HTTP, c4", False, "/asset/1024", "h2load", H1 + ["-t2", "-c4"]),
     ("статика 1 МиБ, HTTP, c1", False, "/asset/1024", "h2load", H1 + ["-t1", "-c1"]),
+    # Браузеры: HTTP/2, несколько потоков в соединении.
+    ("статика 1 КиБ, HTTPS HTTP/2, c8 m4", True, "/asset/1", "h2load", H2 + ["-t2", "-c8", "-m4"]),
+    ("статика 64 КиБ, HTTPS HTTP/2, c8 m4", True, "/asset/64", "h2load", H2 + ["-t2", "-c8", "-m4", *H2_WINDOW]),
+    ("статика 512 КиБ, HTTPS HTTP/2, c4 m1", True, "/asset/512", "h2load", H2 + ["-t2", "-c4", "-m1", *H2_WINDOW]),
+    ("загрузка 1 МиБ, HTTPS HTTP/2, c4 m1", True, "/echo", "h2load", H2 + ["-t2", "-c4", "-m1", f"-d{UPLOAD}"]),
     ("задержка при 10 000/с, прокси, HTTPS, c16", True, "/", "latency", H1 + ["-t2", "-c16", "--rps=625"]),
     ("IPv6: прокси в Bun, HTTPS HTTP/1.1, c16", True, "/", "h2load", H1 + ["-t2", "-c16"], True),
     ("IPv6: прокси в Bun, HTTP, c16", False, "/", "h2load", H1 + ["-t2", "-c16"], True),

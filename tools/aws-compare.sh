@@ -176,8 +176,16 @@ proxy_pass = "app"
 proxy_cache = true
 EOF
     # Каталог сборки у второго дерева свой: cargo различает деревья по времени
-    # файлов, а не по пути, и собрал бы ядро с библиотеками первого.
-    (cd "${4:-.}" && { [[ -z ${4:-} ]] || export WSOS_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target-b"; } &&
+    # файлов, а не по пути, и собрал бы ядро с библиотеками первого. Слой с
+    # терминатором TLS — тоже свой: иначе у обеих машин он был бы из первого.
+    (cd "${4:-.}" && if [[ -n ${4:-} ]]; then
+        export WSOS_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target-b"
+        unset WSOS_TLS_TARGET_DIR
+        tls_b=$(tools/tls-rs.sh)
+        rootfs_abs=$abs/$name.rootfs
+        cp -a "$abs/rootfs" "$rootfs_abs"
+        for f in tls acme out; do cp "$(dirname "$tls_b")/wsos-$f" "$rootfs_abs/bin/wsos-$f"; done
+    fi &&
         WSOS_SSH_DIR=$abs/keys WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=0 WSOS_TRUST_NET=172.31.0.0/16,$prefix \
         WSOS_GATEWAY_UPSTREAM_IDLE=$3 PROFILE=release FIRMWARE=uefi OUT="$abs/$name.img" ROOTFS="$rootfs_abs" \
         MANIFEST="$abs/$name.toml" SECRETS="$abs/config" tools/build.sh >/dev/null)
