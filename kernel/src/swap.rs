@@ -487,14 +487,11 @@ pub async fn apply_held(
     // Выбор остаётся и после неудачи: следующая попытка о нём не спросит.
     let choice = match accepted {
         Ok(text) => text,
-        Err(mut e) => {
+        // Выпуск исправен, не хватает выбора: он остаётся записанным, иначе
+        // повторить команду с --config, как советует отказ, было бы не с чем.
+        Err(e) => {
             crate::fs::remove_generation(generation).await;
             staged.free();
-            crate::release::staged_failed().await;
-            let note = crate::release::cancel_note();
-            if !note.is_empty() {
-                e.text = alloc::format!("{}\n{note}", e.text);
-            }
             return Err(e);
         }
     };
