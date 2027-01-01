@@ -168,6 +168,56 @@ impl Bucket {
     }
 }
 
+/// Тело ответа, ещё не отданное клиенту: берётся с начала по кадру, и остаток
+/// при этом не сдвигается.
+#[derive(Debug, Default)]
+struct Body {
+    bytes: Vec<u8>,
+    /// Столько первых байт уже отдано.
+    given: usize,
+}
+
+impl Body {
+    fn len(&self) -> usize {
+        self.bytes.len() - self.given
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Дописывает `more`; в пустую очередь — без копии.
+    fn push(&mut self, more: Vec<u8>) {
+        if self.is_empty() {
+            *self = Self { bytes: more, given: 0 };
+            return;
+        }
+        // Отданное — не больше половины памяти.
+        if self.given > self.len() {
+            self.bytes.drain(..self.given);
+            self.given = 0;
+        }
+        self.bytes.extend_from_slice(&more);
+    }
+
+    /// Первые `n` байт; отдав всё, освобождает память ([`Self::settle`]).
+    fn take(&mut self, n: usize) -> &[u8] {
+        let from = self.given;
+        self.given += n;
+        &self.bytes[from..self.given]
+    }
+
+    fn settle(&mut self) {
+        if self.is_empty() {
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Stream {
     // Запрос.
@@ -185,7 +235,7 @@ struct Stream {
     // Ответ.
     resp: Response,
     send_window: i64,
-    to_client: Vec<u8>,
+    to_client: Body,
     /// Ответ кончился: после `to_client` — `END_STREAM`.
     resp_end: bool,
     /// `END_STREAM` отправлен.
@@ -541,7 +591,7 @@ impl Conn {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
-        s.to_client.extend_from_slice(&p.data);
+        s.to_client.push(p.data);
         if p.end {
             s.resp_end = true;
         }
@@ -689,11 +739,8 @@ impl Conn {
                 let n = n as usize;
                 let end = s.resp_end && n == s.to_client.len();
                 frame_header(&mut self.out, n, DATA, if end { END_STREAM } else { 0 }, id);
-                self.out.extend_from_slice(&s.to_client[..n]);
-                s.to_client.drain(..n);
-                if s.to_client.is_empty() {
-                    s.to_client = Vec::new();
-                }
+                self.out.extend_from_slice(s.to_client.take(n));
+                s.to_client.settle();
                 s.send_window -= n as i64;
                 self.send_window -= n as i64;
                 if end {
@@ -1338,7 +1385,7 @@ impl Conn {
                 unacked: 0,
                 resp: Response::new(head),
                 send_window: self.peer_window,
-                to_client: Vec::new(),
+                to_client: Body::default(),
                 resp_end: false,
                 sent_end: false,
                 stalled_since: None,

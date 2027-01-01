@@ -1019,7 +1019,10 @@ fn progress_h2(
             }
             let mut lost = None;
             while !up.eof && up.readable {
-                let room = h.conn.response_room(id).min(CHUNK);
+                // Ответ — пачкой: каждая порция стоит вызова и обхода потоков.
+                // Общая память кончается — по одной записи.
+                let most = if all + answered + BATCH > cfg.max_queued { CHUNK } else { BATCH };
+                let room = h.conn.response_room(id).min(most);
                 if room == 0 || full(own.to_client, answered) {
                     break;
                 }
@@ -1115,9 +1118,6 @@ fn progress_h2(
                 }
                 _ => {}
             }
-            if out.is_empty() && out.capacity() > H2_OUT_KEEP {
-                out.shrink_to_fit();
-            }
         }
         // rustls → клиент.
         while c.tls.wants_write() && c.ready.client_write {
@@ -1157,6 +1157,11 @@ fn progress_h2(
             return false;
         }
         if !moved {
+            // Не раньше: следующая порция того же ответа брала бы память снова.
+            let out = h.conn.out();
+            if out.is_empty() && out.capacity() > H2_OUT_KEEP {
+                out.shrink_to_fit();
+            }
             return true;
         }
     }
