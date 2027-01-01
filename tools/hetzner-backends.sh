@@ -69,7 +69,7 @@ create() { # create ИМЯ ТИПЫ АДРЕС
 }
 up_all() {
     python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" || echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
-    [[ -z $(ids servers)$(ids networks) ]] || die "стенд уже есть: сначала down"
+    [[ -z $(left_of servers networks) ]] || die "стенд уже есть: сначала down"
     rm -f "$work/ssh/hosts"
     [[ -f $work/ssh/client ]] || {
         ssh-keygen -q -t ed25519 -N '' -f "$work/ssh/host_ed25519"
@@ -201,7 +201,7 @@ scenario() {
 down_all() {
     down
     for id in $(ids networks); do hapi DELETE "/networks/$id" >/dev/null && echo "удалена сеть $id"; done
-    [[ -z $(ids networks) ]] || { echo "ВНИМАНИЕ: осталась сеть" >&2; return 1; }
+    [[ -z $(left_of networks) ]] || { echo "ВНИМАНИЕ: осталась сеть" >&2; return 1; }
 }
 
 cmd=${1:-}

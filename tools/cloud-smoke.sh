@@ -59,10 +59,7 @@ work=$PWD/out/cloud-smoke/$(date -u +%Y%m%d-%H%M)
 server= volume= ip= guard= src=
 
 source tools/env.sh
-hapi() {
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
-}
+source tools/cloud-api.sh
 field() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 ids() { hapi GET "/$1?label_selector=$label&per_page=50" | field "' '.join(str(x['id']) for x in d['$1'])"; }
 say() { echo "[$(date +%T)] $*" | tee -a "$work/summary"; }
@@ -121,7 +118,7 @@ down() {
     for id in $(ids servers); do hapi DELETE "/servers/$id" >/dev/null && echo "удалён сервер $id"; done
     for _ in $(seq 24); do
         for id in $(ids volumes); do hapi DELETE "/volumes/$id" >/dev/null 2>&1 && echo "удалён диск $id"; done
-        left=$(ids servers)$(ids volumes)
+        left=$(left_of servers volumes)
         [[ -n $left ]] || return 0
         sleep 5
     done
@@ -171,7 +168,7 @@ up() {
     HETZNER_API_TOKEN=$HETZNER_API_TOKEN python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" ||
         echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
     keys
-    [[ -z $(ids servers)$(ids volumes) ]] || die "ресурсы wsos=smoke уже есть: tools/cloud-smoke.sh down"
+    [[ -z $(left_of servers volumes) ]] || die "ресурсы wsos=smoke уже есть: tools/cloud-smoke.sh down"
     local fp key t out
     fp=$(ssh-keygen -E md5 -lf "$SSH_KEY" | cut -d' ' -f2 | sed 's/^MD5://')
     key=$(hapi GET /ssh_keys | python3 -I -c "import json,sys; print(next(k['id'] for k in json.load(sys.stdin)['ssh_keys'] if k['fingerprint'] == sys.argv[1]))" "$fp")

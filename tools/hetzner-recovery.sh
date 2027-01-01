@@ -43,10 +43,7 @@ work=$PWD/out/hetzner-recovery
 source tools/env.sh
 mkdir -p "$work"
 
-hapi() {
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
-}
+source tools/cloud-api.sh
 field() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 ids() { hapi GET "/$1?label_selector=$label&per_page=50" | field "' '.join(str(x['id']) for x in d['$1'])"; }
 say() { echo "[$(date +%T)] $*"; }
@@ -154,7 +151,7 @@ up() {
     HETZNER_API_TOKEN=$HETZNER_API_TOKEN python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" ||
         echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
     keys
-    [[ -z $(ids servers)$(ids volumes)$(ids primary_ips) ]] || die "стенд уже есть: сначала down"
+    [[ -z $(left_of servers volumes primary_ips) ]] || die "стенд уже есть: сначала down"
     local dc out
     # Адрес привязан к месту, а не к серверу: переживает его удаление.
     out=$(hapi POST /primary_ips "{\"name\":\"wsos-recovery\",\"type\":\"ipv4\",\"assignee_type\":\"server\",\"auto_delete\":false,\"location\":\"$LOCATION\",\"labels\":{\"wsos\":\"recovery\"}}") ||
@@ -290,7 +287,7 @@ down() {
     for _ in $(seq 12); do
         for id in $(ids volumes); do hapi DELETE "/volumes/$id" >/dev/null 2>&1 && echo "удалён диск $id"; done
         for id in $(ids primary_ips); do hapi DELETE "/primary_ips/$id" >/dev/null 2>&1 && echo "удалён адрес $id"; done
-        left=$(ids servers)$(ids volumes)$(ids primary_ips)
+        left=$(left_of servers volumes primary_ips)
         [[ -n $left ]] || return 0
         sleep 5
     done

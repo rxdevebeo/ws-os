@@ -119,10 +119,7 @@ known=$PWD/out/bench/known_hosts
 mkdir -p "$(dirname "$known")"
 ssh_opts=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known" -o LogLevel=ERROR -o ConnectTimeout=10)
 
-hapi() {
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
-}
+source tools/cloud-api.sh
 
 # Серверы стенда: «имя адрес» по строке, по имени.
 servers() {
@@ -521,7 +518,8 @@ ab() {
 down() {
     local ids
     [[ -z ${BENCH_HOSTS:-} ]] || { echo "стенд чужой (BENCH_HOSTS): удаляет его сценарий" >&2; return 1; }
-    ids=$(hapi GET "/servers?label_selector=wsos%3Dbench&per_page=50" | python3 -c "import json,sys; [print(s['id']) for s in json.load(sys.stdin)['servers']]")
+    ids=$(hapi GET "/servers?label_selector=wsos%3Dbench&per_page=50" | python3 -c "import json,sys; [print(s['id']) for s in json.load(sys.stdin)['servers']]") ||
+        { echo "ВНИМАНИЕ: список серверов стенда не получен, они могли остаться — проверьте Hetzner Console" >&2; return 1; }
     for id in $ids; do
         hapi DELETE "/servers/$id" >/dev/null && echo "удалён сервер $id"
     done

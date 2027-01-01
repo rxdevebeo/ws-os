@@ -91,7 +91,7 @@ services() {
 }
 up_all() {
     python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" || echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
-    [[ -z $(ids servers)$(ids volumes)$(ids networks) ]] || die "стенд уже есть: сначала down"
+    [[ -z $(left_of servers volumes networks) ]] || die "стенд уже есть: сначала down"
     rm -f "$work/ssh/hosts"
     mkdir -p "$work/secrets/release"
     [[ -f $work/ssh/client ]] || {
@@ -223,7 +223,7 @@ down_all() {
     protect false
     down
     for id in $(ids networks); do hapi DELETE "/networks/$id" >/dev/null && echo "удалена сеть $id"; done
-    [[ -z $(ids servers)$(ids volumes)$(ids networks) ]] || { echo "ВНИМАНИЕ: стенд удалён не весь" >&2; return 1; }
+    [[ -z $(left_of servers volumes networks) ]] || { echo "ВНИМАНИЕ: стенд удалён не весь" >&2; return 1; }
 }
 
 serve() { # просьбы о сбросе питания от tools/apps/group.py: токен облака — только здесь

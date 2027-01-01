@@ -66,8 +66,9 @@ run() {
     python3 -I tools/bench/gates.py table "$work/result.jsonl"
 }
 down() {
-    local g rc=0
-    for g in $(gens); do hapi DELETE "/servers/${g%%=*}" >/dev/null && echo "удалён генератор ${g%%=*}"; done
+    local g found rc=0
+    found=$(gens) || { echo "ВНИМАНИЕ: список генераторов не получен — проверьте Hetzner Console" >&2; rc=1; }
+    for g in $found; do hapi DELETE "/servers/${g%%=*}" >/dev/null && echo "удалён генератор ${g%%=*}"; done
     stand_down || rc=1
     return $rc
 }

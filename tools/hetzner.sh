@@ -109,12 +109,12 @@ rescue_pin() {
 port=$(awk '/HTTP_PORT:/ { gsub(";", ""); print $NF }' kernel/src/config.rs)
 
 # hapi МЕТОД ПУТЬ [JSON] — запрос к API Hetzner Cloud; токен не выводится.
+source tools/cloud-api.sh
 hapi() {
     # .env не исполняется: из него берётся только значение HETZNER_API_TOKEN.
     [[ -n ${HETZNER_API_TOKEN:-} || ! -f .env ]] || HETZNER_API_TOKEN=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?HETZNER_API_TOKEN=["'\'']\?\([A-Za-z0-9]*\)["'\'']\?[[:space:]]*$/\2/p' .env | tail -n 1)
     [[ -n ${HETZNER_API_TOKEN:-} ]] || { echo "нет HETZNER_API_TOKEN (окружение или .env)" >&2; exit 1; }
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
+    cloud_api https://api.hetzner.cloud/v1 "$HETZNER_API_TOKEN" "$@"
 }
 
 case $cmd in

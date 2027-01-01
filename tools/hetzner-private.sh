@@ -113,7 +113,7 @@ unreachable() {
 down_all() {
     down
     for id in $(ids networks); do hapi DELETE "/networks/$id" >/dev/null && echo "удалена сеть $id"; done
-    [[ -z $(ids networks) ]] || { echo "ВНИМАНИЕ: осталась сеть" >&2; return 1; }
+    [[ -z $(left_of networks) ]] || { echo "ВНИМАНИЕ: осталась сеть" >&2; return 1; }
 }
 
 case ${1:-} in

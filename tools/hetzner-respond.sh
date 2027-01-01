@@ -62,8 +62,10 @@ up() {
     say "генератор $t"
 }
 down() {
-    local id rc=0
-    for id in $(hapi GET "/servers?label_selector=wsos%3Drespondgen" | field "' '.join(str(s['id']) for s in d['servers'])"); do
+    local id found rc=0
+    found=$(hapi GET "/servers?label_selector=wsos%3Drespondgen" | field "' '.join(str(s['id']) for s in d['servers'])") ||
+        { echo "ВНИМАНИЕ: список генераторов не получен — проверьте Hetzner Console" >&2; rc=1; }
+    for id in $found; do
         hapi DELETE "/servers/$id" >/dev/null && echo "удалён генератор $id"
     done
     stand_down || rc=1

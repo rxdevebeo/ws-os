@@ -40,12 +40,12 @@ ssh_opts=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-ne
     -o HashKnownHosts=no -o LogLevel=ERROR -o ServerAliveInterval=30)
 
 # capi МЕТОД ПУТЬ [JSON] — запрос к API Cherry Servers; токен не выводится.
+source tools/cloud-api.sh
 capi() {
     # .env не исполняется: из него берётся только значение CHERRY_AUTH_TOKEN.
     [[ -n ${CHERRY_AUTH_TOKEN:-} || ! -f .env ]] || CHERRY_AUTH_TOKEN=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?CHERRY_AUTH_TOKEN=["'\'']\?\([A-Za-z0-9._~+/=-]*\)["'\'']\?[[:space:]]*$/\2/p' .env | tail -n 1)
     [[ -n ${CHERRY_AUTH_TOKEN:-} ]] || { echo "нет CHERRY_AUTH_TOKEN (окружение или .env)" >&2; exit 1; }
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$CHERRY_AUTH_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.cherryservers.com/v1$2"
+    cloud_api https://api.cherryservers.com/v1 "$CHERRY_AUTH_TOKEN" "$@"
 }
 
 # Поле JSON со stdin: json 'выражение над d' [АРГУМЕНТ...]; значения — через

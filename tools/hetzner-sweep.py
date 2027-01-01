@@ -61,6 +61,19 @@ def token():
 
 
 def call(method, path):
+    """Список при отказе самого API (5xx, нет связи) запрашивается снова;
+    удаление повторяет remove()."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return call_once(method, path)
+        except Failure as error:
+            code = getattr(error, "code", None)
+            if method != "GET" or attempt + 1 == ATTEMPTS or not (code is None or code == 429 or code >= 500):
+                raise
+            time.sleep(PAUSE)
+
+
+def call_once(method, path):
     request = urllib.request.Request(API + path, method=method, headers={"Authorization": f"Bearer {token()}"})
     try:
         with urllib.request.urlopen(request, timeout=30) as reply:

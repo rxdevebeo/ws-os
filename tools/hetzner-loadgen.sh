@@ -27,10 +27,7 @@ TYPE=${TYPE:-cx23}
 known_hosts=$(mktemp)
 ssh_opts=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts" -o LogLevel=ERROR -o ConnectTimeout=10)
 
-hapi() {
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
-}
+source tools/cloud-api.sh
 
 hosts() {
     hapi GET "/servers?label_selector=wsos%3Dloadgen&per_page=50" |

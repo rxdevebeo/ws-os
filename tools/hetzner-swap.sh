@@ -29,10 +29,7 @@ label=wsos%3Dswap
 work=$PWD/out/hetzner-swap
 mkdir -p "$work"
 
-hapi() {
-    curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
-        -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
-}
+source tools/cloud-api.sh
 field() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 ids() { hapi GET "/$1?label_selector=$label&per_page=50" | field "' '.join(str(x['id']) for x in d['$1'])"; }
 address() { hapi GET "/servers?label_selector=$label" | field "next(s['public_net']['ipv4']['ip'] for s in d['servers'] if s['name'] == 'wsos-swap-$1')"; }
@@ -84,7 +81,7 @@ up() {
     # Стенды, забытые прежними прогонами: платные.
     HETZNER_API_TOKEN=$HETZNER_API_TOKEN python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" ||
         echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
-    [[ -z $(ids servers)$(ids volumes) ]] || die "стенд уже есть: сначала down"
+    [[ -z $(left_of servers volumes) ]] || die "стенд уже есть: сначала down"
     rm -rf "${work:?}"/{ssh,secrets,gen_known_hosts,release,release.pub}
     mkdir -p "$WSOS_SSH_DIR" "$WSOS_SECRETS_DIR/release"
     ssh-keygen -q -t ed25519 -N '' -f "$WSOS_SSH_DIR/host_ed25519"
@@ -174,7 +171,7 @@ down() {
     for id in $(ids servers); do hapi DELETE "/servers/$id" >/dev/null && echo "удалён сервер $id"; done
     for _ in $(seq 24); do
         for id in $(ids volumes); do hapi DELETE "/volumes/$id" >/dev/null 2>&1 && echo "удалён диск $id"; done
-        left=$(ids servers)$(ids volumes)
+        left=$(left_of servers volumes)
         [[ -n $left ]] || return 0
         sleep 5
     done
