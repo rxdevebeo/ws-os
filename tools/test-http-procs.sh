@@ -71,9 +71,9 @@ out=$(console purge '/cached*')
 cached fresh || fail "сброс кэша с консоли"
 entries=$(metric gw_cache_entries)
 ((entries >= 2)) || fail "записей в двух кэшах: $entries"
-python3 -I - "$app_port" "$url/metrics" <<'PY' || fail "смерть одного процесса из двух"
-import socket, sys, threading, time, urllib.request
-port, metrics = int(sys.argv[1]), sys.argv[2]
+python3 -I - "$app_port" "$url/metrics" "$log" <<'PY' || fail "смерть одного процесса из двух"
+import re, socket, sys, threading, time, urllib.request
+port, metrics, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 LIMIT = 2.5  # ответ живого процесса; пауза упавшего к концу — 5 с
 
 def starts():
@@ -101,21 +101,35 @@ def get(s, path, limit=20):
         return None
     return int(head.split()[1])
 
+def moved():
+    found = re.findall(rb"given to others: (\d+)", open(log, "rb").read())
+    return sum(map(int, found))
+
 def connect():
     return socket.create_connection(("127.0.0.1", port), timeout=20)
 
 first, kept = connect(), connect()
 assert (get(first, "/"), get(kept, "/")) == (200, 200), "до падений"
 victim, dead_total = first, 0
-for n in range(9):
+for n in range(30):
+    # Успеет ли процесс взять соединение, решает случай: падений столько, чтобы
+    # хоть одно перешло живому.
+    if n >= 9 and moved():
+        break
     before = starts()
     results = [None] * 24
+    # Через раз — все сразу, а падение посередине: с паузами процесс успевает
+    # взять каждое, и переходить живому нечему.
+    burst = n % 2 == 1 or n >= 9
     def one(i):
-        time.sleep(i * 0.002)
+        time.sleep(0 if burst else i * 0.002)
         with connect() as s:
             results[i] = get(s, "/", LIMIT)
     threads = [threading.Thread(target=one, args=(i,)) for i in range(len(results))]
-    for t in threads: t.start()
+    for t in threads[:12]: t.start()
+    if burst:
+        victim.sendall(b"GET /test/kill-http HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    for t in threads[12:]: t.start()
     killed = get(victim, "/test/kill-http")
     for t in threads: t.join()
     assert killed == 0, f"падение {n}: процесс ответил {killed}"
@@ -214,6 +228,6 @@ took = time.time() - began
 assert starts() == before, "процесс перезапущен раньше паузы: проверка ничего не проверила"
 print(f"живой вёл {len(living) + 1}, ждавшее получило ответ через {took:.2f} с")
 PY
-echo "ok   http-procs: падений 9, перешло живому: $moved"
+echo "ok   http-procs: перешло живому: $moved"
 
 rm -rf "$keys"
