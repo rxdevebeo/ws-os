@@ -145,6 +145,8 @@ fuzz_target!(|data: &[u8]| {
             }
             14 => {
                 let _ = q.has_work(cpu);
+                // Подсказка: маска любая, в том числе с несуществующими ядрами.
+                q.set_avoid(r.u64());
             }
             _ => {
                 let _ = q.running_in(Some(1 + u64::from(r.u8() % 4)));

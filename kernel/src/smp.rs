@@ -944,6 +944,9 @@ pub fn start() {
             );
         }
     }
+    if queue::ENABLED {
+        queue::find_shared_cores(me);
+    }
     ONLINE.store(online, Ordering::Release);
     metrics::CPUS.set(1 + online as u64);
     log!(

@@ -65,6 +65,95 @@ static FRESH: AtomicU64 = AtomicU64::new(0);
 /// проснувшихся хватает на всё время ядра.
 const STARVE_US: u64 = 4_000;
 
+/// Ядра рядом с CPU 0: логические ядра того же физического. 0 — их нет, или
+/// другого физического ядра у машины нет.
+static BESIDE_BSP: AtomicU64 = AtomicU64::new(0);
+/// У первого ядра каждого остального физического — все его логические ядра, у
+/// прочих 0.
+static PHYSICAL: [AtomicU64; MAX_APS] = [const { AtomicU64::new(0) }; MAX_APS];
+/// Сколько мкс на ядре шли программы.
+static BUSY_US: [AtomicU64; MAX_APS] = [const { AtomicU64::new(0) }; MAX_APS];
+/// Ответ [`avoid`] и время, когда он посчитан; [`BUSY_US`] на тот момент.
+static AVOID: AtomicU64 = AtomicU64::new(0);
+static AVOID_AT: AtomicU64 = AtomicU64::new(0);
+static BUSY_THEN: [AtomicU64; MAX_APS] = [const { AtomicU64::new(0) }; MAX_APS];
+
+/// Занятость ядер [`avoid`] считает заново не чаще.
+const AVOID_US: u64 = 10_000;
+/// Физическое ядро простаивает, если программы заняли не больше такой доли
+/// времени.
+const CALM: u64 = 8;
+
+/// Находит ядра, которые делят физическое ядро, по номерам APIC: младшие биты
+/// у логических ядер свои, остальные общие (лист 0xB CPUID, уровень 0). `bsp` —
+/// номер CPU 0. `WSOS_SMT=0` при сборке — все ядра равны (замеры).
+pub(super) fn find_shared_cores(bsp: u32) {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    if matches!(option_env!("WSOS_SMT"), Some("0")) || __cpuid(0).eax < 0xb {
+        return;
+    }
+    let level = __cpuid_count(0xb, 0);
+    let bits = level.eax & 0x1f;
+    if level.ecx >> 8 & 0xff != 1 || level.ebx & 0xffff < 2 {
+        return;
+    }
+    let same = |id: u32| {
+        CPUS.iter().enumerate().fold(0, |m, (i, cpu)| {
+            let near = cpu.online() && cpu.apic_id.load(Ordering::Relaxed) >> bits == id >> bits;
+            m | u64::from(near) << i
+        })
+    };
+    let beside = same(bsp);
+    let mut others = 0;
+    for (i, cpu) in CPUS.iter().enumerate() {
+        let mask = same(cpu.apic_id.load(Ordering::Relaxed));
+        if cpu.online() && beside >> i & 1 == 0 && mask.trailing_zeros() as usize == i {
+            PHYSICAL[i].store(mask, Ordering::Relaxed);
+            others += 1;
+        }
+    }
+    if beside != 0 && others != 0 {
+        log!(
+            "smp",
+            "{} CPU shares the core of CPU 0: programs go to {others} other cores first",
+            beside.count_ones()
+        );
+        BESIDE_BSP.store(beside, Ordering::Release);
+    }
+}
+
+/// Ядра рядом с CPU 0, если другое физическое ядро простаивает. CPU 0 под
+/// нагрузкой занят сетью, и входная точка на соседнем логическом ядре отвечала
+/// на 15 % реже, а попав туда при запуске, там и оставалась. Если же программы
+/// заняли все физические ядра, меняться ядрами им незачем.
+fn avoid(now: u64) -> u64 {
+    let beside = BESIDE_BSP.load(Ordering::Acquire);
+    if beside == 0 {
+        return 0;
+    }
+    let at = AVOID_AT.load(Ordering::Relaxed);
+    let passed = now.saturating_sub(at);
+    if passed < AVOID_US
+        || AVOID_AT
+            .compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return AVOID.load(Ordering::Relaxed);
+    }
+    let busy: [u64; MAX_APS] = core::array::from_fn(|i| {
+        let total = BUSY_US[i].load(Ordering::Relaxed);
+        total.saturating_sub(BUSY_THEN[i].swap(total, Ordering::Relaxed))
+    });
+    let calm = PHYSICAL.iter().any(|mask| {
+        let mask = mask.load(Ordering::Relaxed);
+        let used: u64 = (0..MAX_APS).filter(|&i| mask >> i & 1 != 0).map(|i| busy[i]).sum();
+        mask != 0 && used <= passed / CALM
+    });
+    let avoid = if calm { beside } else { 0 };
+    AVOID.store(avoid, Ordering::Relaxed);
+    avoid
+}
+
 fn load() -> Load {
     Load {
         // SeqCst — в паре с отметкой сна CPU 0 (`bsp_may_halt`).
@@ -193,9 +282,10 @@ fn clone(p: *const ()) -> RawWaker {
 fn wake(p: *const ()) {
     let slot = p as usize - 1;
     let now = time::uptime_us();
-    let asleep = asleep();
+    let (asleep, avoid) = (asleep(), avoid(now));
     let cpu = with(|q| {
         q.set_asleep(asleep);
+        q.set_avoid(avoid);
         let cpu = q.wake(slot);
         if cpu.is_some() {
             PLACES[slot].queued_at.store(now, Ordering::Relaxed);
@@ -594,6 +684,7 @@ fn slice(
     unsafe { fast::stolen(job.owner, stolen) };
     state.user_us += us;
     state.burst_us += us;
+    super::add_own(&BUSY_US[super::index_of(cpu) as usize], us);
     metrics::AP_USER_US.add(us);
     // SAFETY: процесс потока жив до `park`, `requeue` или `finish`.
     unsafe {
@@ -615,13 +706,14 @@ pub(super) fn post(
     burst_us: u64,
 ) -> Option<Job> {
     let now = time::uptime_us();
-    let asleep = asleep();
+    let (asleep, avoid) = (asleep(), avoid(now));
     // SAFETY: процесс потока держит задача, которая его отдаёт.
     let program = unsafe { fast::program_number(owner) };
     // SAFETY: как выше.
     let spent = unsafe { behind(owner, burst_us) };
     let (slot, cpu) = with(|q| {
         q.set_asleep(asleep);
+        q.set_avoid(avoid);
         let Some((slot, cpu)) = q.post_as(pml4, program, hint, spent) else {
             // Единственное ядро снимает профиль: места ни при чём, а их
             // перебор на каждом заходе попал бы в этот же профиль.

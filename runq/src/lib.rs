@@ -234,6 +234,8 @@ pub struct RunQueue<const C: usize, const J: usize> {
     held: u64,
     /// Ядра, которые спят ([`Self::set_asleep`]).
     asleep: u64,
+    /// Ядра, которые сейчас хуже других ([`Self::set_avoid`]).
+    avoid: u64,
 }
 
 impl<const C: usize, const J: usize> Default for RunQueue<C, J> {
@@ -278,6 +280,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             queued: 0,
             held: 0,
             asleep: 0,
+            avoid: 0,
         }
     }
 
@@ -286,6 +289,13 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// может устареть, будит вызывающий всё равно по состоянию самого ядра.
     pub fn set_asleep(&mut self, mask: u64) {
         self.asleep = mask;
+    }
+
+    /// Какие ядра сейчас хуже других: делят физическое ядро с занятым, а
+    /// другое физическое простаивает. Тоже только подсказка: ждать в очереди
+    /// поток из-за неё не будет.
+    pub fn set_avoid(&mut self, mask: u64) {
+        self.avoid = mask;
     }
 
     /// Ядро принимает потоки или нет. Очередь выключенного ядра переходит к
@@ -583,7 +593,8 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     }
 
     /// Ядро для готового потока: свободное, а если таких нет — с самой короткой
-    /// очередью. Из равных — где последней шла эта же программа, затем
+    /// очередью. Из равных — не то, которого просили избегать
+    /// ([`Self::set_avoid`]), затем где последней шла эта же программа, затем
     /// бодрствующее, затем прежнее.
     ///
     /// Проснувшемуся отработавшие квант не помеха: он встанет перед ними, а
@@ -604,7 +615,13 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             .filter(|&c| self.cores[c].usable)
             .min_by_key(|&c| {
                 let other = self.cores[c].last != Some(thread.program);
-                (load(c), other, self.asleep >> c & 1, hint != Some(c))
+                (
+                    load(c),
+                    self.avoid >> c & 1,
+                    other,
+                    self.asleep >> c & 1,
+                    hint != Some(c),
+                )
             })
     }
 

@@ -175,6 +175,28 @@ fn free_cores_keep_their_programs() {
     q.check().unwrap();
 }
 
+/// С ядра рядом с занятым CPU 0 программа уходит на свободное, но в очереди
+/// ради этого не стоит и на новом месте остаётся.
+#[test]
+fn a_thread_leaves_a_worse_core_when_another_is_free() {
+    let mut q = queue::<2>();
+    let (a, at) = q.post(1, 0, Some(0)).unwrap();
+    assert_eq!((at, q.next(0, None)), (0, Some(a)));
+    let (b, at) = q.post(2, 1, None).unwrap();
+    assert_eq!((at, q.next(1, None)), (1, Some(b)));
+    q.set_avoid(0b01);
+    assert!(q.park(a));
+    assert_eq!(q.wake(a), Some(0));
+    assert_eq!(q.next(0, None), Some(a));
+    assert!(q.park(a) && q.park(b));
+    assert_eq!(q.wake(a), Some(1));
+    assert_eq!(q.next(1, None), Some(a));
+    q.set_avoid(0);
+    assert!(q.park(a));
+    assert_eq!(q.wake(a), Some(1));
+    q.check().unwrap();
+}
+
 /// Разбудить ядро дешевле, чем сменить на нём программу.
 #[test]
 fn a_sleeping_core_with_the_same_program_is_preferred() {
