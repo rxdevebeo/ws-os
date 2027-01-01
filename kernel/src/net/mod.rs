@@ -635,8 +635,15 @@ pub fn just_received(now: u64) -> bool {
     now.saturating_sub(LAST_RX_US.load(Ordering::Relaxed)) < RECENT_US
 }
 
-/// Пришёл кадр (устройство или петля) — без обработки.
+/// Пришёл кадр (устройство или петля) — без обработки — или прерывание gVNIC:
+/// до опроса, который разрешит следующее, карта придерживает и новые кадры.
+/// Без этого после длинного ответа каждый третий запрос ждал тика таймера —
+/// до миллисекунды.
 pub fn has_input() -> bool {
+    #[cfg(feature = "drv-gve")]
+    if crate::gve::irq_pending() {
+        return true;
+    }
     NET.with(|net| net.as_ref().is_some_and(|n| n.any_device(NetDevice::has_input)))
 }
 
