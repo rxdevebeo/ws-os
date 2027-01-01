@@ -80,7 +80,7 @@ tar -C "$work/config/tls/site" -c . | on "$npub" "sudo tar -C /etc/nginx/tls -x 
 on "$npub" "cat >/tmp/asset.py" <tools/bench/asset.py
 on "$npub" "sudo bash -s" <<'EOF'
 set -eu
-python3 /tmp/asset.py /srv/www/asset 1 64 512 && chmod -R a+rX /srv/www
+python3 /tmp/asset.py /srv/www/asset 1 64 512 1024 && chmod -R a+rX /srv/www
 cat >/etc/nginx/nginx.conf <<'CONF'
 user nginx;
 worker_processes auto;
