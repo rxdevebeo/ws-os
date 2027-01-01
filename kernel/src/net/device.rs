@@ -84,6 +84,10 @@ struct State {
     down: bool,
     /// Буферы приёма; пока кадр обрабатывается, его буфер у токена приёма.
     rx: Vec<Option<Buffer>>,
+    /// Карта принимает в свою память, и кадр оттуда копируется
+    /// ([`Nic::rx_copies`]): буфер один на все кадры и не уходит из кэша
+    /// процессора, сколько бы ячеек ни было в кольце. `rx` тогда пуст.
+    rx_copy: Option<Buffer>,
     /// Сюда собирается кадр из нескольких буферов; пока он обрабатывается,
     /// память у токена приёма. `None` и без склейки ([`MERGE`]).
     merged: Option<Buffer>,
@@ -140,10 +144,20 @@ fn loop_back(mac: &[u8; 6], looped: &mut LoopQueue, frame: &[u8]) -> bool {
 impl State {
     /// Отдаёт устройству буфер приёма `index`.
     fn arm_rx(&mut self, index: usize) {
-        let buffer = self.rx[index].as_mut().expect("RX buffer is in use");
+        let buffer = self.rx[index].as_deref_mut().unwrap_or_default();
         // SAFETY: буфер не используется до завершения приёма: он остаётся в
         // rx[index], а индекс вернёт только rx_next.
-        unsafe { self.nic.rx_post(index, &mut buffer[..]) };
+        unsafe { self.nic.rx_post(index, buffer) };
+    }
+
+    /// Буфер кадра, который карта приняла в ячейку `index`.
+    fn rx_buffer(&mut self, index: usize) -> Buffer {
+        let buffer = if self.nic.rx_copies() {
+            self.rx_copy.take()
+        } else {
+            self.rx[index].take()
+        };
+        buffer.expect("RX buffer is in use")
     }
 
     /// Возвращает на место память обработанного кадра: буфер устройства
@@ -151,7 +165,11 @@ impl State {
     fn take_back(&mut self, index: Option<usize>, buffer: Buffer) {
         match index {
             Some(index) => {
-                self.rx[index] = Some(buffer);
+                if self.nic.rx_copies() {
+                    self.rx_copy = Some(buffer);
+                } else {
+                    self.rx[index] = Some(buffer);
+                }
                 self.arm_rx(index);
             }
             None => self.merged = Some(buffer),
@@ -178,7 +196,7 @@ impl State {
                 return None;
             };
             self.budget = self.budget.saturating_sub(1);
-            let mut buffer = self.rx[index].take().expect("RX buffer is in use");
+            let mut buffer = self.rx_buffer(index);
             // SAFETY: тот же буфер, что был передан в rx_post с этим индексом.
             let len = unsafe { self.nic.rx_finish_part(&mut buffer) };
             let room = len.and_then(|len| out.get_mut(at..at + len).map(|o| (o, len)));
@@ -188,8 +206,7 @@ impl State {
                 room.copy_from_slice(&buffer[..len]);
                 at += len;
             }
-            self.rx[index] = Some(buffer);
-            self.arm_rx(index);
+            self.take_back(Some(index), buffer);
         }
         fits.then_some(at)
     }
@@ -242,6 +259,7 @@ impl NetDevice {
             .rx_merges()
             .then(|| alloc::vec![0u8; MERGED_FRAME].into_boxed_slice());
         let rx_count = nic.rx_count();
+        let copies = nic.rx_copies();
         let mut state = State {
             nic: *nic,
             merged,
@@ -252,7 +270,8 @@ impl NetDevice {
             looped: LoopQueue::default(),
             budget: RX_BUDGET,
             loop_budget: LOOP_BUDGET,
-            rx: (0..rx_count).map(|_| Some(buffer())).collect(),
+            rx: (0..rx_count).map(|_| (!copies).then(buffer)).collect(),
+            rx_copy: copies.then(buffer),
             tx: alloc::vec![0u8; QUEUE_SIZE * tx_cell].into_boxed_slice(),
             tx_cell,
             tx_cells: TxRing::new(QUEUE_SIZE),
@@ -429,23 +448,21 @@ impl Device for NetDevice {
             }
             let index = state.nic.rx_next()?;
             state.budget -= 1;
-            let mut buffer = state.rx[index].take().expect("RX buffer is in use");
+            let mut buffer = state.rx_buffer(index);
             // SAFETY: тот же буфер, что был передан в rx_post с этим индексом.
             let (header, len) = unsafe { state.nic.rx_finish(index, &mut buffer[..]) };
             // Границы — со слов карты: кадр за краем буфера отбрасывается, а
             // не роняет ядро срезом. Свои драйверы проверяют длину раньше.
             if header.checked_add(len).is_none_or(|end| end > buffer.len()) {
                 metrics::RX_BAD_LENGTH.inc();
-                state.rx[index] = Some(buffer);
-                state.arm_rx(index);
+                state.take_back(Some(index), buffer);
                 continue;
             }
             // Пустой кадр — завершение с ошибкой, карта его уже посчитала.
             // Заголовок буфера не записан: число частей в нём — от прошлого
             // кадра, и склейка забрала бы чужие.
             if len == 0 {
-                state.rx[index] = Some(buffer);
-                state.arm_rx(index);
+                state.take_back(Some(index), buffer);
                 continue;
             }
             let verdict = state.nic.rx_checksum(&buffer);
@@ -455,8 +472,7 @@ impl Device for NetDevice {
                 let mut out = state.merged.take().expect("merged frame is in use");
                 let total = state.merge(&buffer[header..header + len], parts, &mut out);
                 let first = index.take().expect("index of the first buffer");
-                state.rx[first] = Some(buffer);
-                state.arm_rx(first);
+                state.take_back(Some(first), buffer);
                 let Some(total) = total else {
                     metrics::RX_BAD_LENGTH.inc();
                     state.merged = Some(out);

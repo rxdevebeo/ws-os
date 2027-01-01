@@ -28,18 +28,19 @@ const RX_BUFFERS: usize = match option_env!("WSOS_GVE_RX") {
 };
 const _: () = assert!(RX_BUFFERS >= BUFFERS);
 
-/// How many receive buffers the longest ring of `entries` gets: a part of the
-/// memory, 1/256 (each is there twice, for the card and for the stack).
+/// How many receive buffers the longest ring of `entries` gets: 1/256 of the
+/// memory goes to them.
 fn rx_buffers(entries: usize) -> usize {
     let batch = RSS_PAIRS * RX_REFILL_BATCH;
     let wanted = if option_env!("WSOS_GVE_RX").is_some() {
         RX_BUFFERS
     } else {
-        let share = memory::usage().0 / 256 / (2 * wire::BUFFER as u64);
+        let share = memory::usage().0 / 256 / wire::BUFFER as u64;
         RX_BUFFERS.max(share as usize)
     };
     wanted.min(entries - 1) / batch * batch
 }
+
 /// `gve-reset-test` built with `WSOS_GVE_FAULT_TEST=dead`: after the first
 /// forced reset the card never comes back, and the machine has to reboot.
 const STAYS_DEAD: bool = cfg!(feature = "gve-reset-test") && option_env!("WSOS_GVE_FAULT_TEST").is_some();

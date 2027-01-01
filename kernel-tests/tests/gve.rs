@@ -269,8 +269,8 @@ fn a_big_machine_takes_the_longest_receive_ring() {
     let lengths = [0, 0, 0, 0, 16, 0, 16, 0, 2, 0, 1, 0];
     for (feature, gib, ring, buffers) in [
         (1, 16, 4096, 4032),
-        (1, 2, 4096, 2048),
-        (1, 1, 2048, 1024),
+        (1, 2, 4096, 4032),
+        (1, 1, 4096, 2048),
         (1, 0, 1024, BUFFERS),
         (0, 16, 1024, BUFFERS),
     ] {

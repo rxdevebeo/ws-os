@@ -191,6 +191,17 @@ impl Nic {
         each!(self, n => n.tx_headroom())
     }
 
+    /// Карта принимает в память драйвера, а `rx_finish` копирует кадр оттуда:
+    /// буфер из `rx_post` ей не нужен.
+    pub fn rx_copies(&self) -> bool {
+        match self {
+            #[cfg(feature = "drv-gve")]
+            Nic::Gve(_) => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// Сколько буферов приёма давать карте.
     pub fn rx_count(&self) -> usize {
         match self {
