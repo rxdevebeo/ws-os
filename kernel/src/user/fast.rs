@@ -646,10 +646,24 @@ fn call(
             if !mem.writable(g.rdx, len) {
                 return None;
             }
+            use crate::gateway::ring3::{Direct, transfer_direct};
+            // Страницы проверены, и `rdx + at` не переполнится.
+            let take = &mut |data: &[u8], at: usize| mem.write(g.rdx + at as u64, data);
+            if let Some(r) = transfer_direct(proc, g.rsi, len, Direct::Take(take)) {
+                return r;
+            }
             let copy = &mut |data: &mut [u8]| mem.write(g.rdx, data);
             crate::gateway::ring3::transfer(proc, true, g.rsi, len, false, copy)
         }
         ring3::SYSCALL if g.rdi == ring3::Op::Write as u64 => {
+            use crate::gateway::ring3::{Direct, transfer_direct};
+            let put = &mut |data: &mut [u8], at: usize| {
+                let from = g.rdx.checked_add(at as u64);
+                from.is_some_and(|from| mem.read(from, data))
+            };
+            if let Some(r) = transfer_direct(proc, g.rsi, g.r8 as usize, Direct::Put(put)) {
+                return r;
+            }
             let copy = &mut |data: &mut [u8]| mem.read(g.rdx, data);
             crate::gateway::ring3::transfer(proc, false, g.rsi, g.r8 as usize, g.r10 != 0, copy)
         }

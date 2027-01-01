@@ -401,10 +401,26 @@ impl End {
         out: &mut [u8],
         waker: &Waker,
     ) -> Result<(usize, bool, bool), PipeError> {
+        let max = out.len();
+        let take = |part: &[u8], at: usize| {
+            out[at..at + part.len()].copy_from_slice(part);
+            true
+        };
+        self.read_armed_with(max, waker, take)
+    }
+
+    /// [`Self::read_armed`] без промежуточной копии: `take` — как у
+    /// [`Self::read_with`].
+    pub fn read_armed_with(
+        &self,
+        max: usize,
+        waker: &Waker,
+        take: impl FnMut(&[u8], usize) -> bool,
+    ) -> Result<(usize, bool, bool), PipeError> {
         let from = self.peer();
         let (mut more, mut end) = (false, false);
         let n = self.transfer(Some(waker), false, |s| {
-            let r = Self::read_slice(s, from, out, false)?;
+            let r = Self::read_locked(s, from, max, take, false)?;
             more = !s.data[from].is_empty();
             end = !more && (s.shut[from] || s.gone[from]);
             if !more && !end {
@@ -455,6 +471,36 @@ impl End {
             }
             Ok(r)
         })
+    }
+
+    /// [`Self::write_armed`] без промежуточной копии: `put` — как у
+    /// [`Self::write_with`].
+    pub fn write_armed_with(
+        &self,
+        len: usize,
+        waker: &Waker,
+        put: impl FnMut(&mut [u8], usize) -> bool,
+    ) -> Result<usize, PipeError> {
+        self.transfer(Some(waker), false, |s| {
+            let r = Self::write_locked(s, self.side, len, Self::fill(put))?;
+            if r.0 < len {
+                s.wakers[self.side].register(waker);
+            }
+            Ok(r)
+        })
+    }
+
+    /// Заполняет `n` байт свободного места через `put(место, смещение)`.
+    fn fill(mut put: impl FnMut(&mut [u8], usize) -> bool) -> impl FnOnce(&mut Ring, usize) -> bool {
+        move |q, n| {
+            let (a, b) = q.space();
+            let k = n.min(a.len());
+            if !put(&mut a[..k], 0) || (k < n && !put(&mut b[..n - k], k)) {
+                return false;
+            }
+            q.commit(n);
+            true
+        }
     }
 
     /// Чтение до `max` байт без промежуточной копии: `take(данные, смещение)`
@@ -565,19 +611,9 @@ impl End {
     pub fn write_with(
         &self,
         len: usize,
-        mut put: impl FnMut(&mut [u8], usize) -> bool,
+        put: impl FnMut(&mut [u8], usize) -> bool,
     ) -> Result<usize, PipeError> {
-        self.transfer(None, false, |s| {
-            Self::write_locked(s, self.side, len, |q, n| {
-                let (a, b) = q.space();
-                let k = n.min(a.len());
-                if !put(&mut a[..k], 0) || (k < n && !put(&mut b[..n - k], k)) {
-                    return false;
-                }
-                q.commit(n);
-                true
-            })
-        })
+        self.transfer(None, false, |s| Self::write_locked(s, self.side, len, Self::fill(put)))
     }
 
     fn write_slice(s: &mut Inner, side: usize, data: &[u8]) -> Result<(usize, bool), PipeError> {
@@ -1593,6 +1629,50 @@ mod tests {
         assert_eq!(without_memory(|| input.write(&[2; 100])), Ok(60));
         assert_eq!(out.read(&mut buf, false), Ok((100, false)));
         assert_eq!((buf[..40].iter().all(|b| *b == 1), buf[40..].iter().all(|b| *b == 2)), (true, true));
+    }
+
+    /// Копия мимо буфера ядра: страниц процесса нет на середине — в канале
+    /// ничего не прибавилось и не пропало, и повтор проходит.
+    #[test]
+    fn a_direct_copy_that_fails_halfway_moves_nothing() {
+        let _guard = setup();
+        let (out, input) = pair(1000, None);
+        let waker = Waker::noop();
+        // Кольцо выросло до конца, и свободное место в нём — через край: копия
+        // идёт двумя частями.
+        assert_eq!(input.write(&[0; 1000]), Ok(1000));
+        assert_eq!(out.read(&mut [0; 1000], false), Ok((1000, false)));
+        assert_eq!(input.write(&[1; 800]), Ok(800));
+        assert_eq!(out.read(&mut [0; 700], false), Ok((700, false)));
+        let data: Vec<u8> = (0..600).map(|i| i as u8).collect();
+        let mut parts = 0;
+        let failed = input.write_armed_with(600, waker, |to, _| {
+            to.fill(9);
+            parts += 1;
+            parts < 2
+        });
+        assert_eq!((failed, parts), (Err(PipeError::Fault), 2));
+        let wrote = input.write_armed_with(600, waker, |to, at| {
+            to.copy_from_slice(&data[at..at + to.len()]);
+            true
+        });
+        assert_eq!(wrote, Ok(600));
+        let mut parts = 0;
+        let failed = out.read_armed_with(1000, waker, |_, _| {
+            parts += 1;
+            parts < 2
+        });
+        assert_eq!((failed, parts), (Err(PipeError::Fault), 2));
+        let mut got = [0; 1000];
+        let read = out.read_armed_with(1000, waker, |from, at| {
+            got[at..at + from.len()].copy_from_slice(from);
+            true
+        });
+        assert_eq!(read, Ok((700, false, false)));
+        assert!(got[..100].iter().all(|b| *b == 1) && got[100..700] == data[..]);
+        // Места нет — в канал входит часть, нечего читать — ответ прежний.
+        assert_eq!(input.write_armed_with(1500, waker, |_, _| true), Ok(1000));
+        assert_eq!(input.write_armed_with(1, waker, |_, _| true), Err(PipeError::WouldBlock));
     }
 
     #[test]

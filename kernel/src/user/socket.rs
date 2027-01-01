@@ -605,24 +605,55 @@ impl Socket {
         let Some(link) = &self.link else {
             return -ENOTCONN;
         };
-        let marks = |n: usize, more: bool, end: bool| {
-            let marks = if more { ring3::MORE } else { 0 } | if end { ring3::END } else { 0 };
-            n as i64 | marks
-        };
         match (&*self.state.lock(), &link.mail) {
             (State::Connected { .. }, Some(mail)) => match mail.read(out) {
                 (0, false, false) => -EAGAIN,
                 (n, more, end) => marks(n, more, end),
             },
-            (State::Pipe { end }, _) => match end.read_armed(out, &link.read) {
-                Ok((n, more, end)) => marks(n, more, end),
-                Err(pipe::PipeError::WouldBlock) => -EAGAIN,
-                Err(pipe::PipeError::Reset) => -ECONNRESET,
-                Err(pipe::PipeError::Closed) => marks(0, false, true),
-                Err(pipe::PipeError::Fault) => -EFAULT,
-                Err(pipe::PipeError::NoMemory) => -ENOBUFS,
-            },
+            (State::Pipe { end }, _) => armed(end.read_armed(out, &link.read)),
             _ => -ENOTCONN,
+        }
+    }
+
+    /// [`Self::read_armed`] без промежуточной копии: `take(данные, смещение)`
+    /// забирает их под блокировкой канала. `None` — это не канал или память
+    /// процесса недоступна; прочитанного нет.
+    pub fn read_armed_with(
+        &self,
+        max: usize,
+        take: impl FnMut(&[u8], usize) -> bool,
+    ) -> Option<i64> {
+        let link = self.link.as_ref()?;
+        let State::Pipe { end } = &*self.state.lock() else {
+            return None;
+        };
+        match end.read_armed_with(max, &link.read, take) {
+            Err(pipe::PipeError::Fault) => None,
+            r => Some(armed(r)),
+        }
+    }
+
+    /// [`Self::write_armed`] без промежуточной копии: `put(место, смещение)`
+    /// кладёт байты под блокировкой канала или сокета. `None` — память процесса
+    /// недоступна, и не записано ничего.
+    pub fn write_armed_with(
+        &self,
+        len: usize,
+        put: impl FnMut(&mut [u8], usize) -> bool,
+    ) -> Option<i64> {
+        let link = self.link.as_ref()?;
+        match (&*self.state.lock(), &link.mail) {
+            (State::Connected { .. }, Some(mail)) => match mail.write_with(len, put) {
+                Ok(Some(0)) => Some(-EAGAIN),
+                Ok(Some(n)) => Some(n as i64),
+                Ok(None) => Some(-EPIPE),
+                Err(_) => None,
+            },
+            (State::Pipe { end }, _) => match end.write_armed_with(len, &link.write, put) {
+                Err(pipe::PipeError::Fault) => None,
+                r => Some(pipe_result(r).map_or_else(|e| e, |n| n as i64)),
+            },
+            _ => Some(-ENOTCONN),
         }
     }
 
@@ -2446,6 +2477,24 @@ fn failure_of(s: &mut stcp::Socket<'_>) -> Option<i64> {
         return Some(-ETIMEDOUT);
     }
     s.take_reset().then_some(-ECONNRESET)
+}
+
+/// Ответ [`Socket::read_armed`]: байты и отметки «есть ещё» и «конец».
+fn marks(n: usize, more: bool, end: bool) -> i64 {
+    let marks = if more { ring3::MORE } else { 0 } | if end { ring3::END } else { 0 };
+    n as i64 | marks
+}
+
+/// Он же для канала.
+fn armed(r: Result<(usize, bool, bool), pipe::PipeError>) -> i64 {
+    match r {
+        Ok((n, more, end)) => marks(n, more, end),
+        Err(pipe::PipeError::WouldBlock) => -EAGAIN,
+        Err(pipe::PipeError::Reset) => -ECONNRESET,
+        Err(pipe::PipeError::Closed) => marks(0, false, true),
+        Err(pipe::PipeError::Fault) => -EFAULT,
+        Err(pipe::PipeError::NoMemory) => -ENOBUFS,
+    }
 }
 
 /// Результат записи в соединение входной точки в кодах Linux.

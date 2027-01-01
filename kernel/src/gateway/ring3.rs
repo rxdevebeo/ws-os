@@ -290,6 +290,46 @@ pub fn is_transfer(op: u64) -> bool {
     op == Op::Read as u64 || op == Op::Write as u64
 }
 
+/// Копия прямо между соединением и памятью процесса: `(данные, смещение)`;
+/// `false` — её страниц нет. Идёт под блокировкой соединения, поэтому
+/// страницы не подгружает.
+pub enum Direct<'a> {
+    Take(&'a mut dyn FnMut(&[u8], usize) -> bool),
+    Put(&'a mut dyn FnMut(&mut [u8], usize) -> bool),
+}
+
+/// С такой длины передача идёт мимо общего буфера: тело ответа копировалось
+/// лишний раз на каждом переходе.
+const DIRECT_FROM: usize = 4096;
+
+/// [`Op::Read`] и [`Op::Write`] длиннее [`DIRECT_FROM`] без общего буфера.
+/// Внешний `None` — нужен обычный путь: за каналом следят ([`Watch`]) или это
+/// не соединение; внутренний — страниц процесса нет, ничего не передано.
+pub fn transfer_direct(proc: &Process, fd: u64, len: usize, copy: Direct) -> Option<Option<i64>> {
+    let len = len.min(ring3::MAX_IO);
+    if len < DIRECT_FROM {
+        return None;
+    }
+    let file = proc.files.lock().get(fd)?;
+    let files::FileKind::Socket(socket) = &file.kind else {
+        return None;
+    };
+    if socket.link()?.watch.is_some() {
+        return None;
+    }
+    match copy {
+        Direct::Take(take) => {
+            let ret = socket.read_armed_with(len, take)?;
+            socket.client_moved();
+            Some(Some(ret))
+        }
+        Direct::Put(put) => {
+            socket.client_moved();
+            Some(socket.write_armed_with(len, put))
+        }
+    }
+}
+
 /// [`Op::Read`] и [`Op::Write`]: данные идут через общий буфер ядра, а не
 /// выделенный на вызов. `copy` — между ним и памятью процесса; `false` — её
 /// страниц нет. `more` — за этой записью сейчас же будет другая.

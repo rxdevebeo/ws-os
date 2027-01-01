@@ -267,21 +267,44 @@ impl Mailbox {
                 return Some(data.len());
             }
         }
+        let send = |s: &mut Socket<'_>| Some(s.send_slice(data).unwrap_or(0));
+        self.write_now(data.len(), send).unwrap_or(None)
+    }
+
+    /// [`Self::write`] большого куска без промежуточной копии:
+    /// `put(место, смещение)` кладёт байты сам. `Err` — он ответил `false`, и не
+    /// записано ничего.
+    pub fn write_with(
+        self: &Arc<Self>,
+        len: usize,
+        put: impl FnMut(&mut [u8], usize) -> bool,
+    ) -> Result<Option<usize>, Refused> {
+        let send = |s: &mut Socket<'_>| s.send_with(len, put).unwrap_or(Some(0));
+        self.write_now(len, send)
+    }
+
+    /// Пишет до `len` байт прямо в сокет; `send` ответил `None` — память
+    /// программы недоступна.
+    fn write_now(
+        self: &Arc<Self>,
+        len: usize,
+        send: impl FnOnce(&mut Socket<'_>) -> Option<usize>,
+    ) -> Result<Option<usize>, Refused> {
         let n = with_socket(self.handle, |s| {
             let mut mail = self.mail.lock();
             mail.flush(s);
             if !s.may_send() {
-                return None;
+                return Ok(None);
             }
-            let mut n = 0;
+            let mut n = Some(0);
             if mail.tx.is_empty() && s.can_send() {
-                n = s.send_slice(data).unwrap_or(0);
+                n = send(s);
             }
-            if n < data.len() {
+            if n.is_some_and(|n| n < len) {
                 s.register_send_waker(&self.writer);
             }
             mail.measure(s);
-            Some(n)
+            n.map(Some).ok_or(Refused::Fault)
         });
         touch();
         n
