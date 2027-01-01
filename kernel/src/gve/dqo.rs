@@ -999,6 +999,18 @@ impl GveNic {
         }
     }
 
+    /// An interrupt ends the sleep of the BSP: every queue has its
+    /// notifications on, and one that has already come is in `IRQ_PENDING`.
+    /// With a pair on an AP it is the AP that gets the interrupt, and the BSP
+    /// waits for its word.
+    pub fn wakes(&self) -> bool {
+        #[cfg(feature = "gve-ap")]
+        if self.remote_active {
+            return false;
+        }
+        self.irq_armed && !self.failed
+    }
+
     fn rearm_msix(&mut self) {
         if !self.irqs {
             return;

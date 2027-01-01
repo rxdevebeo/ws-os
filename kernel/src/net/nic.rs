@@ -329,13 +329,16 @@ impl Nic {
             Nic::Intel(n) => n.wakes(),
             #[cfg(feature = "drv-netvsc")]
             Nic::Netvsc(n) => n.wakes(),
+            #[cfg(feature = "drv-gve")]
+            Nic::Gve(n) => n.wakes(),
             #[allow(unreachable_patterns)]
             _ => false,
         }
     }
 
     /// CPU 0 засыпает: прерывание о принятом кадре (с `tx` — и об
-    /// отправленном). Пришедшее раньше видно в очередях.
+    /// отправленном). Пришедшее раньше видно в очередях. У gVNIC прерывания
+    /// включены всегда.
     pub fn arm_wakeup(&mut self, tx: bool) {
         match self {
             #[cfg(feature = "drv-virtio-net")]
