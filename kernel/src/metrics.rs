@@ -636,6 +636,9 @@ pub static NET_IRQS: Counter = Counter::new();
 pub static TASKS_OVERSLEPT: Counter = Counter::new();
 #[cfg(feature = "drv-gve")]
 pub static GVE_IRQS: Counter = Counter::new();
+/// The card had filled every receive buffer by the time it got new ones.
+#[cfg(feature = "drv-gve")]
+pub static GVE_RX_DRY: Counter = Counter::new();
 #[cfg(feature = "gve-rss")]
 pub static GVE_RX_QUEUE: [Counter; 2] = [const { Counter::new() }; 2];
 #[cfg(feature = "gve-rss")]
@@ -1061,6 +1064,8 @@ const ALL: &[(&str, &Counter)] = &[
     ("tasks_overslept", &TASKS_OVERSLEPT),
     #[cfg(feature = "drv-gve")]
     ("gve_irqs", &GVE_IRQS),
+    #[cfg(feature = "drv-gve")]
+    ("gve_rx_dry", &GVE_RX_DRY),
     #[cfg(feature = "gve-rss")]
     ("gve_rx_queue0_frames", &GVE_RX_QUEUE[0]),
     #[cfg(feature = "gve-rss")]

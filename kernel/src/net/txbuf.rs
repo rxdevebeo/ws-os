@@ -172,7 +172,9 @@ fn free_large(buf: Vec<u8>, program: bool) {
 /// клиент шлёт подряд больше исходного буфера (загрузка файла), и держит до
 /// закрытия. Все вместе — не больше 1/8 кучи; сверх того загрузки идут с
 /// исходным окном, медленнее, но идут. Широкие (`config::RX_WIDE`, дальний
-/// клиент) берутся, только пока занято меньше половины предела.
+/// клиент) берутся, только пока занято меньше половины предела, а шире
+/// `config::RX_SHARED` — пока все вместе не больше `config::RX_WIDE_TOTAL` и
+/// 1/32 кучи: одна загрузка идёт на всю скорость, многие не переполняют карту.
 ///
 /// Соединения программ с другими машинами (`config::OUT_RX_GROW`) — из своего
 /// запаса, тоже в 1/8 кучи: соединение с базой живёт часами, и его буфер не
@@ -212,7 +214,11 @@ fn alloc_rx(len: usize, program: bool) -> Option<Vec<u8>> {
         metrics::RX_GROW_DENIED.inc();
         return None;
     }
-    let buf = share_allows(grown, len, wide).then(|| take(grown, len)).flatten();
+    let room = program || len <= crate::config::RX_SHARED || {
+        let most = crate::config::RX_WIDE_TOTAL.min((crate::memory::heap_base() / 32) as usize);
+        grown.with(|g| g.out) + len <= most
+    };
+    let buf = (room && share_allows(grown, len, wide)).then(|| take(grown, len)).flatten();
     match buf {
         Some(_) if wide => metrics::RX_WIDENED.inc(),
         Some(_) => metrics::RX_GROWN.inc(),
@@ -274,7 +280,7 @@ pub(super) fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{RX_GROW, RX_WIDE, TX_GROW, TX_WIDE};
+    use crate::config::{RX_GROW, RX_SHARED, RX_WIDE, TX_GROW, TX_WIDE};
     use crate::testing::setup;
 
     /// Доля буферов — 8 МиБ, широких — половина.
@@ -325,6 +331,30 @@ mod tests {
         let _guard = setup();
         crate::memory::set_heap(HEAP, 0, true);
         check((&LARGE[0], alloc_large, free_large), TX_GROW, TX_WIDE);
-        check((&GROWN[0], alloc_rx, free_rx), RX_GROW, RX_WIDE);
+        check((&GROWN[0], alloc_rx, free_rx), RX_GROW, RX_SHARED);
+    }
+
+    #[test]
+    fn the_widest_receive_buffer_is_for_a_few_uploads() {
+        let _guard = setup();
+        let pool = &GROWN[0];
+        pool.with(|g| (g.spare.clear(), g.out = 0));
+        crate::memory::set_heap(1 << 30, 0, true);
+        let first = alloc_rx(RX_WIDE, false).unwrap();
+        let _ = alloc_rx(RX_GROW, false).unwrap();
+        assert!(alloc_rx(RX_WIDE, false).is_none());
+        assert_eq!(held(pool).1, RX_WIDE + RX_GROW);
+        let _ = alloc_rx(RX_WIDE / 2, false).unwrap();
+        for _ in 0..8 {
+            assert!(alloc_rx(RX_SHARED, false).is_some());
+        }
+        assert!(alloc_rx(2 * RX_SHARED, false).is_none());
+        // A small machine gives nobody that much.
+        pool.with(|g| g.out = 0);
+        drop(first);
+        crate::memory::set_heap(128 << 20, 0, true);
+        assert!(alloc_rx(RX_WIDE, false).is_none());
+        assert!(alloc_rx(RX_SHARED, false).is_some());
+        pool.with(|g| (g.spare.clear(), g.out = 0));
     }
 }

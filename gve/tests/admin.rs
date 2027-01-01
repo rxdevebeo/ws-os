@@ -50,6 +50,23 @@ fn decodes_known_formats_and_preserves_unknown_options() {
 }
 
 #[test]
+fn the_longest_receive_ring_needs_the_feature_and_sane_lengths() {
+    let most = |feature: u32, rx: u16| {
+        let mut bytes = fixture()[..40].to_vec();
+        bytes[30..34].copy_from_slice(&[0, 1, 0, 56]);
+        bytes.extend([0, 6, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(rx.to_be_bytes());
+        bytes.extend([16, 0]);
+        Descriptor::parse(&bytes).unwrap().rx_entries_max(feature)
+    };
+    assert_eq!(most(0xbd, 4096), 4096);
+    assert_eq!(most(0xbc, 4096), 512);
+    for odd in [0, 256, 1000, 8192] {
+        assert_eq!(most(1, odd), 512, "{odd}");
+    }
+}
+
+#[test]
 fn rejects_truncated_descriptors_and_option_overruns() {
     let bytes = fixture();
     for length in 0..bytes.len() {

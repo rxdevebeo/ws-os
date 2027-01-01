@@ -100,6 +100,8 @@ pub struct GveCard {
     pub mtu: u16,
     pub tx_entries: u16,
     pub rx_entries: u16,
+    /// Кольцо приёма, которое драйвер выбрал сам; иначе — `rx_entries`.
+    pub rx_chosen: Option<u16>,
     pub counters: u16,
     /// Описание карты вместо обычного.
     pub descriptor: Option<Vec<u8>>,
@@ -189,6 +191,7 @@ impl GveCard {
             mtu: 1460,
             tx_entries: 1024,
             rx_entries: 1024,
+            rx_chosen: None,
             counters: 8,
             descriptor: None,
             faults: Vec::new(),
@@ -405,7 +408,7 @@ impl GveCard {
                 let notify = queue + self.notify.len() / 2;
                 assert_eq!([be32(c, 8), be32(c, 20)], [queue as u32, notify as u32]);
                 let entries = usize::from(be16(c, 52));
-                assert_eq!(entries, usize::from(self.rx_entries));
+                assert_eq!(entries, usize::from(self.rx_chosen.unwrap_or(self.rx_entries)));
                 assert_eq!(usize::from(be16(c, 54)), wire::BUFFER);
                 let doorbell = self.queue_doorbells[2 * queue + 1];
                 dma_write(be64(c, 24), &doorbell.to_be_bytes());

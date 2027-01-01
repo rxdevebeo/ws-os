@@ -121,6 +121,17 @@ impl<'a> Descriptor<'a> {
         })
     }
 
+    /// The longest receive ring: a device that lets the driver choose says so
+    /// in an option (id 6: features, most RX entries, most TX entries).
+    pub fn rx_entries_max(&self, features: u32) -> u16 {
+        self.options()
+            .find(|opt| opt.id == 6 && opt.required_features == 0 && opt.payload.len() >= 8)
+            .filter(|_| features & 1 != 0)
+            .map(|opt| u16_at(opt.payload, 4))
+            .filter(|most| most.is_power_of_two() && (self.rx_entries..=4096).contains(most))
+            .unwrap_or(self.rx_entries)
+    }
+
     pub fn options(&self) -> impl Iterator<Item = DeviceOption<'a>> {
         let mut bytes = self.options;
         core::iter::from_fn(move || {

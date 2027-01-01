@@ -261,6 +261,37 @@ fn frames_cross_the_ends_of_the_rings_intact() {
 }
 
 /// Карта вообще не читает кольцо: дескрипторы целы, пока она не дойдёт до них.
+/// Буферов приёма — по памяти машины, а длину кольца меняет только карта,
+/// которая это разрешила.
+#[test]
+fn a_big_machine_takes_the_longest_receive_ring() {
+    let _one = kernel::exclusive();
+    let lengths = [0, 0, 0, 0, 16, 0, 16, 0, 2, 0, 1, 0];
+    for (feature, gib, ring, buffers) in [
+        (1, 16, 4096, 4032),
+        (1, 2, 4096, 2048),
+        (1, 1, 2048, 1024),
+        (1, 0, 1024, BUFFERS),
+        (0, 16, 1024, BUFFERS),
+    ] {
+        let mut card = usual();
+        memory::CLAIMED.store(gib << 30, std::sync::atomic::Ordering::Relaxed);
+        card.rx_chosen = Some(ring);
+        card.descriptor = Some(card.describe(&[
+            option(4, 0, &[0, 0, 0, 0x80 | feature, 0, 0, 0, 0]),
+            option(6, 0, &lengths),
+            option(14, 0, &[0, 0, 0, 0, 0, 40, 0, 128]),
+        ]));
+        let mut r = rig(card);
+        memory::CLAIMED.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r.nic.rx_count(), buffers, "{gib} GiB");
+        r.check_exchange(&mut Rng::new(7), 9_000 * PAIRS);
+        r.card().check_doorbells();
+        drop(r);
+        kernel::check_memory();
+    }
+}
+
 #[test]
 fn a_full_ring_makes_the_sender_wait() {
     let _one = kernel::exclusive();

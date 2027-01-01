@@ -2253,11 +2253,11 @@ impl<'a> Socket<'a> {
                     size /= 2;
                 }
             }
-            // Общий запас на малой машине меньше широкого буфера: взять, сколько даст.
+            // Общий запас меньше широкого буфера или почти занят: взять, сколько даст.
             let mut storage = None;
             while size > held {
                 storage = self.take_rx(size, held);
-                if storage.is_some() || self.rx_allowance.is_none() {
+                if storage.is_some() {
                     break;
                 }
                 size /= 2;
@@ -7915,10 +7915,11 @@ mod test {
         assert_eq!(run(60, 5, 0, 24).rx_buffer.capacity(), GROWN);
         // Время пути ещё не измерено.
         assert_eq!(run(u32::MAX, 5, 4096, 24).rx_buffer.capacity(), GROWN);
-        // Отказ в памяти: приём идёт дальше, попытка — через секунду.
+        let s = run(60, 5, 2 * GROWN, 24);
+        assert_eq!(s.rx_buffer.capacity(), 2 * GROWN);
+        // Такого не дали — вдвое меньший.
         let s = run(60, 5, REFUSED_RX, 24);
-        assert_eq!(s.rx_buffer.capacity(), GROWN);
-        assert_eq!(s.rx_epoch, Some((Instant::from_millis(2035), 0)));
+        assert_eq!(s.rx_buffer.capacity(), REFUSED_RX / 2);
     }
 
     // WSOS: sockets of one owner grow within its allowance, and get it back.
@@ -7951,6 +7952,10 @@ mod test {
         s.rtte.min_rtt = 20;
         s.widen_rx(Instant::from_millis(1), 1 << 18);
         assert_eq!((s.rx_buffer.capacity(), own.used()), (1 << 19, 1 << 19));
+        // Отказ: приём идёт дальше, попытка — через секунду.
+        s.widen_rx(Instant::from_millis(2), 1 << 19);
+        assert_eq!((s.rx_buffer.capacity(), own.used()), (1 << 19, 1 << 19));
+        assert_eq!(s.rx_epoch, Some((Instant::from_millis(1002), 0)));
         // Память не дали: предел не потрачен.
         let s = &mut sockets[3];
         s.set_rx_allowance(alloc::sync::Arc::new(RxAllowance::new(REFUSED_RX)));

@@ -18,15 +18,28 @@ mod remote;
 pub use remote::interrupt as interrupt_on_ap;
 
 const BUFFERS: usize = crate::net::QUEUE_SIZE;
-/// Receive buffers, as many as the usual ring of 1024 entries takes. Several
-/// far clients that upload at once send their whole windows in one burst, and
-/// the device drops what has no buffer. `WSOS_GVE_RX=N` at build time sets
-/// another number (A/B runs).
+/// Receive buffers at least. Several far clients that upload at once send their
+/// whole windows in one burst, and the device drops what has no buffer: there
+/// are more of them where memory allows ([`rx_buffers`]). `WSOS_GVE_RX=N` at
+/// build time sets the number (A/B runs).
 const RX_BUFFERS: usize = match option_env!("WSOS_GVE_RX") {
     Some(s) => crate::smp::parse_u64(s) as usize,
     None => 960,
 };
 const _: () = assert!(RX_BUFFERS >= BUFFERS);
+
+/// How many receive buffers the longest ring of `entries` gets: a part of the
+/// memory, 1/256 (each is there twice, for the card and for the stack).
+fn rx_buffers(entries: usize) -> usize {
+    let batch = RSS_PAIRS * RX_REFILL_BATCH;
+    let wanted = if option_env!("WSOS_GVE_RX").is_some() {
+        RX_BUFFERS
+    } else {
+        let share = memory::usage().0 / 256 / (2 * wire::BUFFER as u64);
+        RX_BUFFERS.max(share as usize)
+    };
+    wanted.min(entries - 1) / batch * batch
+}
 /// `gve-reset-test` built with `WSOS_GVE_FAULT_TEST=dead`: after the first
 /// forced reset the card never comes back, and the machine has to reboot.
 const STAYS_DEAD: bool = cfg!(feature = "gve-reset-test") && option_env!("WSOS_GVE_FAULT_TEST").is_some();
@@ -253,6 +266,22 @@ impl Pair {
                 0x40,
             )
         }
+    }
+
+    /// The card has filled every buffer it was given: it drops what comes next.
+    fn rx_dry(&self) -> bool {
+        let last = self.rx_announced.wrapping_sub(1);
+        // SAFETY: a whole completion ring of this pair.
+        self.rx_announced != 0
+            && unsafe {
+                cq_ready::<{ wire::RX_COMPLETION }>(
+                    self.rx_cq.ptr(0) as usize,
+                    self.rx_mask,
+                    last,
+                    5,
+                    0x40,
+                )
+            }
     }
 
     /// Frees the ring from the descriptors of a frame.
@@ -528,8 +557,18 @@ impl GveNic {
             }) else {
                 return Err("gVNIC did not advertise supported DQO/RDA");
             };
+            let features = u32::from_be_bytes(dqo.payload[..4].try_into().unwrap());
             let tx = usize::from(desc.tx_entries);
-            let rx = usize::from(desc.rx_entries);
+            let longest = usize::from(desc.rx_entries_max(features));
+            if !longest.is_power_of_two() || !(2 * BUFFERS..=4096).contains(&longest) {
+                return Err("unsupported gVNIC receive ring");
+            }
+            // Both queues of a pair refill in whole batches; the ring keeps a gap.
+            let rx_count = rx_buffers(longest);
+            // Only a device that said so takes another length than its own.
+            let rx = (rx_count + 1)
+                .next_power_of_two()
+                .max(usize::from(desc.rx_entries));
             // A receive buffer holds one frame. In a VPC with MTU 8896 a C3
             // declares 1894 here and drops longer frames itself; a device that
             // declares more still works, with a smaller MTU: TCP peers learn it
@@ -539,28 +578,20 @@ impl GveNic {
                 log!("gve", "network MTU {}, using {mtu}", desc.mtu);
             }
             if !tx.is_power_of_two()
-                || !rx.is_power_of_two()
-                || tx < BUFFERS * 2 + GAP + 1
-                || rx <= BUFFERS
-                || tx > 4096
-                || rx > 4096
+                || !(BUFFERS * 2 + GAP + 1..=4096).contains(&tx)
                 || mtu < 576
                 || desc.counters == 0
             {
                 return Err("unsupported gVNIC queue geometry or MTU");
             }
-            // Both queues of a pair refill in whole batches; the ring keeps a gap.
-            let batch = RSS_PAIRS * RX_REFILL_BATCH;
-            let rx_count = RX_BUFFERS.min((rx - 1) / batch * batch);
             let dma = Dma::alloc(usize::from(desc.counters), notifications as usize, rx_count)?;
             let mut pairs = vec![Pair::alloc(tx, rx)?];
             let mut rss = None;
-            if desired_pairs == RSS_PAIRS {
-                let features = u32::from_be_bytes(dqo.payload[..4].try_into().unwrap());
-                if let (Some(config), Ok(pair)) = (Rss::new(&desc, features), Pair::alloc(tx, rx)) {
-                    pairs.push(pair);
-                    rss = Some(config);
-                }
+            if desired_pairs == RSS_PAIRS
+                && let (Some(config), Ok(pair)) = (Rss::new(&desc, features), Pair::alloc(tx, rx))
+            {
+                pairs.push(pair);
+                rss = Some(config);
             }
             Ok((
                 tx,
@@ -1406,6 +1437,9 @@ impl GveNic {
             // DQO RX doorbells publish aligned groups of at least eight.
             let aligned_rx = pair.rx_tail & !(RX_REFILL_BATCH - 1);
             if aligned_rx != pair.rx_announced {
+                if pair.rx_dry() {
+                    crate::metrics::GVE_RX_DRY.inc();
+                }
                 Self::ring(self.doorbell_base, pair.rx_db, aligned_rx & pair.rx_mask);
                 pair.rx_announced = aligned_rx;
             }

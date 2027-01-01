@@ -257,9 +257,16 @@ pub mod memory {
         })
     }
 
+    /// Сколько памяти у машины по её словам; 0 — сколько есть у модели.
+    pub static CLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
     /// Всего и свободно, байт.
     pub fn usage() -> (u64, u64) {
-        (RAM_BYTES, RAM_BYTES)
+        let total = match CLAIMED.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => RAM_BYTES,
+            claimed => claimed,
+        };
+        (total, total)
     }
 
     pub fn alloc_frame() -> Option<u64> {
@@ -448,7 +455,7 @@ pub mod metrics {
         ENA_BW_IN_EXCEEDED ENA_BW_OUT_EXCEEDED ENA_PPS_EXCEEDED
         ENA_CONNTRACK_EXCEEDED ENA_LINKLOCAL_EXCEEDED
         ENA_RX_DROPS ENA_TX_DROPS ENA_RX_OVERRUNS
-        GVE_IRQS GVE_AP_RX_COMPLETIONS GVE_AP_TX_COMPLETIONS
+        GVE_IRQS GVE_RX_DRY GVE_AP_RX_COMPLETIONS GVE_AP_TX_COMPLETIONS
     }
     pub static GVE_RX_QUEUE: [Counter; 2] = [const { Counter::new() }; 2];
     pub static GVE_TX_QUEUE: [Counter; 2] = [const { Counter::new() }; 2];
